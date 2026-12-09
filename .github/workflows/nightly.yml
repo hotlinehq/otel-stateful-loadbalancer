@@ -1,0 +1,79 @@
+# Nightly checks too slow for every pull request, as in Hotline
+# (docs/decisions/scaffold.md). Also by hand: Actions tab, "nightly", Run
+# workflow. 01:00 UTC is 02:00 in Prague in winter.
+#
+# fuzz: Go's own fuzzing makes up input after input for each target and
+# keeps any that breaks a rule. A found input fails the job and is saved as
+# the artifact fuzz-<target>; a person fixes the code and keeps the input
+# as a seed of the target. Nothing is pushed.
+#
+# mutation: Gremlins plants small bugs in the core files, one at a time,
+# and fails when a bug lives that no test notices.
+name: nightly
+on:
+  schedule:
+    - cron: '0 1 * * *'
+  workflow_dispatch:
+    inputs:
+      fuzztime:
+        description: how long each fuzz target runs, such as 5m or 30s
+        default: 5m
+permissions:
+  contents: read
+jobs:
+  fuzz:
+    name: fuzz ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: FuzzParseVersion, package: ./ring }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.27.4'
+          check-latest: false
+          cache-dependency-path: '**/go.sum'
+      - name: fuzz ${{ matrix.target }}
+        env:
+          FUZZTIME: ${{ inputs.fuzztime || '5m' }}
+          TARGET: ${{ matrix.target }}
+          PACKAGE: ${{ matrix.package }}
+        run: |
+          if [[ ! "$FUZZTIME" =~ ^[0-9]+[smh]$ ]]; then
+            echo "fuzztime must be a number and s, m or h, such as 5m" >&2
+            exit 2
+          fi
+          go test -run '^$' -fuzz "^${TARGET}\$" -fuzztime "$FUZZTIME" "$PACKAGE"
+      - name: keep the input that failed
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: '**/testdata/fuzz/**'
+          if-no-files-found: ignore
+  mutation:
+    name: mutation ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: ring, package: ./ring }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.27.4'
+          check-latest: false
+          cache-dependency-path: '**/go.sum'
+      - name: install Gremlins
+        run: go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.7.0
+      - name: plant bugs in ${{ matrix.package }}
+        env:
+          PACKAGE: ${{ matrix.package }}
+        run: bash .github/scripts/mutation.sh "$PACKAGE"

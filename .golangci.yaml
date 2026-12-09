@@ -1,0 +1,83 @@
+# The same linters and settings as Hotline's (docs/decisions/scaffold.md).
+# A new skip (a //nolint comment, an exclusion or a turned-off check) needs
+# Peter's agreement first; fix the cause instead.
+version: "2"
+run:
+  # Lint the fault tests with real processes too (work plan, step 6).
+  build-tags:
+    - e2e
+formatters:
+  enable:
+    - gofmt
+    - goimports
+
+linters:
+  enable:
+    - errcheck
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+    - gochecknoglobals
+    - gochecknoinits
+    - gocritic
+    - ginkgolinter
+    - revive
+    - bidichk
+    - bodyclose
+    - containedctx
+    - copyloopvar
+    - errorlint
+    - errname
+    - err113
+    - errchkjson
+    - fatcontext
+    - godox
+    - gosec
+    - iface
+    - intrange
+    - nilerr
+    - nilnesserr
+    - nilnil
+    - nolintlint
+    - noctx
+    - perfsprint
+    - predeclared
+    - reassign
+    - sloglint
+    - spancheck
+    - tagalign
+    - tagliatelle
+    - testifylint
+    - testpackage
+    - unconvert
+    - usestdlibvars
+  settings:
+    gosec:
+      excludes:
+        - G404
+    tagliatelle:
+      case:
+        rules:
+          # Collector config keys are snake case, as in every contrib
+          # component.
+          mapstructure: snake
+          json: snake
+          yaml: snake
+    nolintlint:
+      # Every skip names its linter and says why, and a skip the linter no
+      # longer needs is itself reported, so stale skips do not pile up.
+      require-explanation: true
+      require-specific: true
+    staticcheck:
+      # Ginkgo and Gomega are written to be read with dot imports, as every
+      # test here imports them.
+      dot-import-whitelist:
+        - github.com/onsi/ginkgo/v2
+        - github.com/onsi/gomega
+    revive:
+      rules:
+        - name: package-comments
+          disabled: true
+        - name: exported
+          disabled: true
