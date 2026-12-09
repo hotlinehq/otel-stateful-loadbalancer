@@ -8,6 +8,7 @@ Decisions already made, so a new session does not dig through old threads and pu
 - The project's own words, each with a short definition and the words to avoid: [GLOSSARY.md](GLOSSARY.md). Check every new name against it, and add a word there in the same change that brings it in (Peter, 2026-12-09).
 - The model check of the spec, and how to run it: [docs/tla/README.md](docs/tla/README.md). `make tla-break` runs the broken-on-purpose checks; `make tla-safety` the full run.
 - The build order, one pull request per step: [docs/work-plan.md](docs/work-plan.md).
+- Architecture: the README picture and the C4 model, [architecture/README.md](architecture/README.md). Update both when a part is added, removed or renamed.
 - How to work and test: [CLAUDE.md](CLAUDE.md).
 - Ask Peter every question with the decomplect skill, in its Interview shape (as CLAUDE.md describes): one numbered question per message, context, the pick and a tradeoff table. Never a multiple choice card (Peter, 2026-12-09).
 
@@ -15,6 +16,7 @@ Decisions already made, so a new session does not dig through old threads and pu
 
 - Scaffold: modules, guardrails taken from Hotline, the outside build check, the image (Peter, 2026-12-09): [docs/decisions/scaffold.md](docs/decisions/scaffold.md).
 - Store: where the change rules live, compare-and-swap by versions, fences, the ring's parity with upstream: [docs/decisions/store.md](docs/decisions/store.md).
+- Protocol: OTLP over HTTP first, gRPC later: [docs/decisions/protocol.md](docs/decisions/protocol.md).
 
 ## Status
 

@@ -61,15 +61,27 @@ The proposer writes Next = Current + 1 with the new list of receivers.
 _Avoid_: prepare, plan
 
 **Fence**:
-A receiver raises its floor to Next and so refuses everything older, then writes "fenced at Next" to the store. The written record is its acknowledgement.
-_Avoid_: lock, freeze, drain, ack (on its own: say "fenced at N")
+A receiver raises its floor to a version and so refuses everything older.
+_Avoid_: lock, freeze, drain
+
+**Fence call**:
+An empty OTLP request from the proposer to one receiver, carrying only the version header (and, to open a started receiver, its start token). The receiver fences, then answers 200; the 200 is its acknowledgement.
+_Avoid_: ping, probe, control message, ack (on its own: say "answered the fence call")
+
+**Start token**:
+A random value a receiver picks each time it starts. A started receiver is closed, refusing every request with a version header, until a fence call carrying its current token opens it. Like Kafka's broker epoch.
+_Avoid_: session ID, nonce, epoch (that word is taken by the ring version)
+
+**Closed**:
+A receiver that started and was not opened yet: not ready, refusing every request with a version header.
+_Avoid_: fenced (a fenced receiver still accepts new versions), paused
 
 **Floor**:
 The lowest ring version a receiver accepts. It only goes up.
 _Avoid_: minimum version, watermark, threshold
 
 **Commit**:
-The proposer makes Next the Current, once every receiver of the current ring has fenced or is gone.
+The proposer makes Next the Current, once every receiver of the current ring has answered its fence call or is gone.
 _Avoid_: finish, apply, activate
 
 **Switch**:
@@ -83,7 +95,7 @@ _Avoid_: down, dead, unhealthy, removed
 ## Store
 
 **Store**:
-The one agreed place for the ring versions, their lists of receivers and the fences. In Kubernetes: a ConfigMap and Leases.
+The one agreed place for the ring versions and their lists of receivers. Only the proposer writes it, senders read it, receivers never touch it. In Kubernetes: a ConfigMap and Leases.
 _Avoid_: database, registry, config
 
 **Adapter**:
@@ -95,5 +107,5 @@ A write that happens only if the store still holds what the writer read; otherwi
 _Avoid_: CAS (spell it out), optimistic lock, conditional update
 
 **Fresh read**:
-A read from the store itself, never from a cache. A receiver accepts nothing before one.
+A read from the store itself, never from a cache. The proposer makes one after it gets a start token and before it opens that receiver.
 _Avoid_: sync, refresh

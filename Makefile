@@ -3,7 +3,7 @@ include .github/scripts/collector.env
 
 # Every Go module here. The core has the standard library only; each
 # Collector component is a module of its own (docs/decisions/scaffold.md).
-MODULES = . exporter/statefulloadbalancingexporter
+MODULES = . exporter/statefulloadbalancingexporter extension/ringguardextension
 BUILDER = $(shell go env GOPATH)/bin/builder
 
 .PHONY: test cover lint ocb-check contrib image upstream builder manifest-check tla-break tla-safety
@@ -43,12 +43,14 @@ builder:
 
 # ocb-check builds the smallest outside Collector with the builder, as
 # someone else would, without this repository's go.work, and checks that
-# the exporter is in it.
+# the exporter and the ring guard extension are in it.
 ocb-check: builder
 	mkdir -p distro/_build
 	cd distro && GOWORK=off $(BUILDER) --config ocb-check.yaml
-	distro/_build/ocb-check/otelcol-ocb-check components | grep -q 'name: stateful_loadbalancing'
-	echo "the outside build has the stateful_loadbalancing exporter"
+	distro/_build/ocb-check/otelcol-ocb-check components > distro/_build/ocb-check/components.txt
+	grep -q 'name: stateful_loadbalancing' distro/_build/ocb-check/components.txt
+	grep -q 'name: ring_guard' distro/_build/ocb-check/components.txt
+	echo "the outside build has the stateful_loadbalancing exporter and the ring_guard extension"
 
 # upstream checks out contrib's releases repository at the pinned tag in
 # _upstream and prepares the OBI source folder that contrib's list needs.
@@ -76,7 +78,7 @@ manifest-check:
 	git diff --exit-code distro/manifest.yaml distro/config.yaml
 
 # tla-break runs the model checks that break one rule on purpose; each must
-# find two writers (docs/tla/README.md). Seconds each.
+# find two writers (docs/tla/README.md). Seconds each, blindWrite about 8 minutes.
 tla-break: docs/tla/tla2tools.jar
 	cd docs/tla && for c in vote.cfg break-*.cfg; do \
 		flags=-deadlock; [ $$c = vote.cfg ] && flags=; \
@@ -85,9 +87,10 @@ tla-break: docs/tla/tla2tools.jar
 		echo "$$c: finds two writers, as it must"; \
 	done
 
-# tla-safety runs the real algorithm's checks: about half an hour on 4 cores.
+# tla-safety runs the real algorithm's checks: about half an hour each on 4 cores.
 tla-safety: docs/tla/tla2tools.jar
 	cd docs/tla && java -cp tla2tools.jar tlc2.TLC -deadlock -workers auto -config fence-safety.cfg RingSwitch.tla
+	cd docs/tla && java -cp tla2tools.jar tlc2.TLC -deadlock -workers auto -config cas-safety.cfg RingSwitch.tla
 	cd docs/tla && java -cp tla2tools.jar tlc2.TLC -deadlock -lncheck final -workers auto -config fence-live.cfg RingSwitch.tla
 
 TLA_TOOLS_VERSION = 1.8.0

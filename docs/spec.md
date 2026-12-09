@@ -15,9 +15,11 @@ The OpenTelemetry Collector's `loadbalancing` exporter routes by key, but when t
 - **Routing key**: the attributes that decide the owner, for example integration + domain + route.
 - **Ring**: the rule that maps a routing key to one receiver: a consistent hash ring, the same as in the upstream exporter (crc32, 200 points per receiver). Only senders use it.
 - **Ring version**: a number that only goes up, stored together with the list of receivers, for example `8 = [r-0, r-1, r-2, r-3]`.
-- **Store**: one agreed place for the version, the list and the acknowledgements.
+- **Store**: one agreed place for the version and the list. Only the proposer writes it; senders read it; receivers never touch it.
 - **Adapter**: the piece that talks to the store. Kubernetes first (a ConfigMap and Leases); others can follow.
 - **Fence**: to refuse everything older than a given version, so an old sender is recognised and turned away.
+- **Fence call**: an empty OTLP request from the proposer to one receiver, with the version header. The receiver raises its floor, then answers 200; the 200 is its acknowledgement.
+- **Start token**: a random value a receiver picks each time it starts. A started receiver is closed (it refuses every request with a version header) until a fence call with its current token opens it.
 - **Floor**: the lowest version a receiver accepts.
 - **Proposer**: the one process that starts a ring change, picked through the adapter (in Kubernetes: one sender holding a Lease, a small object that says "pod X holds this role until time T").
 
@@ -42,14 +44,17 @@ Senders (StatefulSet, each with a disk queue)
    │
    │ each routing key to its one owner
    ▼
-Receivers (StatefulSet)
+Receivers (StatefulSet), plain HTTP only
    refuse versions below their floor
    save, then answer 200
+   ▲
+   │ fence calls: empty request, "ring-version: 9", answered 200
+   │
+Proposer (one sender, holds a Lease)
 
 Store (Kubernetes adapter: ConfigMap + Leases)
-   current = 8, receivers = [...]   read by senders and receivers
+   current = 8, receivers = [...]   read by senders
    next = 9, receivers = [...]      written by the proposer
-   "fenced at 9" per receiver       written by each receiver
 ```
 
 ## Normal work
@@ -61,15 +66,15 @@ Store (Kubernetes adapter: ConfigMap + Leases)
 4. 200: done. Anything else: keep and retry, forever. A retry is routed again with the ring current at that moment.
 
 **Receiver**
-1. On start it reads the store (a fresh read, not a cached one) before accepting anything: floor = `next` if a change is pending, else `current`.
-2. Request with a version below the floor: 503. Request with a higher version: accept and raise the floor. No header: accept.
+1. On start it is closed: floor 0, a new start token, not ready. It refuses every request with a version header and puts its token in a reply header of every answer while closed. The proposer sees it is not ready, gets the token, reads the store fresh, and sends a fence call with the version (`next` if a change is pending, else `current`) and the token. Only the current token opens it. The receiver never reads the store.
+2. Request with a version below the floor: 503. Request with a higher version: accept and raise the floor. No header: accept. Fence call: wait until the requests already let through are saved, raise the floor, then answer 200.
 3. Saves the data, then answers 200. Repeats are possible (a lost reply is retried), so the receiver must be able to drop them, for example by trace ID.
 
 ## Changing the ring, for example 8 to 9
 
 1. **Propose.** The proposer sees that the wanted number of receivers changed. For a scale-up it waits until the new receivers are ready. It writes `next = 9` with the new list.
-2. **Fence.** Every receiver in ring 8 sees `next = 9`, raises its floor to 9, and only then writes "fenced at 9" to the store. A receiver that is being removed fences, finishes its work, acknowledges and exits.
-3. **Commit.** When every receiver of ring 8 has acknowledged, or is really gone, the proposer writes `current = 9`.
+2. **Fence.** The proposer sends every receiver in ring 8 a fence call with `ring-version: 9`. Each raises its floor to 9 and only then answers 200. A receiver that is being removed fences, finishes its work and exits. The proposer retries a fence call until it is answered.
+3. **Commit.** When every receiver of ring 8 has answered, or is really gone, the proposer writes `current = 9`.
 4. **Switch.** Each sender sees `current = 9`, builds ring 9 from the stored list and sends with `ring-version: 9`. Senders need no pause and no vote: until they switch they only get 503 and retry.
 
 One change at a time. A change is never rolled back, only followed by the next one. Every store write is a compare-and-swap (a write that fails if someone changed the value in between), so two proposers cannot both win.
@@ -78,7 +83,7 @@ All keys pause from the first fence to the switch: a few seconds when all pods a
 
 ## Why it holds
 
-- **One owner.** For a key that moves from `r-1` to `r-3`: `r-1` stops accepting version 8 before it acknowledges; the commit comes after all acknowledgements; senders use version 9 only after the commit. So `r-1`'s last accept is always before `r-3`'s first. This needs no clocks and no timeouts.
+- **One owner.** For a key that moves from `r-1` to `r-3`: `r-1` stops accepting version 8 before it answers the fence call; the commit comes after all acknowledgements; senders use version 9 only after the commit. So `r-1`'s last accept is always before `r-3`'s first. This needs no clocks and no timeouts.
 - **A slow or frozen sender** that wakes up still on version 8 is refused by every receiver of ring 8, because they all fenced before the commit.
 - **Nothing lost.** A sender deletes only after a 200; a receiver answers 200 only after saving; a full sender answers 503 and the client keeps its data.
 - **Same ring everywhere.** Senders build the ring only from the list stored with the version, never from what each of them observes.
@@ -95,16 +100,17 @@ Senders own no keys, so these never change the ring.
 
 ## Changes in receivers
 
-- **Restart, same name:** no ring change. Its keys wait in the senders' queues. It reads the store, then carries on.
+- **Restart, same name:** no ring change. Its keys wait in the senders' queues. It starts closed and carries on once the proposer opens it with its start token.
 - **Scale up or down:** the ring change above.
 
 ## Many changes at once
 
 - **Sender restarts or joins mid-change:** it reads the store. Before the commit it sends version 8 and gets 503; after it, version 9. Safe either way.
-- **Proposer dies mid-change:** the next proposer reads `next` and the acknowledgements from the store and finishes.
-- **Receiver restarts mid-change:** on start it reads `next = 9`, fences and acknowledges.
-- **Receiver frozen or cut off from the store:** it cannot acknowledge, so the change waits and data waits in the senders. Safe but stuck: raise an alert; deleting the pod unblocks it, because the new pod reads the store first.
-- **Everything restarts:** data sits on sender disks and in client queues until pods are back and have read the store.
+- **Proposer dies mid-change:** the next proposer reads `next` from the store, sends the fence calls again, and finishes.
+- **Frozen proposer wakes up:** its store writes fail the compare-and-swap. Its late fence calls only raise floors, and a late opening call carries an old start token, which no receiver accepts.
+- **Receiver restarts mid-change:** it starts closed; the proposer opens it at `next = 9`.
+- **Receiver frozen or cut off from the proposer:** it cannot answer, so the change waits and data waits in the senders. Safe but stuck: raise an alert; deleting the pod unblocks it, because the new pod starts closed.
+- **Everything restarts:** data sits on sender disks and in client queues until the proposer has opened the receivers.
 
 The cost is always time, never lost data or a second owner.
 
@@ -118,4 +124,6 @@ The cost is always time, never lost data or a second owner.
 
 ## Earlier design that failed
 
-In an earlier draft the senders paused and voted, and receivers learned the version only from request headers. A sender that freezes, or loses the store but still reaches the receivers, then sends a moved key to its old owner, which accepts because it has not yet seen the new version: two owners. The model checker finds this in 8 steps (`tla/vote.cfg`). Closing it on the sender side needs trusted clocks, so the acknowledgement moved to the receivers.
+In an earlier draft the senders paused and voted, and receivers learned the version only from request headers. A sender that freezes, or loses the store but still reaches the receivers, then sends a moved key to its old owner, which accepts because it has not yet seen the new version: two owners. The model checker finds this in 8 steps (`tla/vote.cfg`). Closing it on the sender side needs trusted clocks, so the proposer now fences every receiver directly and waits for its answer.
+
+A second draft had receivers read the store themselves (on start, and to fence). It was safe, but every receiver needed the store and Kubernetes rights. Fence calls with a start token keep the same guarantees with plain HTTP (decisions 8 and 9 in [decisions/store.md](decisions/store.md)).

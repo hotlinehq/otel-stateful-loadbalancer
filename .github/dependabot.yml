@@ -17,6 +17,7 @@ updates:
     directories:
       - /
       - /exporter/statefulloadbalancingexporter
+      - /extension/ringguardextension
     schedule:
       interval: weekly
     ignore:

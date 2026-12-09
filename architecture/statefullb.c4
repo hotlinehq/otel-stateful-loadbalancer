@@ -1,0 +1,204 @@
+// C4 model of the stateful load balancer (LikeC4), drawn from docs/spec.md, docs/work-plan.md
+// and docs/decisions/scaffold.md. Views: index = level 1 context, containers = level 2,
+// sender and service = level 3, request, ringChange and openReceiver = dynamic, deployKube = deployment.
+// Built so far: the ring and the store's change rules (step 1). Everything else is the plan.
+// Colours are tokens here; their exact light-theme values live in likec4.config.json.
+
+specification {
+  color project #6E62D9
+  color outside #D2693C
+  color customer #7C8899
+  color people #2F7D6D
+
+  element person {
+    style { shape rectangle; color people; size small; icon bootstrap:person-circle }
+  }
+  element system {
+    style { shape rectangle; color customer; size small }
+  }
+  element external {
+    style { color outside; size small }
+  }
+  element container {
+    style { color project; size medium }
+  }
+  element component {
+    style { shape component; color project; size small }
+  }
+  element store {
+    style { shape cylinder; size small }
+  }
+  tag planned
+
+  deploymentNode cluster {
+    notation 'Kubernetes cluster'
+    style { color muted; icon tech:kubernetes }
+  }
+  deploymentNode namespace {
+    notation 'Kubernetes namespace'
+    style { color muted; border dotted }
+  }
+  deploymentNode pod {
+    notation 'Kubernetes pod'
+    style { color muted }
+  }
+}
+
+model {
+  operator = person 'Operator' 'Runs the senders and the stateful service, scales the service'
+
+  clients = system 'Telemetry sources' 'Apps and Collectors that send OTLP and keep their own retry queue' {
+    style { shape browser }
+  }
+  metrics = external 'Metrics backend' 'Any OTLP backend for the senders\' own metrics'
+
+  // The stateful service is the user's own; only the guard in it comes from this project.
+  service = system 'Stateful service' 'Keeps state per routing key, for example latency percentiles per route' {
+    style { size large }
+    guard = component 'Receiver guard' 'Refuses versions below its floor; answers fence calls; starts closed until opened' {
+      #planned
+      technology 'Go, standard library only (step 2)'
+    }
+    app = component 'Service logic' 'The service\'s own handlers; saves, then answers 200' {
+      style { color customer }
+    }
+    guard -> app 'accepted requests'
+  }
+
+  lb = system 'Stateful load balancer' 'Keeps one owner per routing key, safe across scaling' {
+    style { color project; size large }
+    sender = container 'Sender' {
+      technology 'OpenTelemetry Collector Contrib, many instances'
+      icon tech:opentelemetry-icon
+      description 'Receives OTLP, keeps it on disk, sends each routing key to its one owner'
+
+      otlp = component 'OTLP receiver' 'Upstream; answers 503 when the queue is full' {
+        style { color muted }
+      }
+      queue = component 'Disk queue' 'Upstream file storage; keeps data until a receiver answers 200' {
+        style { color muted }
+      }
+      router = component 'Stateful load-balancing exporter' 'Splits a batch by routing key, picks each owner from the ring, adds ring-version' {
+        #planned
+        technology 'Go (step 3)'
+      }
+      ring = component 'Ring' 'Hash ring, same as upstream: crc32, 200 points per receiver' {
+        technology 'Go, built (step 1)'
+      }
+      proposer = component 'Proposer' 'One sender at a time: proposes and commits ring changes' {
+        #planned
+        technology 'Go (step 5)'
+      }
+      // Name not decided yet: decomplect picks it in step 4.
+      kubeExt = component 'Kubernetes store extension' 'The store adapter as a Collector extension, found by name' {
+        #planned
+        technology 'Go (step 4)'
+      }
+
+      otlp -> queue 'batches'
+      queue -> router 'batches'
+      router -> ring 'routing key'
+      router -> kubeExt 'reads, watches the ring'
+      proposer -> kubeExt 'propose, commit'
+    }
+    adapter = container 'Kubernetes store adapter' {
+      #planned
+      technology 'Go module (step 4)'
+      description 'Reads and writes the store with compare-and-swap on the versions'
+    }
+  }
+
+  kube = system 'Kubernetes API' 'Holds the store: a ConfigMap for the ring, a Lease for the proposer' {
+    icon tech:kubernetes
+  }
+
+  clients -> lb.sender.otlp 'OTLP'
+  lb.sender.router -> service.guard 'OTLP + ring-version'
+  lb.sender.kubeExt -> lb.adapter 'uses'
+  lb.sender.proposer -> service.guard 'fence calls'
+  lb.adapter -> kube 'compare-and-swap'
+  lb.sender -> metrics 'own metrics, OTLP'
+  operator -> lb.sender 'config'
+  operator -> service 'scales'
+  lb.sender.proposer -> kube 'watches wanted receivers'
+}
+
+deployment {
+  k8s = cluster 'Kubernetes cluster' {
+    ns = namespace 'Service namespace' {
+      senders = pod 'Sender pods' 'StatefulSet, each with a disk volume' {
+        instanceOf lb.sender
+      }
+      receivers = pod 'Service pods' 'StatefulSet' {
+        instanceOf service
+      }
+    }
+    api = instanceOf kube
+  }
+}
+
+views {
+  view index {
+    title 'Level 1 · System context'
+    include *
+  }
+  view containers of lb {
+    title 'Level 2 · Containers'
+    include *
+  }
+  view sender of lb.sender {
+    title 'Level 3 · Sender components'
+    include *
+    style lb.sender.router, lb.sender.proposer, lb.sender.kubeExt { border dashed }
+  }
+  view service of service {
+    title 'Level 3 · Stateful service with the receiver guard'
+    include *
+  }
+
+  // One request, start to finish (spec, "Normal work").
+  dynamic view request {
+    title 'Dynamic · One request through a sender'
+    variant sequence
+    clients -> lb.sender.otlp 'OTLP'
+    lb.sender.otlp -> lb.sender.queue 'saved to disk'
+    clients <- lb.sender.otlp '200'
+    lb.sender.queue -> lb.sender.router 'batch'
+    lb.sender.router -> lb.sender.ring 'owner of each key'
+    lb.sender.router -> service.guard 'part, ring-version N'
+    service.guard -> service.app 'version at or above floor'
+    lb.sender.router <- service.guard '200, or 503 below the floor'
+  }
+
+  // A ring change, for example 8 to 9 (spec, "Changing the ring").
+  dynamic view ringChange {
+    title 'Dynamic · A ring change'
+    variant sequence
+    lb.sender.proposer -> lb.adapter 'propose: next = 9'
+    lb.adapter -> kube 'compare-and-swap'
+    lb.sender.proposer -> service.guard 'fence call, ring-version 9'
+    service.guard -> service.guard 'floor = 9'
+    lb.sender.proposer <- service.guard '200'
+    lb.sender.proposer -> lb.adapter 'commit: current = 9'
+    lb.adapter -> kube 'compare-and-swap'
+    lb.sender.router <- lb.adapter 'sees current = 9'
+    lb.sender.router -> service.guard 'ring 9, ring-version 9'
+  }
+
+  // A receiver that started is opened with its start token (decision 9 in docs/decisions/store.md).
+  dynamic view openReceiver {
+    title 'Dynamic · Opening a receiver that started'
+    variant sequence
+    lb.sender.proposer -> service.guard 'fence call'
+    lb.sender.proposer <- service.guard '503, start token'
+    lb.sender.proposer -> lb.adapter 'fresh read'
+    lb.adapter -> kube 'reads'
+    lb.sender.proposer -> service.guard 'fence call, version and token'
+    lb.sender.proposer <- service.guard '200, open'
+  }
+
+  deployment view deployKube {
+    title 'Deployment · Kubernetes'
+    include *
+  }
+}

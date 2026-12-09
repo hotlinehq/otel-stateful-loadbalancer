@@ -4,8 +4,6 @@ import (
 	"context"
 	"slices"
 	"sync"
-
-	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
 )
 
 // Memory is an Adapter that keeps the state in this process, for tests of
@@ -55,7 +53,7 @@ func (m *Memory) Watch(ctx context.Context) (<-chan State, error) {
 	return watch, nil
 }
 
-// Swap writes the ring fields of to if Current and Next are still from's.
+// Swap writes to if Current and Next are still from's.
 func (m *Memory) Swap(_ context.Context, from, to State) error {
 	m.lock.Lock()
 	defer m.lock.Unlock()
@@ -67,21 +65,6 @@ func (m *Memory) Swap(_ context.Context, from, to State) error {
 	}
 	m.state.Current, m.state.Receivers = to.Current, slices.Clone(to.Receivers)
 	m.state.Next, m.state.NextReceivers = to.Next, slices.Clone(to.NextReceivers)
-	m.changed()
-	return nil
-}
-
-// Fence records receiver's fence at the pending version v.
-func (m *Memory) Fence(_ context.Context, receiver string, v ring.Version) error {
-	m.lock.Lock()
-	defer m.lock.Unlock()
-	if err := checkFence(m.state, v); err != nil {
-		return err
-	}
-	if m.state.Fenced[receiver] == v {
-		return nil
-	}
-	m.state.Fenced[receiver] = v
 	m.changed()
 	return nil
 }

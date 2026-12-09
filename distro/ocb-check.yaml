@@ -1,5 +1,6 @@
 # The smallest Collector someone else might build with the Collector builder
-# (ocb): a few core components and this repository's exporter. CI builds it
+# (ocb): a few core components, this repository's exporter and its ring
+# guard extension. CI builds it
 # on every pull request, so a change that would break an outside build fails
 # there (docs/decisions/scaffold.md). The versions are the pinned Collector
 # release; .github/scripts/update-collector.sh changes them.
@@ -11,11 +12,17 @@ dist:
 
 receivers:
   - gomod: go.opentelemetry.io/collector/receiver/otlpreceiver v0.166.0
+extensions:
+  - gomod: github.com/hotlinehq/otel-stateful-loadbalancer/extension/ringguardextension v0.0.0
+    path: ../extension/ringguardextension
 exporters:
   - gomod: go.opentelemetry.io/collector/exporter/debugexporter v0.166.0
   # As a user would list it, but taken from this checkout, not a tag.
   - gomod: github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter v0.0.0
     path: ../exporter/statefulloadbalancingexporter
+replaces:
+  # The core module, from this checkout until it is tagged.
+  - github.com/hotlinehq/otel-stateful-loadbalancer => ../../../
 providers:
   - gomod: go.opentelemetry.io/collector/confmap/provider/envprovider v1.72.0
   - gomod: go.opentelemetry.io/collector/confmap/provider/fileprovider v1.72.0

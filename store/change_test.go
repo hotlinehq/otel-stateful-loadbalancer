@@ -9,7 +9,7 @@ import (
 )
 
 // The change rules of docs/spec.md, "Changing the ring": propose, then
-// every receiver of the old ring fences, then commit.
+// the proposer fences every receiver of the old ring, then commit.
 var _ = Describe("Changing the ring", func() {
 	var sut *changeSUT
 
@@ -106,14 +106,20 @@ var _ = Describe("Changing the ring", func() {
 
 type changeSUT struct {
 	state store.State
+	// fencedAt is what the proposer keeps: per receiver, the highest
+	// version whose fence call it answered.
+	fencedAt map[string]ring.Version
 }
 
 func forNoRing() *changeSUT {
-	return &changeSUT{}
+	return &changeSUT{fencedAt: map[string]ring.Version{}}
 }
 
 func forRingInUse(version ring.Version, receivers ...string) *changeSUT {
-	return &changeSUT{state: store.State{Current: version, Receivers: receivers}}
+	return &changeSUT{
+		state:    store.State{Current: version, Receivers: receivers},
+		fencedAt: map[string]ring.Version{},
+	}
 }
 
 func (s *changeSUT) TryPropose(receivers ...string) error {
@@ -128,12 +134,10 @@ func (s *changeSUT) Propose(receivers ...string) {
 	Expect(s.TryPropose(receivers...)).WithOffset(1).To(Succeed())
 }
 
-// Fence records what a receiver writes through its adapter: "fenced at v".
+// Fence records what the proposer keeps when a receiver answers its
+// fence call at v.
 func (s *changeSUT) Fence(receiver string, v ring.Version) {
-	if s.state.Fenced == nil {
-		s.state.Fenced = map[string]ring.Version{}
-	}
-	s.state.Fenced[receiver] = v
+	s.fencedAt[receiver] = v
 }
 
 func (s *changeSUT) FenceAll(v ring.Version, receivers ...string) {
@@ -143,7 +147,7 @@ func (s *changeSUT) FenceAll(v ring.Version, receivers ...string) {
 }
 
 func (s *changeSUT) TryCommitWithGone(gone ...string) error {
-	next, err := store.Commit(s.state, gone)
+	next, err := store.Commit(s.state, s.fencedAt, gone)
 	if err == nil {
 		s.state = next
 	}
