@@ -1,0 +1,184 @@
+package store_test
+
+import (
+	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
+	"github.com/hotlinehq/otel-stateful-loadbalancer/store"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+)
+
+// The change rules of docs/spec.md, "Changing the ring": propose, then
+// every receiver of the old ring fences, then commit.
+var _ = Describe("Changing the ring", func() {
+	var sut *changeSUT
+
+	Context("with ring 8 of three receivers in use", func() {
+		BeforeEach(func() { sut = forRingInUse(8, "r-0", "r-1", "r-2") })
+
+		It("proposes the next version with the new list", func() {
+			sut.Propose("r-0", "r-1", "r-2", "r-3")
+			Expect(sut.Next()).To(Equal(ring.Version(9)))
+			Expect(sut.NextReceivers()).To(Equal([]string{"r-0", "r-1", "r-2", "r-3"}))
+			Expect(sut.Current()).To(Equal(ring.Version(8)))
+		})
+
+		It("refuses a second proposal while one is pending: one change at a time", func() {
+			sut.Propose("r-0", "r-1", "r-2", "r-3")
+			Expect(sut.TryPropose("r-0", "r-1")).To(MatchError(store.ErrChangePending))
+		})
+
+		It("refuses a proposal of the list already in use", func() {
+			Expect(sut.TryPropose("r-2", "r-0", "r-1")).To(MatchError(store.ErrSameReceivers))
+		})
+
+		It("refuses a proposal the ring could not be built from", func() {
+			Expect(sut.TryPropose()).To(MatchError(ring.ErrNoReceivers))
+			Expect(sut.TryPropose("r-0", "r-0")).To(MatchError(ring.ErrDuplicateReceiver))
+		})
+
+		It("refuses to commit with no change pending", func() {
+			Expect(sut.TryCommit()).To(MatchError(store.ErrNoChange))
+		})
+
+		It("refuses to commit until every receiver of the old ring fenced, so no two owners overlap", func() {
+			sut.Propose("r-0", "r-1", "r-2", "r-3")
+			sut.Fence("r-0", 9)
+			sut.Fence("r-1", 9)
+			err := sut.TryCommit()
+			Expect(err).To(MatchError(store.ErrNotAllFenced))
+			Expect(err).To(MatchError(ContainSubstring("r-2")))
+			Expect(sut.Current()).To(Equal(ring.Version(8)))
+		})
+
+		It("does not count a fence at an older version", func() {
+			sut.Propose("r-0", "r-1", "r-2", "r-3")
+			sut.Fence("r-0", 9)
+			sut.Fence("r-1", 9)
+			sut.Fence("r-2", 8)
+			Expect(sut.TryCommit()).To(MatchError(store.ErrNotAllFenced))
+		})
+
+		It("commits once every receiver of the old ring fenced", func() {
+			sut.Propose("r-0", "r-1", "r-2", "r-3")
+			sut.FenceAll(9, "r-0", "r-1", "r-2")
+			sut.Commit()
+			Expect(sut.Current()).To(Equal(ring.Version(9)))
+			Expect(sut.Receivers()).To(Equal([]string{"r-0", "r-1", "r-2", "r-3"}))
+			Expect(sut.Next()).To(BeZero())
+			Expect(sut.NextReceivers()).To(BeEmpty())
+		})
+
+		It("commits when a receiver that did not fence is really gone", func() {
+			sut.Propose("r-0", "r-1")
+			sut.FenceAll(9, "r-0", "r-1")
+			sut.CommitWithGone("r-2")
+			Expect(sut.Current()).To(Equal(ring.Version(9)))
+		})
+
+		It("never lets the caller's list change the state afterwards", func() {
+			receivers := []string{"r-0", "r-1", "r-2", "r-3"}
+			sut.Propose(receivers...)
+			receivers[0] = "changed"
+			Expect(sut.NextReceivers()).To(Equal([]string{"r-0", "r-1", "r-2", "r-3"}))
+		})
+	})
+
+	Context("with no ring yet", func() {
+		BeforeEach(func() { sut = forNoRing() })
+
+		It("makes ring 1 right away, since no receiver has to fence", func() {
+			sut.Propose("r-0", "r-1")
+			sut.Commit()
+			Expect(sut.Current()).To(Equal(ring.Version(1)))
+			Expect(sut.Receivers()).To(Equal([]string{"r-0", "r-1"}))
+		})
+
+		It("only ever raises the version, change after change", func() {
+			seen := sut.ChangeRepeatedly(20)
+			Expect(seen).To(HaveLen(20))
+			for i := 1; i < len(seen); i++ {
+				Expect(seen[i]).To(BeNumerically(">", seen[i-1]))
+			}
+		})
+	})
+})
+
+type changeSUT struct {
+	state store.State
+}
+
+func forNoRing() *changeSUT {
+	return &changeSUT{}
+}
+
+func forRingInUse(version ring.Version, receivers ...string) *changeSUT {
+	return &changeSUT{state: store.State{Current: version, Receivers: receivers}}
+}
+
+func (s *changeSUT) TryPropose(receivers ...string) error {
+	next, err := store.Propose(s.state, receivers)
+	if err == nil {
+		s.state = next
+	}
+	return err
+}
+
+func (s *changeSUT) Propose(receivers ...string) {
+	Expect(s.TryPropose(receivers...)).WithOffset(1).To(Succeed())
+}
+
+// Fence records what a receiver writes through its adapter: "fenced at v".
+func (s *changeSUT) Fence(receiver string, v ring.Version) {
+	if s.state.Fenced == nil {
+		s.state.Fenced = map[string]ring.Version{}
+	}
+	s.state.Fenced[receiver] = v
+}
+
+func (s *changeSUT) FenceAll(v ring.Version, receivers ...string) {
+	for _, receiver := range receivers {
+		s.Fence(receiver, v)
+	}
+}
+
+func (s *changeSUT) TryCommitWithGone(gone ...string) error {
+	next, err := store.Commit(s.state, gone)
+	if err == nil {
+		s.state = next
+	}
+	return err
+}
+
+func (s *changeSUT) TryCommit() error {
+	return s.TryCommitWithGone()
+}
+
+func (s *changeSUT) CommitWithGone(gone ...string) {
+	Expect(s.TryCommitWithGone(gone...)).WithOffset(1).To(Succeed())
+}
+
+func (s *changeSUT) Commit() {
+	Expect(s.TryCommit()).WithOffset(1).To(Succeed())
+}
+
+// ChangeRepeatedly grows the ring by one receiver n times, each change
+// fenced by every old receiver, and returns the versions in use after each.
+func (s *changeSUT) ChangeRepeatedly(n int) []ring.Version {
+	var seen []ring.Version
+	receivers := []string{}
+	for i := range n {
+		old := receivers
+		receivers = append(append([]string{}, old...), "r-"+string(rune('a'+i)))
+		Expect(s.TryPropose(receivers...)).WithOffset(1).To(Succeed())
+		s.FenceAll(s.state.Next, old...)
+		Expect(s.TryCommit()).WithOffset(1).To(Succeed())
+		seen = append(seen, s.state.Current)
+	}
+	return seen
+}
+
+func (s *changeSUT) Current() ring.Version   { return s.state.Current }
+func (s *changeSUT) Next() ring.Version      { return s.state.Next }
+func (s *changeSUT) Receivers() []string     { return s.state.Receivers }
+func (s *changeSUT) NextReceivers() []string { return s.state.NextReceivers }

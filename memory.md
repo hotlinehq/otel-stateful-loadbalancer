@@ -12,8 +12,9 @@ Decisions already made, so a new session does not dig through old threads and pu
 ## Decisions by topic
 
 - Scaffold: modules, guardrails taken from Hotline, the outside build check, the image (Peter, 2026-12-09): [docs/decisions/scaffold.md](docs/decisions/scaffold.md).
+- Store: where the change rules live, compare-and-swap by versions, fences, the ring's parity with upstream: [docs/decisions/store.md](docs/decisions/store.md).
 
 ## Status
 
-- Built: the scaffold, with `ring.ParseVersion` (the version header) and a placeholder exporter that refuses to start.
-- Next: work plan step 1, `ring` and `store`.
+- Built: the scaffold; step 1, the hash ring, the store's state and change rules, and the in-memory adapter. The exporter is a placeholder that refuses to start.
+- Next: work plan step 2, the receiver guard. Open: cap the version a request may raise the floor to (code review of the scaffold).

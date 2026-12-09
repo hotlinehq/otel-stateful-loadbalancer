@@ -21,9 +21,14 @@ exclude:
 
 components:
   ring: { in: ring }
+  store: { in: store }
 
 # Each package names the core packages it may use. ring uses none: it
 # lists only itself, because the tool needs every entry to name one.
 deps:
   ring:
+    mayDependOn: [ring]
+  # The store's state names ring versions, and Propose checks that a ring
+  # can be built from the new list (Peter, 2026-12-09, work plan step 1).
+  store:
     mayDependOn: [ring]
