@@ -6,7 +6,7 @@ An OpenTelemetry Collector load balancer that keeps one owner per routing key, s
 
 - **Ask before building.** Describe each problem in plain words first, with the fix and its tests, and build only after Peter agrees. Research, plans and drafts of tests are fine without asking.
 - **Ask one question at a time** with the decomplect skill, in its Interview shape, in a plain message, never a multiple choice card (Peter, 2026-12-09): numbered (Q1, Q2, ...), two to four sentences of context, the question, your pick with a reason, and a small tradeoff table (today's behaviour first, must rows first, 🟢 🟡 🔴 ?, a "Flips if" line for a close call). Record each answer in `docs/decisions/`, its "Flips if" as "Revisit if".
-- **Plain words.** Short replies, simple sentences, no abbreviations or arrow chains. Define every term of jargon (fence, floor, ring version, proposer) when you use it.
+- **Plain words.** Short replies, simple sentences, no abbreviations or arrow chains. Define every term of jargon (fence, floor, ring version, proposer) when you use it. The project's words are in [GLOSSARY.md](GLOSSARY.md); keep it up to date.
 - **Generic names only.** Nothing in code, config, headers or the image is tied to one product (spec rule 5). Decomplect decides every new or changed name before it is shown to Peter.
 - **Question every type** before adding or keeping it: a wrapper that only carries values another type holds goes, and a name says what it is.
 - **Ask before changing a contract**: the exported functions and types a module offers, a config key, a header.

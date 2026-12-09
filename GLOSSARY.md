@@ -1,0 +1,99 @@
+# Glossary
+
+This project is an OpenTelemetry Collector load balancer that sends all data for one routing key to one receiver, and never to two at once, even while receivers are added or removed. Each word below has a short definition and the words to avoid for it. Use these words in code, config, docs and replies, and check every new name against this list. The design behind them: [docs/spec.md](docs/spec.md).
+
+## Who is involved
+
+**Client**:
+A program that sends telemetry over OTLP to the senders and keeps its own retry queue.
+_Avoid_: app, producer
+
+**Sender**:
+A Collector pod built from this repository's image. It receives OTLP, saves it to its disk queue, and forwards each part to the owner of its routing key.
+_Avoid_: balancer, gateway, proxy, exporter (the exporter is the component inside the sender)
+
+**Receiver**:
+An instance of the stateful service behind the senders. It keeps state per routing key, so it must get all data for a key, and never share a key with another receiver.
+_Avoid_: backend, target, endpoint, consumer, node
+
+**Owner**:
+The one receiver a ring maps a routing key to.
+_Avoid_: leader, primary, shard
+
+**Proposer**:
+The one process that starts and commits a ring change, chosen through the adapter. In Kubernetes: the sender that holds the proposer Lease.
+_Avoid_: leader, coordinator, controller
+
+## Routing
+
+**Routing key**:
+The attributes that decide the owner, for example integration, domain and route.
+_Avoid_: hash key, partition key, shard key
+
+**Ring**:
+The rule that maps a routing key to its owner: a consistent hash ring built from a list of receivers, the same as the upstream `loadbalancing` exporter's (crc32, 200 points per receiver). Only senders use it.
+_Avoid_: hash table, partition map, topology
+
+**Point**:
+One of the places a receiver takes on the ring. A key belongs to the first point at or after its own place.
+_Avoid_: virtual node, token, slot
+
+**Ring version**:
+A number that names one ring and only goes up, stored with the ring's list of receivers, for example `8 = [r-0, r-1, r-2]`. Senders send it in the `ring-version` header.
+_Avoid_: epoch, generation, term, revision (a revision is the store's own number for each write)
+
+**Current**:
+The version of the ring senders use now.
+_Avoid_: active, live
+
+**Next**:
+The version of the ring being changed to, while a change is pending; 0 when none is.
+_Avoid_: target, desired, proposed
+
+## Changing the ring
+
+**Ring change**:
+Moving from ring N to ring N+1: propose, fence, commit, switch. One at a time, never rolled back.
+_Avoid_: rebalance, migration, resharding
+
+**Propose**:
+The proposer writes Next = Current + 1 with the new list of receivers.
+_Avoid_: prepare, plan
+
+**Fence**:
+A receiver raises its floor to Next and so refuses everything older, then writes "fenced at Next" to the store. The written record is its acknowledgement.
+_Avoid_: lock, freeze, drain, ack (on its own: say "fenced at N")
+
+**Floor**:
+The lowest ring version a receiver accepts. It only goes up.
+_Avoid_: minimum version, watermark, threshold
+
+**Commit**:
+The proposer makes Next the Current, once every receiver of the current ring has fenced or is gone.
+_Avoid_: finish, apply, activate
+
+**Switch**:
+A sender sees the new Current and starts routing with that ring and its version, both together.
+_Avoid_: cutover, flip, reload
+
+**Gone**:
+A receiver that can never accept a request again. In Kubernetes: its pod object is deleted, not merely not ready.
+_Avoid_: down, dead, unhealthy, removed
+
+## Store
+
+**Store**:
+The one agreed place for the ring versions, their lists of receivers and the fences. In Kubernetes: a ConfigMap and Leases.
+_Avoid_: database, registry, config
+
+**Adapter**:
+The piece that talks to one kind of store (in memory for tests, Kubernetes first). The core reaches every store only through it.
+_Avoid_: backend, driver, provider, plugin
+
+**Compare-and-swap**:
+A write that happens only if the store still holds what the writer read; otherwise it fails and the writer reads again. Here "what it read" is the pair of versions, Current and Next.
+_Avoid_: CAS (spell it out), optimistic lock, conditional update
+
+**Fresh read**:
+A read from the store itself, never from a cache. A receiver accepts nothing before one.
+_Avoid_: sync, refresh
