@@ -38,7 +38,9 @@ jobs:
       - name: build contrib with the exporter
         run: make contrib
       - name: the program has the exporter
-        run: dist/linux_${{ matrix.arch }}/otelcol-contrib-stateful-loadbalancer components | grep -q 'name: stateful_loadbalancing'
+        # A block, because a plain YAML value cannot hold ": " (in the grep).
+        run: |
+          dist/linux_${{ matrix.arch }}/otelcol-contrib-stateful-loadbalancer components | grep -q 'name: stateful_loadbalancing'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: collector-${{ matrix.arch }}
