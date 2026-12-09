@@ -1,0 +1,29 @@
+# Scaffold decisions
+
+Plan reviewed with Peter on 2026-12-09.
+
+## Modules
+
+1. **A core module, and each adapter as a plain Go module plus a thin Collector extension (Peter, 2026-12-09, Q1).** The receiver guard is imported by the stateful service, which is not a Collector, so the core (`ring`, `store`, `receiver`) uses only the standard library. Each store adapter (Kubernetes first, Redis or others later) is a plain Go module that the service and the extension both use, and a Collector extension around it that the exporter finds by name. Someone building their own Collector with the builder (`ocb`) lists the exporter and the adapter extensions they want; a Kubernetes user never downloads a Redis client. Our image holds every adapter. Revisit if the receiver guard moves out of this repository.
+2. **Each Collector component is a module in a folder named like its package**, as in contrib (`exporter/statefulloadbalancingexporter`). The builder names each import after its folder, and a folder called `exporter` would clash with the Collector's own `exporter` package in the code it writes.
+3. **One pinned Collector release** (`.github/scripts/collector.env`, v0.166.0 today). Every Collector module a module here names is at that release, and every `go` line equals the release's (go 1.26.0), so the exporter drops into anyone's build of that release without changing what the rest of it gets. `check-collector-pins.sh` enforces both; `update-collector.sh` moves everything at once. Test-only libraries are held to versions that keep the `go` line (Ginkgo v2.35.0, since v2.36.0 needs go 1.26.7).
+
+## Guardrails taken from Hotline
+
+Taken as they are: tests first with Ginkgo, Gomega and a SUT struct per test; Interview mode for questions; decomplect before every push; an independent code review agent and `/security-review` before a code pull request; golangci-lint v2.15 with Hotline's linters and `nolintlint`, and no new skips without Peter; package arrows checked by go-arch-lint; no `time.Sleep` in tests; every goroutine through a panic catcher; every function 100% covered; flaky tests logged and fixed; nightly fuzzing and mutation tests with Gremlins v0.7.0; actions pinned to commits with Dependabot; distroless non-root image with SBOM, provenance, cosign signature, smoke test and weekly clean-up of old `sha-` builds.
+
+Changed:
+- **Race detector on every pull request (Peter, 2026-12-09, Q2).** Hotline runs it nightly because it made its CI too slow. Here the code is small and its whole point is the order of parallel steps (fence, acknowledge, switch), so a race is the likeliest bug. Revisit if the race run takes over 10 minutes.
+- The core's "standard library only" rule is a check of its own (`check-core-imports.sh`), on top of go-arch-lint.
+- The session-start hook loads decomplect from `plugins/decomplect/skills/decomplect`, where the skill lives now.
+
+Left out: the k6 load test, Mac signing, Gherkin and godog, the Hotline GitHub action in lint, and the diagram and lineage skills.
+
+Added: a TLA+ check. A pull request that changes `docs/tla/` runs the five broken-on-purpose checks, which must each find two writers; the full run of the real algorithm is nightly.
+
+## Outside builds and the image
+
+4. **Every pull request builds the smallest outside Collector** (`distro/ocb-check.yaml`) with the standard builder, without this repository's `go.work`, and checks that the exporter is in it and is reached by a config that uses it.
+5. **The image is contrib's own list plus ours**, made by `update-collector.sh` from contrib's `manifest.yaml` and `config.yaml` at the pinned release, never edited by hand; CI fails when they differ. Contrib's OBI component is built from a source folder its own `scripts/prepare-obi.sh` makes, so the build checks out the releases repository at the same tag in `_upstream/` and runs that script there. The image starts with contrib's default config, so it behaves as stock contrib until the exporter is configured.
+6. **Image name `ghcr.io/hotlinehq/otelcol-contrib-stateful-loadbalancer` (Peter, 2026-12-09, Q3)**: it says it is a whole contrib Collector with the stateful load balancer. Tags `edge` and `sha-<commit>` on every push to main; no release tags yet. Revisit if this repository never publishes anything else, so one name for repository and image is simpler.
+7. **Each platform builds on its own native GitHub machine** (`ubuntu-24.04`, `ubuntu-24.04-arm`), side by side, with no emulation; the image only copies the two programs. The full contrib build takes long, so it runs on main only; pull requests run the outside build check instead.

@@ -1,0 +1,29 @@
+# The allowed arrows between the core module's packages, the same check as
+# Hotline's (docs/decisions/scaffold.md): an import not listed here fails
+# `make lint` and CI. A new arrow needs Peter's agreement. The core imports
+# only the standard library (.github/scripts/check-core-imports.sh); the Collector
+# components and adapters are modules of their own and are not listed.
+version: 3
+workdir: .
+
+allow:
+  depOnAnyVendor: false
+  deepScan: true
+
+excludeFiles:
+  - "^.*_test\\.go$"
+
+exclude:
+  - exporter
+  - distro
+  - _upstream
+  - .github
+
+components:
+  ring: { in: ring }
+
+# Each package names the core packages it may use. ring uses none: it
+# lists only itself, because the tool needs every entry to name one.
+deps:
+  ring:
+    mayDependOn: [ring]

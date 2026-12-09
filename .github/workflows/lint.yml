@@ -1,0 +1,43 @@
+# Lint and the repository's own checks, the same as Hotline's
+# (docs/decisions/scaffold.md).
+name: lint
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.27.4'
+          check-latest: false
+          cache-dependency-path: '**/go.sum'
+      - name: tests never sleep
+        run: bash .github/scripts/check-test-waits.sh
+      - name: goroutines run through a panic catcher
+        run: bash .github/scripts/check-goroutines.sh
+      - name: the core imports only the standard library
+        run: bash .github/scripts/check-core-imports.sh
+      - name: Collector modules and go lines match the pinned release
+        run: bash .github/scripts/check-collector-pins.sh
+      # Every arrow between the core's packages is on the allowed list in
+      # .go-arch-lint.yml; a new one fails here until Peter agrees to it.
+      - name: package arrows
+        run: go run github.com/fe3dback/go-arch-lint@v1.19.3 check --project-path .
+      - name: the fuzz targets build
+        run: go vet ./...
+      - name: golangci-lint core
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+        with:
+          version: v2.15
+          working-directory: .
+      - name: golangci-lint exporter
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+        with:
+          version: v2.15
+          working-directory: ./exporter/statefulloadbalancingexporter

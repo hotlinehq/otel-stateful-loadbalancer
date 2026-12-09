@@ -1,0 +1,9 @@
+/distro/_build/
+/dist/
+/_upstream/
+/cover.out
+/cover.func.txt
+cover.part
+/docs/tla/states/
+/docs/tla/*.jar
+/docs/tla/*_TTrace_*

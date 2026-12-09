@@ -1,0 +1,24 @@
+# Keeps pinned things up to date, as in Hotline (docs/decisions/scaffold.md).
+# The Collector modules are left out: they move together, to one release,
+# with .github/scripts/update-collector.sh.
+version: 2
+updates:
+  # The GitHub Actions, pinned to exact commits.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  # The image's pinned base, for Debian's security fixes.
+  - package-ecosystem: docker
+    directory: /distro
+    schedule:
+      interval: weekly
+  - package-ecosystem: gomod
+    directories:
+      - /
+      - /exporter/statefulloadbalancingexporter
+    schedule:
+      interval: weekly
+    ignore:
+      - dependency-name: go.opentelemetry.io/collector*
+      - dependency-name: github.com/open-telemetry/opentelemetry-collector-contrib*
