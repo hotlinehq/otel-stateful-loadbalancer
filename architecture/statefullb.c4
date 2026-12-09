@@ -1,6 +1,6 @@
 // C4 model of the stateful load balancer (LikeC4), drawn from docs/spec.md, docs/work-plan.md
 // and docs/decisions/scaffold.md. Views: index = level 1 context, containers = level 2,
-// sender and service = level 3, request and ringChange = dynamic, deployKube = deployment.
+// sender and service = level 3, request, ringChange and openReceiver = dynamic, deployKube = deployment.
 // Built so far: the ring and the store's change rules (step 1). Everything else is the plan.
 // Colours are tokens here; their exact light-theme values live in likec4.config.json.
 
@@ -55,7 +55,7 @@ model {
   // The stateful service is the user's own; only the guard in it comes from this project.
   service = system 'Stateful service' 'Keeps state per routing key, for example latency percentiles per route' {
     style { size large }
-    guard = component 'Receiver guard' 'Refuses versions below its floor; fences, then acknowledges' {
+    guard = component 'Receiver guard' 'Refuses versions below its floor; answers fence calls; starts closed until opened' {
       #planned
       technology 'Go, standard library only (step 2)'
     }
@@ -108,14 +108,14 @@ model {
     }
   }
 
-  kube = system 'Kubernetes API' 'Holds the store: a ConfigMap for the ring, a Lease per receiver and for the proposer' {
+  kube = system 'Kubernetes API' 'Holds the store: a ConfigMap for the ring, a Lease for the proposer' {
     icon tech:kubernetes
   }
 
   clients -> lb.sender.otlp 'OTLP'
   lb.sender.router -> service.guard 'OTLP + ring-version'
   lb.sender.kubeExt -> lb.adapter 'uses'
-  service.guard -> lb.adapter 'reads, fences, acknowledges'
+  lb.sender.proposer -> service.guard 'fence calls'
   lb.adapter -> kube 'compare-and-swap'
   lb.sender -> metrics 'own metrics, OTLP'
   operator -> lb.sender 'config'
@@ -176,13 +176,25 @@ views {
     variant sequence
     lb.sender.proposer -> lb.adapter 'propose: next = 9'
     lb.adapter -> kube 'compare-and-swap'
-    service.guard <- lb.adapter 'sees next = 9'
+    lb.sender.proposer -> service.guard 'fence call, ring-version 9'
     service.guard -> service.guard 'floor = 9'
-    service.guard -> lb.adapter 'fenced at 9'
+    lb.sender.proposer <- service.guard '200'
     lb.sender.proposer -> lb.adapter 'commit: current = 9'
     lb.adapter -> kube 'compare-and-swap'
     lb.sender.router <- lb.adapter 'sees current = 9'
     lb.sender.router -> service.guard 'ring 9, ring-version 9'
+  }
+
+  // A receiver that started is opened with its start token (decision 9 in docs/decisions/store.md).
+  dynamic view openReceiver {
+    title 'Dynamic · Opening a receiver that started'
+    variant sequence
+    lb.sender.proposer -> service.guard 'fence call'
+    lb.sender.proposer <- service.guard '503, start token'
+    lb.sender.proposer -> lb.adapter 'fresh read'
+    lb.adapter -> kube 'reads'
+    lb.sender.proposer -> service.guard 'fence call, version and token'
+    lb.sender.proposer <- service.guard '200, open'
   }
 
   deployment view deployKube {

@@ -35,8 +35,6 @@
     <text x="1598" y="55">Ring change</text>
     <rect x="1250" y="76" width="18" height="18" rx="4" fill="#EEF4FF" stroke="#2563EB" stroke-width="2"/>
     <text x="1278" y="91">Store</text>
-    <line x1="1420" y1="85" x2="1458" y2="85" stroke="#475569" stroke-width="2" stroke-dasharray="6 5"/>
-    <text x="1468" y="91">Watch</text>
   </g>
 
   <!-- Telemetry sources -->
@@ -111,9 +109,9 @@
     <circle cx="1003" cy="291" r="7" fill="#F59E0B"/><text x="1018" y="296">owns its keys alone</text>
     <circle cx="1003" cy="396" r="7" fill="#10B981"/><text x="1018" y="401">owns its keys alone</text>
     <circle cx="1003" cy="501" r="7" fill="#EC4899"/><text x="1018" y="506">owns its keys alone</text>
-    <text x="940" y="330">guard: refuses versions below its floor</text>
-    <text x="940" y="435">guard: refuses versions below its floor</text>
-    <text x="940" y="540">guard: refuses versions below its floor</text>
+    <text x="940" y="330">guard: refuses versions below its floor; plain HTTP</text>
+    <text x="940" y="435">guard: refuses versions below its floor; plain HTTP</text>
+    <text x="940" y="540">guard: refuses versions below its floor; plain HTTP</text>
   </g>
   <g font-size="13" font-weight="700" fill="#155E75">
     <rect x="1300" y="280" width="84" height="26" rx="13" fill="#ECFEFF" stroke="#0E7490" stroke-width="1.5"/>
@@ -138,23 +136,20 @@
   <!-- Store -->
   <rect x="900" y="625" width="520" height="180" rx="20" fill="#EEF4FF" stroke="#2563EB" stroke-width="2" filter="url(#shadow)"/>
   <text x="924" y="662" font-size="20" font-weight="700" fill="#1E3A8A">Store</text>
-  <text x="992" y="662" font-size="14" fill="#1E40AF">Kubernetes: a ConfigMap and Leases</text>
+  <text x="992" y="662" font-size="14" fill="#1E40AF">Kubernetes: a ConfigMap and a Lease</text>
   <g style="white-space: pre" font-size="15" fill="#1E3A8A" font-family="'SF Mono', Menlo, Consolas, monospace">
     <text x="924" y="696">current = 8   [r-0, r-1, r-2]</text>
     <text x="924" y="722">next    = 9   [r-0, r-1, r-2, r-3]</text>
-    <text x="924" y="748">fenced at 9:  r-0, r-1</text>
+    <text x="924" y="748">proposer:     sender-1 (Lease)</text>
   </g>
   <text x="924" y="784" font-size="14" fill="#1E40AF">Every write is a compare-and-swap on the versions.</text>
   <!-- Proposer writes the store -->
-  <path d="M790,662 L896,690" fill="none" stroke="#7C3AED" stroke-width="2.5" marker-end="url(#arrowPurple)"/>
+  <path d="M790,690 L896,700" fill="none" stroke="#7C3AED" stroke-width="2.5" marker-end="url(#arrowPurple)"/>
   <text x="800" y="728" font-size="13" font-weight="700" fill="#5B21B6">propose,</text>
   <text x="800" y="746" font-size="13" font-weight="700" fill="#5B21B6">commit</text>
-  <!-- Receivers fence and acknowledge -->
-  <path d="M1160,580 L1160,621" fill="none" stroke="#2563EB" stroke-width="2.5" marker-end="url(#arrowBlue)"/>
-  <text x="1172" y="606" font-size="13" font-weight="700" fill="#1E40AF">read the store, fence, acknowledge</text>
-  <!-- Senders watch the committed ring -->
-  <path d="M898,645 C850,645 840,575 794,575" fill="none" stroke="#475569" stroke-width="2" stroke-dasharray="6 5" marker-end="url(#arrow)"/>
-  <text x="806" y="628" font-size="12" font-weight="700" fill="#475569">watch</text>
+  <!-- Proposer fences receivers -->
+  <path d="M790,640 C880,640 930,620 960,584" fill="none" stroke="#7C3AED" stroke-width="2.5" marker-end="url(#arrowPurple)"/>
+  <text x="822" y="612" font-size="13" font-weight="700" fill="#5B21B6">fence calls</text>
 
   <!-- Rules -->
   <rect x="1490" y="180" width="250" height="400" rx="20" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="2"/>
@@ -190,9 +185,9 @@
   <g font-size="14" fill="#4C1D95">
     <text x="80" y="920">The proposer writes next = 9</text>
     <text x="80" y="942">with the new list of receivers.</text>
-    <text x="510" y="920">Each receiver of ring 8 raises its</text>
-    <text x="510" y="942">floor to 9, then writes "fenced at 9".</text>
-    <text x="940" y="920">When all have acknowledged, or are</text>
+    <text x="510" y="920">The proposer calls each receiver of ring 8:</text>
+    <text x="510" y="942">it raises its floor to 9, then answers 200.</text>
+    <text x="940" y="920">When all have answered, or are</text>
     <text x="940" y="942">really gone, it writes current = 9.</text>
     <text x="1370" y="920">Each sender builds ring 9 and sends</text>
     <text x="1370" y="942">with version 9. Until then: 503, retry.</text>

@@ -73,8 +73,13 @@ EXTENDS Naturals, FiniteSets
 \*   Break      = "none" for the real algorithm. Any other value breaks ONE
 \*                rule of the spec on purpose, to show that the rule is
 \*                needed: the checker must then find two writers.
-\*                  "ackFirst"     a receiver may acknowledge before it fences
-\*                  "blindRestart" a receiver restarts without reading the store
+\*                  "ackFirst"     a receiver answers a fence call without
+\*                                 raising its floor
+\*                  "blindRestart" a receiver restarts open, floor 0
+\*                  "diskFloor"    a receiver restarts open, with the floor
+\*                                 it had before (kept on disk)
+\*                  "closedStart"  a started receiver opens on a fence call
+\*                                 with any start token, even an old one
 \*                  "mixedHeader"  a sender puts the newest version number on a
 \*                                 request it routed with an older ring
 \*                  "falseGone"    the commit does not wait for receivers: the
@@ -124,13 +129,17 @@ VARIABLES
   \* --- the store (in Kubernetes: a ConfigMap and Leases) ---
   current,   \* the committed ring version; senders may route with it
   next,      \* a proposed version that is not committed yet; 0 means none
-  acks,      \* acks[p]: the highest version receiver p wrote "I am fenced at"
-            \* to the store; 0 means none. It never goes down, as in the code.
+  acks,      \* acks[q][p]: the highest version receiver p answered proposer
+            \* q's fence call for; 0 means none. Kept by the proposer.
   voted,     \* senders that wrote "I am paused" (only used in mode "vote")
 
   \* --- each receiver ---
   up,        \* up[p] is TRUE while receiver p is running
   floor,     \* floor[p] is the lowest version receiver p accepts
+  closed,    \* closed[p]: receiver p started and was not opened yet; it
+            \* refuses every versioned request and reports "not ready"
+  inc,       \* inc[p]: receiver p's start token, new on every start. The model
+            \* counts starts; the real receiver picks a random value.
 
   \* --- each sender ---
   view,      \* view[t] is the ring version sender t routes with right now
@@ -140,9 +149,15 @@ VARIABLES
   seen,      \* seen[q] = <<current, next>> as proposer q last read them from
             \* the store. It may be out of date: another proposer may have
             \* written since.
+  tok,       \* tok[q][p]: the start token proposer q last got from receiver p
+  tokRead,   \* tokRead[q][p]: proposer q read the store after it got tok[q][p]
 
   \* --- the network ---
   msgs,      \* requests sent and not yet handled by a receiver
+  fmsgs,     \* fence calls: an empty request with the version header, and
+            \* to open a started receiver also its start token (t; 0 = none),
+            \* from a proposer to a receiver, not yet handled
+  freps,     \* answers to fence calls, not yet picked up by the proposer
   replies,   \* "200 OK" replies sent and not yet picked up by a sender
 
   \* --- bookkeeping, only for checking the rules ---
@@ -154,7 +169,8 @@ VARIABLES
 
 \* All variables in one list, for the lines that say "nothing else changes".
 vars == <<current, next, acks, voted, up, floor, view, queue, msgs, replies,
-          saved, accVer, accPod, twoWriters, crashes, seen>>
+          saved, accVer, accPod, twoWriters, crashes, seen, fmsgs, freps,
+          closed, inc, tok, tokRead>>
 
 Routes == {"r1", "r2"}
 
@@ -165,13 +181,18 @@ AllMsgs == [t : T1, c : Calls, v : 1..MaxVer, d : T2]
 \* The larger of two numbers.
 Max(x, y) == IF x > y THEN x ELSE y
 
+
 (*****************************************************************************)
 (* THE FIRST STATE                                                           *)
 (*****************************************************************************)
 
 Init ==
   /\ current = 1 /\ next = 0 /\ voted = {}                \* ring 1, no change pending
-  /\ acks = [p \in T2 |-> 0]                              \* nobody fenced yet
+  /\ acks = [q \in Proposers |-> [p \in T2 |-> 0]]       \* nobody fenced yet
+  /\ fmsgs = {} /\ freps = {}
+  /\ closed = [p \in T2 |-> FALSE] /\ inc = [p \in T2 |-> 0]
+  /\ tok = [q \in Proposers |-> [p \in T2 |-> 0]]
+  /\ tokRead = [q \in Proposers |-> [p \in T2 |-> TRUE]]
   /\ up = [p \in T2 |-> TRUE]                             \* all receivers run
   /\ floor = [p \in T2 |-> 1]                             \* and accept version 1 and up
   /\ view = [t \in T1 |-> 1]                              \* all senders use ring 1
@@ -207,7 +228,7 @@ Send(t, c) ==
      IN /\ m \notin msgs
         /\ msgs' = msgs \cup {m}
   /\ UNCHANGED <<current, next, acks, voted, up, floor, view, queue, replies,
-                 saved, accVer, accPod, twoWriters, crashes, seen>>
+                 saved, accVer, accPod, twoWriters, crashes, seen, fmsgs, freps, closed, inc, tok, tokRead>>
 
 \* Sender t reads the store and takes the committed ring.
 \* WHEN: its view is older than the committed version.
@@ -218,7 +239,7 @@ Switch(t) ==
   /\ view' = [view EXCEPT ![t] = current]
   /\ voted' = voted \ {t}
   /\ UNCHANGED <<current, next, acks, up, floor, queue, msgs, replies, saved,
-                 accVer, accPod, twoWriters, crashes, seen>>
+                 accVer, accPod, twoWriters, crashes, seen, fmsgs, freps, closed, inc, tok, tokRead>>
 
 \* A "200 OK" reply reaches its sender.
 \* WHAT: the reply is used up and the call leaves the sender's disk.
@@ -228,21 +249,22 @@ GotReply(rep) ==
   /\ replies' = replies \ {rep}
   /\ queue' = [queue EXCEPT ![rep.t] = @ \ {rep.c}]
   /\ UNCHANGED <<current, next, acks, voted, up, floor, view, msgs, saved,
-                 accVer, accPod, twoWriters, crashes, seen>>
+                 accVer, accPod, twoWriters, crashes, seen, fmsgs, freps, closed, inc, tok, tokRead>>
 
 \* Only in mode "vote" (the failed draft): sender t pauses and writes its vote.
 Vote(t) ==
   /\ Mode = "vote" /\ next # 0 /\ t \notin voted
   /\ voted' = voted \cup {t}
   /\ UNCHANGED <<current, next, acks, up, floor, view, queue, msgs, replies,
-                 saved, accVer, accPod, twoWriters, crashes, seen>>
+                 saved, accVer, accPod, twoWriters, crashes, seen, fmsgs, freps, closed, inc, tok, tokRead>>
 
 (* ----------------------------- receivers -------------------------------- *)
 
 \* A request m arrives at its receiver m.d.
 \* WHEN: the request is on the wire and the receiver is running.
 \* WHAT: the request leaves the wire, and then one of two things:
-\*   - its version is below the receiver's floor: refused (a 503). Nothing
+\*   - the receiver is closed, or the version is below its floor: refused
+\*     (a 503). Nothing
 \*     else changes; the sender still has the call and will send it again.
 \*   - otherwise: accepted. The floor rises to the request's version, the
 \*     call is saved, and a "200 OK" goes on the wire.
@@ -252,7 +274,7 @@ Vote(t) ==
 Handle(m) ==
   /\ m \in msgs /\ up[m.d]
   /\ msgs' = msgs \ {m}
-  /\ IF m.v < floor[m.d]
+  /\ IF closed[m.d] \/ m.v < floor[m.d]
      THEN UNCHANGED <<floor, saved, replies, accVer, accPod, twoWriters>>
      ELSE LET r == RouteOf[m.c] IN
           /\ floor' = [floor EXCEPT ![m.d] = Max(@, m.v)]
@@ -264,30 +286,31 @@ Handle(m) ==
              THEN /\ accVer' = [accVer EXCEPT ![r] = m.v]
                   /\ accPod' = [accPod EXCEPT ![r] = m.d]
              ELSE UNCHANGED <<accVer, accPod>>
-  /\ UNCHANGED <<current, next, acks, voted, up, view, queue, crashes, seen>>
+  /\ UNCHANGED <<current, next, acks, voted, up, view, queue, crashes, seen, fmsgs, freps, closed, inc, tok, tokRead>>
 
-\* Only in mode "fence": receiver p sees a pending change and fences.
-\* WHEN: it runs, a change is pending, and its floor is still below it.
-\* WHAT: its floor rises to the pending version. From now on it refuses
-\*       every request with the old version.
-Fence(p) ==
-  /\ Mode = "fence" /\ up[p] /\ next # 0 /\ floor[p] < next
-  /\ floor' = [floor EXCEPT ![p] = next]
+\* Only in mode "fence": receiver p handles a fence call fm from a proposer.
+\* A fence call is an empty request with the version header. The receiver
+\* raises its floor first, then answers 200; the answer is its
+\* acknowledgement. (Break "ackFirst" answers without raising the floor.)
+\* A closed receiver raises its floor too and stays closed, unless the call
+\* carries its current start token: then it opens. A call with an old token
+\* is refused (Break "closedStart" opens on any token).
+OpensWith(fm) ==
+  fm.t # 0 /\ (fm.t = inc[fm.d] \/ Break = "closedStart")
+
+HandleFence(fm) ==
+  /\ fm \in fmsgs /\ up[fm.d]
+  /\ fmsgs' = fmsgs \ {fm}
+  /\ IF closed[fm.d] /\ fm.t # 0 /\ ~OpensWith(fm)
+     THEN UNCHANGED <<floor, closed, freps>>
+     ELSE /\ floor' = IF Break = "ackFirst" THEN floor
+                      ELSE [floor EXCEPT ![fm.d] = Max(@, fm.v)]
+          /\ closed' = IF OpensWith(fm) THEN [closed EXCEPT ![fm.d] = FALSE]
+                       ELSE closed
+          /\ freps' = freps \cup {[q |-> fm.q, p |-> fm.d, v |-> fm.v]}
   /\ UNCHANGED <<current, next, acks, voted, up, view, queue, msgs, replies,
-                 saved, accVer, accPod, twoWriters, crashes, seen>>
-
-\* Only in mode "fence": receiver p writes its acknowledgement to the store.
-\* WHEN: it has already fenced (floor at or above the pending version).
-\* Fencing and acknowledging are two separate steps on purpose: anything may
-\* happen between them, and the order "fence first, then acknowledge" is what
-\* makes the algorithm safe.
-\* The store takes an acknowledgement only for the pending version.
-Ack(p) ==
-  /\ Mode = "fence" /\ up[p] /\ next # 0 /\ acks[p] < next
-  /\ (Break # "ackFirst" => floor[p] >= next)
-  /\ acks' = [acks EXCEPT ![p] = next]
-  /\ UNCHANGED <<current, next, voted, up, floor, view, queue, msgs, replies,
-                 saved, accVer, accPod, twoWriters, crashes, seen>>
+                 saved, accVer, accPod, twoWriters, crashes, seen, inc, tok,
+                 tokRead>>
 
 \* Receiver p crashes. It may happen at any moment, up to MaxCrashes times.
 \* What it saved stays saved. Requests on the wire to it simply wait.
@@ -296,22 +319,25 @@ Crash(p) ==
   /\ up' = [up EXCEPT ![p] = FALSE]
   /\ crashes' = crashes + 1
   /\ UNCHANGED <<current, next, acks, voted, floor, view, queue, msgs, replies,
-                 saved, accVer, accPod, twoWriters, seen>>
+                 saved, accVer, accPod, twoWriters, seen, fmsgs, freps, closed, inc, tok, tokRead>>
 
-\* Receiver p starts again.
-\* Mode "fence": before accepting anything it reads the store. Its floor is
-\*               the pending version if a change is pending, else the
-\*               committed one.
-\* Mode "vote":  it knows nothing and starts from the lowest version.
+\* Receiver p starts again. It reads nothing; its memory is gone.
+\* Mode "fence": floor 0, closed, with a new start token. It refuses every
+\*               versioned request until a fence call with that token
+\*               opens it. (Break "diskFloor": open, with the floor it had
+\*               before, as if kept on disk. Break "blindRestart": open,
+\*               floor 0.)
+\* Mode "vote":  open, floor 0.
 Restart(p) ==
   /\ ~up[p]
   /\ up' = [up EXCEPT ![p] = TRUE]
-  /\ floor' = [floor EXCEPT ![p] =
-                 IF Mode = "fence" /\ Break # "blindRestart"
-                 THEN (IF next # 0 THEN next ELSE current)
-                 ELSE 1]
+  /\ floor' = [floor EXCEPT ![p] = IF Break = "diskFloor" THEN @ ELSE 0]
+  /\ closed' = [closed EXCEPT ![p] =
+                  Mode = "fence" /\ Break \notin {"diskFloor", "blindRestart"}]
+  /\ inc' = [inc EXCEPT ![p] = @ + 1]
   /\ UNCHANGED <<current, next, acks, voted, view, queue, msgs, replies, saved,
-                 accVer, accPod, twoWriters, crashes, seen>>
+                 accVer, accPod, twoWriters, crashes, seen, fmsgs, freps, tok,
+                 tokRead>>
 
 (* ------------------------------ proposer -------------------------------- *)
 
@@ -326,10 +352,61 @@ CanWrite(q) == Break = "blindWrite" \/ <<current, next>> = seen[q]
 \* Proposer q reads the store again.
 \* WHEN: what it saw is out of date.
 ReadStore(q) ==
-  /\ seen[q] # <<current, next>>
+  /\ seen[q] # <<current, next>> \/ \E p \in T2 : ~tokRead[q][p]
   /\ seen' = [seen EXCEPT ![q] = <<current, next>>]
+  /\ tokRead' = [tokRead EXCEPT ![q] = [p \in T2 |-> TRUE]]
   /\ UNCHANGED <<current, next, acks, voted, up, floor, view, queue, msgs,
-                 replies, saved, accVer, accPod, twoWriters, crashes>>
+                 replies, saved, accVer, accPod, twoWriters, crashes, fmsgs, freps,
+                 closed, inc, tok>>
+
+\* The version proposer q fences receivers at: the pending one it read, or
+\* else the committed one. Used to open a started receiver.
+FenceVersion(q) == IF seen[q][2] # 0 THEN seen[q][2] ELSE seen[q][1]
+
+\* Proposer q sends receiver p a fence call.
+\* WHEN: p is in the ring q read as committed, and p has not answered for
+\*       the pending version yet.
+FenceCall(q, p) ==
+  /\ Mode = "fence"
+  /\ p \in Members[seen[q][1]]
+  /\ seen[q][2] # 0 /\ acks[q][p] < seen[q][2]
+  /\ LET fm == [q |-> q, d |-> p, v |-> seen[q][2], t |-> 0]
+     IN /\ fm \notin fmsgs
+        /\ fmsgs' = fmsgs \cup {fm}
+  /\ UNCHANGED <<current, next, acks, voted, up, floor, view, queue, msgs,
+                 replies, saved, accVer, accPod, twoWriters, crashes, seen, freps, closed, inc, tok, tokRead>>
+
+\* Proposer q asks a started receiver p for its start token.
+\* WHEN: p runs, is closed ("not ready"), and q does not have its token yet.
+\* In the code: a fence call without a token, answered 503 with the token
+\* in a reply header. The proposer must read the store again afterwards.
+GetToken(q, p) ==
+  /\ Mode = "fence" /\ up[p] /\ closed[p] /\ tok[q][p] # inc[p]
+  /\ tok' = [tok EXCEPT ![q][p] = inc[p]]
+  /\ tokRead' = [tokRead EXCEPT ![q][p] = FALSE]
+  /\ UNCHANGED <<current, next, acks, voted, up, floor, view, queue, msgs,
+                 replies, saved, accVer, accPod, twoWriters, crashes, seen,
+                 fmsgs, freps, closed, inc>>
+
+\* Proposer q opens receiver p: a fence call with the version it read and
+\* p's start token.
+\* WHEN: q read the store after it got the token.
+OpenCall(q, p) ==
+  /\ Mode = "fence" /\ tok[q][p] # 0 /\ tokRead[q][p]
+  /\ LET fm == [q |-> q, d |-> p, v |-> FenceVersion(q), t |-> tok[q][p]]
+     IN /\ fm \notin fmsgs
+        /\ fmsgs' = fmsgs \cup {fm}
+  /\ UNCHANGED <<current, next, acks, voted, up, floor, view, queue, msgs,
+                 replies, saved, accVer, accPod, twoWriters, crashes, seen,
+                 freps, closed, inc, tok, tokRead>>
+
+\* An answer to a fence call reaches its proposer.
+GotFenceReply(fr) ==
+  /\ fr \in freps
+  /\ freps' = freps \ {fr}
+  /\ acks' = [acks EXCEPT ![fr.q][fr.p] = Max(@, fr.v)]
+  /\ UNCHANGED <<current, next, voted, up, floor, view, queue, msgs, replies,
+                 saved, accVer, accPod, twoWriters, crashes, seen, fmsgs, closed, inc, tok, tokRead>>
 
 \* Proposer q starts a ring change.
 \* WHEN: in what it read, no change is pending and the last version is not
@@ -342,7 +419,7 @@ Propose(q) ==
   /\ current' = seen[q][1] /\ next' = seen[q][1] + 1
   /\ seen' = [seen EXCEPT ![q] = <<seen[q][1], seen[q][1] + 1>>]
   /\ UNCHANGED <<acks, voted, up, floor, view, queue, msgs, replies,
-                 saved, accVer, accPod, twoWriters, crashes>>
+                 saved, accVer, accPod, twoWriters, crashes, fmsgs, freps, closed, inc, tok, tokRead>>
 
 \* Proposer q commits the pending change it read.
 \* WHEN, mode "fence": every receiver of the ring it read as committed has
@@ -357,12 +434,12 @@ Commit(q) ==
   /\ CanWrite(q)
   /\ IF Mode = "fence"
      THEN Break = "falseGone" \/
-          \A p \in Members[seen[q][1]] : acks[p] >= seen[q][2] \/ ~up[p]
+          \A p \in Members[seen[q][1]] : acks[q][p] >= seen[q][2] \/ ~up[p]
      ELSE voted # {}
   /\ current' = seen[q][2] /\ next' = 0
   /\ seen' = [seen EXCEPT ![q] = <<seen[q][2], 0>>]
   /\ UNCHANGED <<acks, voted, up, floor, view, queue, msgs, replies, saved,
-                 accVer, accPod, twoWriters, crashes>>
+                 accVer, accPod, twoWriters, crashes, fmsgs, freps, closed, inc, tok, tokRead>>
 
 (* ------------------- every step the world can take ---------------------- *)
 
@@ -373,7 +450,10 @@ Next ==
   \/ \E t \in T1 : Switch(t) \/ Vote(t)
   \/ \E rep \in replies : GotReply(rep)
   \/ \E m \in msgs : Handle(m)
-  \/ \E p \in T2 : Fence(p) \/ Ack(p) \/ Crash(p) \/ Restart(p)
+  \/ \E p \in T2 : Crash(p) \/ Restart(p)
+  \/ \E fm \in fmsgs : HandleFence(fm)
+  \/ \E fr \in freps : GotFenceReply(fr)
+  \/ \E q \in Proposers, p \in T2 : FenceCall(q, p) \/ GetToken(q, p) \/ OpenCall(q, p)
   \/ \E q \in Proposers : ReadStore(q) \/ Propose(q) \/ Commit(q)
 
 \* Fairness: "a step that stays possible is taken at some point".
@@ -386,12 +466,22 @@ Fairness ==
   /\ \A t \in T1 : WF_vars(Switch(t))
   /\ \A t \in T1, c \in Calls : WF_vars(GotReply([t |-> t, c |-> c]))
   /\ \A m \in AllMsgs : WF_vars(Handle(m))
-  /\ \A p \in T2 : WF_vars(Fence(p)) /\ WF_vars(Ack(p)) /\ WF_vars(Restart(p))
+  /\ \A p \in T2 : WF_vars(Restart(p))
+  /\ \A q \in Proposers, p \in T2 : WF_vars(FenceCall(q, p))
+                                    /\ WF_vars(GetToken(q, p)) /\ WF_vars(OpenCall(q, p))
+  /\ \A q \in Proposers, p \in T2, v \in 1..MaxVer, t \in 0..MaxCrashes :
+       /\ WF_vars(HandleFence([q |-> q, d |-> p, v |-> v, t |-> t]))
+       /\ WF_vars(GotFenceReply([q |-> q, p |-> p, v |-> v]))
   /\ \A q \in Proposers : WF_vars(ReadStore(q)) /\ WF_vars(Propose(q))
                          /\ WF_vars(Commit(q))
 
 \* The whole model: start in Init, then take Next steps, fairly.
 Spec == Init /\ [][Next]_vars /\ Fairness
+
+\* A limit on the network, used only by the broken-on-purpose checks with two
+\* proposers, so the checker finds their failure in minutes, not hours. It
+\* hides some orders of steps, so the real algorithm is never checked with it.
+SmallNet == Cardinality(msgs) <= 1 /\ Cardinality(fmsgs) <= 1 /\ Cardinality(freps) <= 1
 
 (*****************************************************************************)
 (* PART 3: THE RULES                                                         *)
@@ -415,7 +505,8 @@ OnlyOwnerGetsRequest ==
 \* Once version N is committed, every running receiver of ring N-1 refuses
 \* everything below N.
 FencedBeforeCommit ==
-  current > 1 => \A p \in Members[current - 1] : up[p] => floor[p] >= current
+  current > 1 => \A p \in Members[current - 1] :
+                  (up[p] /\ ~closed[p]) => floor[p] >= current
 
 \* Rule 7, must hold in EVERY step: versions and floors never go down.
 \* "[][ ... ]_vars" reads "in every step, ... holds".
