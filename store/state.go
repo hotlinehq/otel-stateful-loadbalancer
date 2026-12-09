@@ -1,7 +1,9 @@
 // Package store holds the one agreed record of the ring (docs/spec.md,
-// "Store"): the version in use, the change in progress and which receivers
-// have fenced; the rules that change it; and the Adapter interface each
-// store implements. It uses only Go's standard library.
+// "Store"): the version in use and the change in progress; the rules that
+// change it; and the Adapter interface each store implements. Receivers
+// never read or write it: the proposer fences them with fence calls and
+// keeps their answers (docs/decisions/store.md, decision 8). It uses only
+// Go's standard library.
 package store
 
 import (
@@ -21,12 +23,10 @@ var (
 	// ErrNoChange refuses a commit with no change pending.
 	ErrNoChange = errors.New("no ring change is pending")
 	// ErrNotAllFenced refuses a commit while a receiver of the ring in use
-	// has neither fenced at the next version nor gone.
+	// has neither answered a fence call at the next version nor gone.
 	ErrNotAllFenced = errors.New("not every receiver of the ring in use has fenced")
 	// ErrNotAStep refuses a write that is neither a proposal nor a commit.
 	ErrNotAStep = errors.New("the new state is neither a proposal nor a commit of the old one")
-	// ErrNotPending refuses a fence at any version but the pending one.
-	ErrNotPending = errors.New("a fence must be at the pending version")
 )
 
 // State is what the store holds. It is a value: the rules below return a
@@ -42,10 +42,6 @@ type State struct {
 	Next ring.Version
 	// NextReceivers are the receivers of ring Next.
 	NextReceivers []string
-	// Fenced holds, per receiver, the highest version it has fenced at:
-	// it refuses everything older. Each receiver writes its own entry
-	// through its adapter.
-	Fenced map[string]ring.Version
 }
 
 // Propose starts a change to a new list of receivers: Next becomes
@@ -66,17 +62,19 @@ func Propose(s State, receivers []string) (State, error) {
 	return next, nil
 }
 
-// Commit makes the pending change the ring in use. It is refused until
-// every receiver of the ring in use has fenced at Next or is in gone: then
-// no receiver of the old ring can still accept a key the new ring moved.
-// The proposer writes the result with Adapter.Swap.
-func Commit(s State, gone []string) (State, error) {
+// Commit makes the pending change the ring in use. fencedAt holds, per
+// receiver, the highest version whose fence call it answered, as the
+// proposer recorded it. Commit is refused until every receiver of the ring
+// in use is fenced at Next or is in gone: then no receiver of the old ring
+// can still accept a key the new ring moved. The proposer writes the
+// result with Adapter.Swap.
+func Commit(s State, fencedAt map[string]ring.Version, gone []string) (State, error) {
 	if s.Next == 0 {
 		return State{}, ErrNoChange
 	}
 	var waiting []string
 	for _, receiver := range s.Receivers {
-		if s.Fenced[receiver] < s.Next && !slices.Contains(gone, receiver) {
+		if fencedAt[receiver] < s.Next && !slices.Contains(gone, receiver) {
 			waiting = append(waiting, receiver)
 		}
 	}
@@ -102,26 +100,13 @@ func CheckStep(from, to State) error {
 	return nil
 }
 
-// checkFence refuses a fence at any version but the pending one.
-func checkFence(s State, v ring.Version) error {
-	if s.Next == 0 || v != s.Next {
-		return fmt.Errorf("%w: fence at %d, pending %d", ErrNotPending, v, s.Next)
-	}
-	return nil
-}
-
-// clone copies every list and map, so a new State shares nothing with s.
+// clone copies every list, so a new State shares nothing with s.
 func (s State) clone() State {
-	fenced := make(map[string]ring.Version, len(s.Fenced))
-	for receiver, v := range s.Fenced {
-		fenced[receiver] = v
-	}
 	return State{
 		Current:       s.Current,
 		Receivers:     slices.Clone(s.Receivers),
 		Next:          s.Next,
 		NextReceivers: slices.Clone(s.NextReceivers),
-		Fenced:        fenced,
 	}
 }
 

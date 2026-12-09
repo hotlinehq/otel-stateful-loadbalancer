@@ -378,8 +378,8 @@ FenceCall(q, p) ==
 
 \* Proposer q asks a started receiver p for its start token.
 \* WHEN: p runs, is closed ("not ready"), and q does not have its token yet.
-\* In the code: a fence call without a token, answered 503 with the token
-\* in a reply header. The proposer must read the store again afterwards.
+\* In the code: a closed receiver names its token in a reply header of every
+\* answer, such as the 200 to a fence call without a token. The proposer must read the store again afterwards.
 GetToken(q, p) ==
   /\ Mode = "fence" /\ up[p] /\ closed[p] /\ tok[q][p] # inc[p]
   /\ tok' = [tok EXCEPT ![q][p] = inc[p]]

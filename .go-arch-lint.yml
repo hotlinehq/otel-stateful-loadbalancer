@@ -15,6 +15,7 @@ excludeFiles:
 
 exclude:
   - exporter
+  - extension
   - distro
   - _upstream
   - .github
@@ -22,6 +23,7 @@ exclude:
 components:
   ring: { in: ring }
   store: { in: store }
+  receiver: { in: receiver }
 
 # Each package names the core packages it may use. ring uses none: it
 # lists only itself, because the tool needs every entry to name one.
@@ -31,4 +33,8 @@ deps:
   # The store's state names ring versions, and Propose checks that a ring
   # can be built from the new list (Peter, 2026-12-09, work plan step 1).
   store:
+    mayDependOn: [ring]
+  # The guard reads a request's version with ring.ParseVersion (Peter,
+  # 2026-12-09, work plan step 2).
+  receiver:
     mayDependOn: [ring]

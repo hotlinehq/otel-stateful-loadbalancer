@@ -37,20 +37,6 @@ var _ = Describe("The in-memory store", func() {
 		Expect(sut.RaceProposers(20)).To(Equal(1))
 	})
 
-	It("lets a fence only go up", func() {
-		sut.ProposeFrom(sut.Read(), "r-0", "r-1", "r-2", "r-3")
-		sut.Fence("r-0", 9)
-		Expect(sut.TryFence("r-0", 8)).To(MatchError(store.ErrNotPending))
-		Expect(sut.Read().Fenced).To(HaveKeyWithValue("r-0", ring.Version(9)))
-	})
-
-	It("refuses a fence at any version but the pending one, so a fence never counts for a later change", func() {
-		Expect(sut.TryFence("r-0", 9)).To(MatchError(store.ErrNotPending))
-		sut.ProposeFrom(sut.Read(), "r-0", "r-1", "r-2", "r-3")
-		Expect(sut.TryFence("r-0", 12)).To(MatchError(store.ErrNotPending))
-		Expect(sut.Read().Fenced).NotTo(HaveKey("r-0"))
-	})
-
 	It("refuses a swap that is neither a proposal nor a commit, so two writers cannot both pass", func() {
 		before := sut.Read()
 		sut.ProposeFrom(before, "r-0", "r-1", "r-2", "r-3")
@@ -63,20 +49,18 @@ var _ = Describe("The in-memory store", func() {
 		Expect(sut.TrySwap(pending, backwards)).To(MatchError(store.ErrNotAStep))
 	})
 
-	It("keeps fences when the proposer writes the state, since only receivers write them", func() {
+	It("commits what was proposed", func() {
 		sut.ProposeFrom(sut.Read(), "r-0", "r-1", "r-2", "r-3")
-		sut.Fence("r-0", 9)
-		sut.CommitWithFencesDropped(sut.Read(), "r-1", "r-2")
+		sut.CommitFrom(sut.Read())
 		Expect(sut.Read().Current).To(Equal(ring.Version(9)))
-		Expect(sut.Read().Fenced).To(HaveKeyWithValue("r-0", ring.Version(9)))
+		Expect(sut.Read().Receivers).To(Equal([]string{"r-0", "r-1", "r-2", "r-3"}))
+		Expect(sut.Read().Next).To(BeZero())
 	})
 
 	It("hands out copies, so a reader cannot change the store", func() {
 		read := sut.Read()
 		read.Receivers[0] = "changed"
-		read.Fenced["r-9"] = 99
 		Expect(sut.Read().Receivers).To(Equal([]string{"r-0", "r-1", "r-2"}))
-		Expect(sut.Read().Fenced).NotTo(HaveKey("r-9"))
 	})
 
 	It("shows a watcher the state now, then each change", func() {
@@ -84,26 +68,16 @@ var _ = Describe("The in-memory store", func() {
 		Eventually(watch).Should(Receive(HaveField("Current", ring.Version(8))))
 		sut.ProposeFrom(sut.Read(), "r-0", "r-1", "r-2", "r-3")
 		Eventually(watch).Should(Receive(HaveField("Next", ring.Version(9))))
-		sut.Fence("r-0", 9)
-		Eventually(watch).Should(Receive(HaveField("Fenced", HaveKeyWithValue("r-0", ring.Version(9)))))
+		sut.CommitFrom(sut.Read())
+		Eventually(watch).Should(Receive(HaveField("Current", ring.Version(9))))
 	})
 
 	It("shows a slow watcher the newest state, not a backlog", func() {
-		sut.ProposeFrom(sut.Read(), "r-0", "r-1", "r-2", "r-3")
 		watch := sut.Watch()
-		sut.Fence("r-0", 9)
-		sut.Fence("r-1", 9)
-		sut.Fence("r-2", 9)
-		Eventually(watch).Should(Receive(HaveField("Fenced", HaveLen(3))))
-		Consistently(watch).ShouldNot(Receive())
-	})
-
-	It("tells no watcher about a fence repeated at the same version, since nothing changed", func() {
 		sut.ProposeFrom(sut.Read(), "r-0", "r-1", "r-2", "r-3")
-		sut.Fence("r-0", 9)
-		watch := sut.Watch()
-		Eventually(watch).Should(Receive())
-		sut.Fence("r-0", 9)
+		sut.CommitFrom(sut.Read())
+		sut.ProposeFrom(sut.Read(), "r-0", "r-1")
+		Eventually(watch).Should(Receive(HaveField("Next", ring.Version(10))))
 		Consistently(watch).ShouldNot(Receive())
 	})
 
@@ -195,12 +169,15 @@ func (s *memorySUT) ProposeFrom(from store.State, receivers ...string) {
 	Expect(s.TryProposeFrom(from, receivers...)).WithOffset(1).To(Succeed())
 }
 
-// CommitWithFencesDropped commits, then writes a state with no fences at
-// all, as a proposer holding a stale copy might.
-func (s *memorySUT) CommitWithFencesDropped(from store.State, gone ...string) {
-	to, err := store.Commit(from, gone)
+// CommitFrom commits the change pending in from, as a proposer does once
+// every receiver of the ring in use answered its fence call.
+func (s *memorySUT) CommitFrom(from store.State) {
+	fencedAt := map[string]ring.Version{}
+	for _, receiver := range from.Receivers {
+		fencedAt[receiver] = from.Next
+	}
+	to, err := store.Commit(from, fencedAt, nil)
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
-	to.Fenced = nil
 	Expect(s.memory.Swap(context.Background(), from, to)).WithOffset(1).To(Succeed())
 }
 
@@ -230,14 +207,6 @@ func (s *memorySUT) RaceProposers(n int) int {
 	close(start)
 	wins.Wait()
 	return won
-}
-
-func (s *memorySUT) TryFence(receiver string, v ring.Version) error {
-	return s.memory.Fence(context.Background(), receiver, v)
-}
-
-func (s *memorySUT) Fence(receiver string, v ring.Version) {
-	Expect(s.TryFence(receiver, v)).WithOffset(1).To(Succeed())
 }
 
 func (s *memorySUT) TrySwap(from, to store.State) error {

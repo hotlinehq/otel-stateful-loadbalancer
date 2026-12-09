@@ -65,6 +65,19 @@ contrib=$(curl -fsSL "$upstream")
     in_dist && /^  description:/ { print "  description: OpenTelemetry Collector Contrib with the stateful load balancer"; next }
     in_dist && /^  output_path:/ { print "  output_path: ./_build/contrib"; next }
     /^[a-z]/ { in_dist = 0 }
+    /^extensions:/ {
+      print
+      print "  # This repository, from this checkout."
+      print "  - gomod: github.com/hotlinehq/otel-stateful-loadbalancer/extension/ringguardextension v0.0.0"
+      print "    path: ../extension/ringguardextension"
+      next
+    }
+    /^replaces:/ {
+      print
+      print "  # The core module, from this checkout until it is tagged."
+      print "  - github.com/hotlinehq/otel-stateful-loadbalancer => ../../../"
+      next
+    }
     /^exporters:/ {
       print
       print "  # This repository, from this checkout."
@@ -85,7 +98,7 @@ contrib=$(curl -fsSL "$upstream")
   curl -fsSL "https://raw.githubusercontent.com/open-telemetry/opentelemetry-collector-releases/v$COLLECTOR_VERSION/distributions/otelcol-contrib/config.yaml"
 } > distro/config.yaml
 
-for want in 'name: otelcol-contrib-stateful-loadbalancer' 'statefulloadbalancingexporter v0.0.0' '_upstream/internal/obi-src'; do
+for want in 'name: otelcol-contrib-stateful-loadbalancer' 'statefulloadbalancingexporter v0.0.0' 'ringguardextension v0.0.0' 'otel-stateful-loadbalancer => ../../../' '_upstream/internal/obi-src'; do
   grep -q "$want" distro/manifest.yaml || { echo "contrib's list changed shape: '$want' is missing from distro/manifest.yaml" >&2; exit 1; }
 done
-echo "distro/manifest.yaml: contrib v$COLLECTOR_VERSION and this repository's exporter"
+echo "distro/manifest.yaml: contrib v$COLLECTOR_VERSION and this repository's exporter and extension"

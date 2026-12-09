@@ -58,7 +58,7 @@ Broken on purpose: all must fail on `OneWriter`.
 | A live receiver is reported as gone, so the commit does not wait | `break-falseGone.cfg` | Fails after 8 steps |
 | A sender puts the newest version on a request routed with an older ring | `break-mixedHeader.cfg` | Fails after 14 steps |
 | A proposer writes the store without checking the versions it read (two proposers) | `break-blindWrite.cfg` | Running |
-| A started receiver opens on any start token, even an old one (two proposers) | `break-closedStart.cfg` | Running |
+| A started receiver opens on any start token, even an old one (one proposer, two restarts) | `break-closedStart.cfg` | Running |
 
 The two-proposer broken checks use `CONSTRAINT SmallNet` (at most one message of each kind in flight) so they finish in minutes; a found failure is real either way. The real algorithm is never checked with it.
 

@@ -46,7 +46,7 @@ The receiver needs plain HTTP only: no store, no Kubernetes (decisions 8 and 9 i
 Build: `receiver.Guard` wrapping an `http.Handler` (core module, standard library only).
 - On start: closed, floor 0, a new random start token. Not ready until opened.
 - Data request: no version header, pass on (spec rule 6); closed or below the floor, 503; else pass on and raise the floor.
-- Fence call (an empty request with the version header): raise the floor first, then answer 200. While closed: with no token, raise the floor, stay closed, answer 200; with a token that is not the current one, refuse; with the current token, open.
+- Fence call (an empty request with the version header, also when the Collector unpacked it and its length is unknown): wait until the requests already let through have finished, raise the floor, then answer 200. While closed: with no token, raise the floor, stay closed, answer 200; with a token that is not the current one, refuse; with the current token, open.
 - A closed receiver puts its start token in a reply header, so the proposer can open it.
 - The header names are configurable; the version header defaults to `ring-version`.
 

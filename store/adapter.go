@@ -3,8 +3,6 @@ package store
 import (
 	"context"
 	"errors"
-
-	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
 )
 
 // ErrConflict refuses a Swap because the store changed since the caller
@@ -15,8 +13,9 @@ var ErrConflict = errors.New("the store changed since it was read")
 // first for real use. Every adapter keeps the promises below; the spec's
 // safety rests on them (docs/spec.md, "Why it holds").
 type Adapter interface {
-	// Read returns the state as stored now, never a cached copy: a
-	// receiver starts only after a fresh read.
+	// Read returns the state as stored now, never a cached copy: the
+	// proposer reads fresh after it gets a started receiver's start token
+	// and before it opens that receiver.
 	Read(ctx context.Context) (State, error)
 	// Watch sends the state now, then the state after each change. A slow
 	// reader gets the newest state, not every one in between. The channel
@@ -26,12 +25,8 @@ type Adapter interface {
 	// from's; otherwise it returns ErrConflict. Versions only go up, so
 	// they name each stored state. It refuses, with ErrNotAStep, a to that
 	// CheckStep refuses, so two writers holding the same versions cannot
-	// both pass. Swap writes the ring fields only, never Fenced.
+	// both pass.
 	Swap(ctx context.Context, from, to State) error
-	// Fence records that receiver now refuses every version below v. v
-	// must be the pending version, Next; anything else is refused with
-	// ErrNotPending, so a fence never counts for a later change.
-	Fence(ctx context.Context, receiver string, v ring.Version) error
 	// Gone returns those of receivers that are really gone: they can never
 	// accept a request again (in Kubernetes: the pod object is deleted,
 	// not merely not ready).

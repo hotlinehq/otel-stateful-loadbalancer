@@ -3,7 +3,7 @@ include .github/scripts/collector.env
 
 # Every Go module here. The core has the standard library only; each
 # Collector component is a module of its own (docs/decisions/scaffold.md).
-MODULES = . exporter/statefulloadbalancingexporter
+MODULES = . exporter/statefulloadbalancingexporter extension/ringguardextension
 BUILDER = $(shell go env GOPATH)/bin/builder
 
 .PHONY: test cover lint ocb-check contrib image upstream builder manifest-check tla-break tla-safety
@@ -43,12 +43,14 @@ builder:
 
 # ocb-check builds the smallest outside Collector with the builder, as
 # someone else would, without this repository's go.work, and checks that
-# the exporter is in it.
+# the exporter and the ring guard extension are in it.
 ocb-check: builder
 	mkdir -p distro/_build
 	cd distro && GOWORK=off $(BUILDER) --config ocb-check.yaml
-	distro/_build/ocb-check/otelcol-ocb-check components | grep -q 'name: stateful_loadbalancing'
-	echo "the outside build has the stateful_loadbalancing exporter"
+	distro/_build/ocb-check/otelcol-ocb-check components > distro/_build/ocb-check/components.txt
+	grep -q 'name: stateful_loadbalancing' distro/_build/ocb-check/components.txt
+	grep -q 'name: ring_guard' distro/_build/ocb-check/components.txt
+	echo "the outside build has the stateful_loadbalancing exporter and the ring_guard extension"
 
 # upstream checks out contrib's releases repository at the pinned tag in
 # _upstream and prepares the OBI source folder that contrib's list needs.
