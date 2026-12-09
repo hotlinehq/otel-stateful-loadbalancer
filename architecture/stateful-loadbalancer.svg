@@ -1,0 +1,203 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1800 1000" width="1800" height="1000" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>Stateful load balancer: one owner per routing key, safe across scaling</title>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#475569"/>
+    </marker>
+    <marker id="arrowTeal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#0E7490"/>
+    </marker>
+    <marker id="arrowPurple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#7C3AED"/>
+    </marker>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#2563EB"/>
+    </marker>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="2" stdDeviation="4" flood-color="#0F172A" flood-opacity="0.08"/>
+    </filter>
+  </defs>
+
+  <rect width="1800" height="1000" fill="#FFFFFF"/>
+
+  <!-- Header -->
+  <text x="60" y="78" font-size="38" font-weight="700" fill="#0F172A">stateful</text>
+  <text x="212" y="78" font-size="38" font-weight="400" fill="#64748B">load balancer</text>
+  <text x="60" y="116" font-size="20" fill="#475569">An OpenTelemetry Collector exporter that keeps one owner per routing key, safe across scaling.</text>
+
+  <!-- Legend -->
+  <g font-size="16" fill="#334155">
+    <rect x="1250" y="40" width="18" height="18" rx="4" fill="#F1F5F9" stroke="#94A3B8" stroke-width="2"/>
+    <text x="1278" y="55">Upstream part</text>
+    <rect x="1420" y="40" width="18" height="18" rx="4" fill="#ECFEFF" stroke="#0E7490" stroke-width="2"/>
+    <text x="1448" y="55">Data path</text>
+    <rect x="1570" y="40" width="18" height="18" rx="4" fill="#F3EEFF" stroke="#7C3AED" stroke-width="2"/>
+    <text x="1598" y="55">Ring change</text>
+    <rect x="1250" y="76" width="18" height="18" rx="4" fill="#EEF4FF" stroke="#2563EB" stroke-width="2"/>
+    <text x="1278" y="91">Store</text>
+    <line x1="1420" y1="85" x2="1458" y2="85" stroke="#475569" stroke-width="2" stroke-dasharray="6 5"/>
+    <text x="1468" y="91">Watch</text>
+  </g>
+
+  <!-- Telemetry sources -->
+  <text x="150" y="236" font-size="18" font-weight="600" fill="#0F172A" text-anchor="middle">Telemetry sources</text>
+  <g font-size="14" fill="#334155" font-family="'SF Mono', Menlo, Consolas, monospace">
+    <rect x="60" y="256" width="180" height="44" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5" filter="url(#shadow)"/>
+    <circle cx="80" cy="278" r="5" fill="#22C55E"/>
+    <text x="94" y="283">apps</text>
+    <rect x="60" y="312" width="180" height="44" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5" filter="url(#shadow)"/>
+    <circle cx="80" cy="334" r="5" fill="#22C55E"/>
+    <text x="94" y="339">agents</text>
+    <rect x="60" y="368" width="180" height="44" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5" filter="url(#shadow)"/>
+    <circle cx="80" cy="390" r="5" fill="#22C55E"/>
+    <text x="94" y="395">collectors</text>
+  </g>
+  <text x="150" y="440" font-size="13" fill="#64748B" text-anchor="middle">send OTLP, keep their</text>
+  <text x="150" y="458" font-size="13" fill="#64748B" text-anchor="middle">own retry queue</text>
+  <text x="273" y="290" font-size="13" fill="#475569" text-anchor="middle">OTLP</text>
+
+  <!-- Senders -->
+  <rect x="290" y="180" width="520" height="560" rx="20" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="2"/>
+  <text x="314" y="220" font-size="22" font-weight="700" fill="#0F172A">Senders</text>
+  <text x="414" y="220" font-size="16" fill="#64748B">OpenTelemetry Collector Contrib, many instances</text>
+
+  <g filter="url(#shadow)">
+    <rect x="310" y="265" width="480" height="70" rx="14" fill="#F1F5F9" stroke="#94A3B8" stroke-width="2"/>
+    <rect x="310" y="355" width="480" height="70" rx="14" fill="#F1F5F9" stroke="#94A3B8" stroke-width="2"/>
+    <rect x="310" y="445" width="480" height="140" rx="14" fill="#ECFEFF" stroke="#0E7490" stroke-width="2"/>
+    <rect x="310" y="605" width="480" height="115" rx="14" fill="#F3EEFF" stroke="#7C3AED" stroke-width="2"/>
+  </g>
+  <g font-size="17" font-weight="700">
+    <text x="330" y="294" fill="#334155">OTLP receiver</text>
+    <text x="330" y="384" fill="#334155">Disk queue</text>
+    <text x="330" y="474" fill="#155E75">Stateful load-balancing exporter</text>
+    <text x="330" y="634" fill="#5B21B6">Proposer</text>
+  </g>
+  <g font-size="14">
+    <text x="330" y="318" fill="#475569">saves to disk, then 200; when the queue is full, 503</text>
+    <text x="330" y="408" fill="#475569">keeps data until a receiver answers 200</text>
+    <text x="330" y="500" fill="#164E63">splits each batch by routing key</text>
+    <text x="330" y="522" fill="#164E63">ring 8 picks each key's one owner</text>
+    <text x="330" y="544" fill="#164E63">sends with the ring's version</text>
+    <text x="330" y="566" fill="#164E63">anything but 200: keep and retry</text>
+    <text x="330" y="658" fill="#4C1D95">one sender at a time</text>
+    <text x="330" y="680" fill="#4C1D95">sees the wanted receivers change,</text>
+    <text x="330" y="702" fill="#4C1D95">proposes and commits the new ring</text>
+  </g>
+  <!-- The hash ring -->
+  <circle cx="715" cy="525" r="42" fill="none" stroke="#0E7490" stroke-width="3"/>
+  <circle cx="715" cy="483" r="7" fill="#F59E0B"/>
+  <circle cx="751" cy="546" r="7" fill="#10B981"/>
+  <circle cx="679" cy="546" r="7" fill="#EC4899"/>
+  <text x="715" y="530" font-size="13" font-weight="700" fill="#155E75" text-anchor="middle">ring 8</text>
+  <path d="M550,335 L550,353" fill="none" stroke="#475569" stroke-width="2" marker-end="url(#arrow)"/>
+  <path d="M550,425 L550,443" fill="none" stroke="#475569" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- Stateful service -->
+  <rect x="900" y="180" width="520" height="400" rx="20" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="2"/>
+  <text x="924" y="220" font-size="22" font-weight="700" fill="#0F172A">Stateful service</text>
+  <text x="924" y="244" font-size="15" fill="#64748B">your receivers; each keeps state per routing key</text>
+  <g filter="url(#shadow)">
+    <rect x="920" y="265" width="480" height="88" rx="14" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="2"/>
+    <rect x="920" y="370" width="480" height="88" rx="14" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="2"/>
+    <rect x="920" y="475" width="480" height="88" rx="14" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="2"/>
+  </g>
+  <g font-size="17" font-weight="700" fill="#0F172A" font-family="'SF Mono', Menlo, Consolas, monospace">
+    <text x="940" y="296">r-0</text>
+    <text x="940" y="401">r-1</text>
+    <text x="940" y="506">r-2</text>
+  </g>
+  <g font-size="14" fill="#475569">
+    <circle cx="1003" cy="291" r="7" fill="#F59E0B"/><text x="1018" y="296">owns its keys alone</text>
+    <circle cx="1003" cy="396" r="7" fill="#10B981"/><text x="1018" y="401">owns its keys alone</text>
+    <circle cx="1003" cy="501" r="7" fill="#EC4899"/><text x="1018" y="506">owns its keys alone</text>
+    <text x="940" y="330">guard: refuses versions below its floor</text>
+    <text x="940" y="435">guard: refuses versions below its floor</text>
+    <text x="940" y="540">guard: refuses versions below its floor</text>
+  </g>
+  <g font-size="13" font-weight="700" fill="#155E75">
+    <rect x="1300" y="280" width="84" height="26" rx="13" fill="#ECFEFF" stroke="#0E7490" stroke-width="1.5"/>
+    <text x="1342" y="298" text-anchor="middle">floor 8</text>
+    <rect x="1300" y="385" width="84" height="26" rx="13" fill="#ECFEFF" stroke="#0E7490" stroke-width="1.5"/>
+    <text x="1342" y="403" text-anchor="middle">floor 8</text>
+    <rect x="1300" y="490" width="84" height="26" rx="13" fill="#ECFEFF" stroke="#0E7490" stroke-width="1.5"/>
+    <text x="1342" y="508" text-anchor="middle">floor 8</text>
+  </g>
+
+  <!-- Telemetry in -->
+  <path d="M240,300 L306,300" fill="none" stroke="#475569" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- Data path: each key to its one owner -->
+  <path d="M790,490 C850,490 860,309 918,309" fill="none" stroke="#0E7490" stroke-width="2.5" marker-end="url(#arrowTeal)"/>
+  <path d="M790,514 C850,514 860,414 918,414" fill="none" stroke="#0E7490" stroke-width="2.5" marker-end="url(#arrowTeal)"/>
+  <path d="M790,538 C850,538 860,519 918,519" fill="none" stroke="#0E7490" stroke-width="2.5" marker-end="url(#arrowTeal)"/>
+  
+  <text x="855" y="266" font-size="12" font-weight="700" fill="#155E75" text-anchor="middle">OTLP +</text>
+  <text x="855" y="282" font-size="11" fill="#155E75" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, monospace">ring-version</text>
+
+  <!-- Store -->
+  <rect x="900" y="625" width="520" height="180" rx="20" fill="#EEF4FF" stroke="#2563EB" stroke-width="2" filter="url(#shadow)"/>
+  <text x="924" y="662" font-size="20" font-weight="700" fill="#1E3A8A">Store</text>
+  <text x="992" y="662" font-size="14" fill="#1E40AF">Kubernetes: a ConfigMap and Leases</text>
+  <g style="white-space: pre" font-size="15" fill="#1E3A8A" font-family="'SF Mono', Menlo, Consolas, monospace">
+    <text x="924" y="696">current = 8   [r-0, r-1, r-2]</text>
+    <text x="924" y="722">next    = 9   [r-0, r-1, r-2, r-3]</text>
+    <text x="924" y="748">fenced at 9:  r-0, r-1</text>
+  </g>
+  <text x="924" y="784" font-size="14" fill="#1E40AF">Every write is a compare-and-swap on the versions.</text>
+  <!-- Proposer writes the store -->
+  <path d="M790,662 L896,690" fill="none" stroke="#7C3AED" stroke-width="2.5" marker-end="url(#arrowPurple)"/>
+  <text x="800" y="728" font-size="13" font-weight="700" fill="#5B21B6">propose,</text>
+  <text x="800" y="746" font-size="13" font-weight="700" fill="#5B21B6">commit</text>
+  <!-- Receivers fence and acknowledge -->
+  <path d="M1160,580 L1160,621" fill="none" stroke="#2563EB" stroke-width="2.5" marker-end="url(#arrowBlue)"/>
+  <text x="1172" y="606" font-size="13" font-weight="700" fill="#1E40AF">read the store, fence, acknowledge</text>
+  <!-- Senders watch the committed ring -->
+  <path d="M898,645 C850,645 840,575 794,575" fill="none" stroke="#475569" stroke-width="2" stroke-dasharray="6 5" marker-end="url(#arrow)"/>
+  <text x="806" y="628" font-size="12" font-weight="700" fill="#475569">watch</text>
+
+  <!-- Rules -->
+  <rect x="1490" y="180" width="250" height="400" rx="20" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="2"/>
+  <text x="1514" y="220" font-size="22" font-weight="700" fill="#0F172A">Rules</text>
+  <g font-size="15" fill="#334155">
+    <circle cx="1520" cy="256" r="5" fill="#22C55E"/><text x="1534" y="261">Never lose data</text>
+    <circle cx="1520" cy="296" r="5" fill="#22C55E"/><text x="1534" y="301">Never two owners</text>
+    <text x="1534" y="321">for one routing key</text>
+    <circle cx="1520" cy="356" r="5" fill="#22C55E"/><text x="1534" y="361">Ring changes are</text>
+    <text x="1534" y="381">automatic</text>
+    <circle cx="1520" cy="416" r="5" fill="#22C55E"/><text x="1534" y="421">OTLP over HTTP,</text>
+    <text x="1534" y="441">one extra header</text>
+    <circle cx="1520" cy="476" r="5" fill="#22C55E"/><text x="1534" y="481">Same ring as the</text>
+    <text x="1534" y="501">upstream exporter</text>
+  </g>
+  <text x="1514" y="546" font-size="13" fill="#64748B">checked with a model</text>
+  <text x="1514" y="564" font-size="13" fill="#64748B">checker (TLA+)</text>
+
+  <!-- Changing the ring -->
+  <text x="60" y="845" font-size="20" font-weight="700" fill="#0F172A">Changing the ring, 8 to 9</text>
+  <g filter="url(#shadow)">
+    <rect x="60" y="860" width="390" height="110" rx="14" fill="#F3EEFF" stroke="#7C3AED" stroke-width="2"/>
+    <rect x="490" y="860" width="390" height="110" rx="14" fill="#F3EEFF" stroke="#7C3AED" stroke-width="2"/>
+    <rect x="920" y="860" width="390" height="110" rx="14" fill="#F3EEFF" stroke="#7C3AED" stroke-width="2"/>
+    <rect x="1350" y="860" width="390" height="110" rx="14" fill="#F3EEFF" stroke="#7C3AED" stroke-width="2"/>
+  </g>
+  <g font-size="17" font-weight="700" fill="#5B21B6">
+    <text x="80" y="892">1  Propose</text>
+    <text x="510" y="892">2  Fence</text>
+    <text x="940" y="892">3  Commit</text>
+    <text x="1370" y="892">4  Switch</text>
+  </g>
+  <g font-size="14" fill="#4C1D95">
+    <text x="80" y="920">The proposer writes next = 9</text>
+    <text x="80" y="942">with the new list of receivers.</text>
+    <text x="510" y="920">Each receiver of ring 8 raises its</text>
+    <text x="510" y="942">floor to 9, then writes "fenced at 9".</text>
+    <text x="940" y="920">When all have acknowledged, or are</text>
+    <text x="940" y="942">really gone, it writes current = 9.</text>
+    <text x="1370" y="920">Each sender builds ring 9 and sends</text>
+    <text x="1370" y="942">with version 9. Until then: 503, retry.</text>
+  </g>
+  <path d="M450,915 L486,915" fill="none" stroke="#7C3AED" stroke-width="2" marker-end="url(#arrowPurple)"/>
+  <path d="M880,915 L916,915" fill="none" stroke="#7C3AED" stroke-width="2" marker-end="url(#arrowPurple)"/>
+  <path d="M1310,915 L1346,915" fill="none" stroke="#7C3AED" stroke-width="2" marker-end="url(#arrowPurple)"/>
+</svg>
