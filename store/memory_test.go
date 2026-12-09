@@ -38,9 +38,29 @@ var _ = Describe("The in-memory store", func() {
 	})
 
 	It("lets a fence only go up", func() {
+		sut.ProposeFrom(sut.Read(), "r-0", "r-1", "r-2", "r-3")
 		sut.Fence("r-0", 9)
-		sut.Fence("r-0", 8)
+		Expect(sut.TryFence("r-0", 8)).To(MatchError(store.ErrNotPending))
 		Expect(sut.Read().Fenced).To(HaveKeyWithValue("r-0", ring.Version(9)))
+	})
+
+	It("refuses a fence at any version but the pending one, so a fence never counts for a later change", func() {
+		Expect(sut.TryFence("r-0", 9)).To(MatchError(store.ErrNotPending))
+		sut.ProposeFrom(sut.Read(), "r-0", "r-1", "r-2", "r-3")
+		Expect(sut.TryFence("r-0", 12)).To(MatchError(store.ErrNotPending))
+		Expect(sut.Read().Fenced).NotTo(HaveKey("r-0"))
+	})
+
+	It("refuses a swap that is neither a proposal nor a commit, so two writers cannot both pass", func() {
+		before := sut.Read()
+		sut.ProposeFrom(before, "r-0", "r-1", "r-2", "r-3")
+		pending := sut.Read()
+		changed := pending
+		changed.NextReceivers = []string{"r-0", "r-1"}
+		Expect(sut.TrySwap(pending, changed)).To(MatchError(store.ErrNotAStep))
+		backwards := before
+		backwards.Current = 7
+		Expect(sut.TrySwap(pending, backwards)).To(MatchError(store.ErrNotAStep))
 	})
 
 	It("keeps fences when the proposer writes the state, since only receivers write them", func() {
@@ -69,6 +89,7 @@ var _ = Describe("The in-memory store", func() {
 	})
 
 	It("shows a slow watcher the newest state, not a backlog", func() {
+		sut.ProposeFrom(sut.Read(), "r-0", "r-1", "r-2", "r-3")
 		watch := sut.Watch()
 		sut.Fence("r-0", 9)
 		sut.Fence("r-1", 9)
@@ -78,6 +99,7 @@ var _ = Describe("The in-memory store", func() {
 	})
 
 	It("tells no watcher about a fence repeated at the same version, since nothing changed", func() {
+		sut.ProposeFrom(sut.Read(), "r-0", "r-1", "r-2", "r-3")
 		sut.Fence("r-0", 9)
 		watch := sut.Watch()
 		Eventually(watch).Should(Receive())
@@ -94,6 +116,12 @@ var _ = Describe("The in-memory store", func() {
 	It("says which receivers are really gone", func() {
 		sut.Delete("r-1")
 		Expect(sut.Gone("r-0", "r-1", "r-2")).To(Equal([]string{"r-1"}))
+	})
+
+	It("no longer counts a receiver as gone once one of its name is created again", func() {
+		sut.Delete("r-1")
+		sut.Create("r-1")
+		Expect(sut.Gone("r-0", "r-1", "r-2")).To(BeEmpty())
 	})
 
 	It("gives the proposer role to one process at a time", func() {
@@ -204,9 +232,19 @@ func (s *memorySUT) RaceProposers(n int) int {
 	return won
 }
 
-func (s *memorySUT) Fence(receiver string, v ring.Version) {
-	Expect(s.memory.Fence(context.Background(), receiver, v)).WithOffset(1).To(Succeed())
+func (s *memorySUT) TryFence(receiver string, v ring.Version) error {
+	return s.memory.Fence(context.Background(), receiver, v)
 }
+
+func (s *memorySUT) Fence(receiver string, v ring.Version) {
+	Expect(s.TryFence(receiver, v)).WithOffset(1).To(Succeed())
+}
+
+func (s *memorySUT) TrySwap(from, to store.State) error {
+	return s.memory.Swap(context.Background(), from, to)
+}
+
+func (s *memorySUT) Create(receiver string) { s.memory.Create(receiver) }
 
 func (s *memorySUT) Watch() <-chan store.State {
 	ctx, _ := s.background()

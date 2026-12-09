@@ -24,11 +24,13 @@ type Adapter interface {
 	Watch(ctx context.Context) (<-chan State, error)
 	// Swap writes to, but only if the stored Current and Next are still
 	// from's; otherwise it returns ErrConflict. Versions only go up, so
-	// they name each stored state. Swap writes the ring fields only, never
-	// Fenced.
+	// they name each stored state. It refuses, with ErrNotAStep, a to that
+	// CheckStep refuses, so two writers holding the same versions cannot
+	// both pass. Swap writes the ring fields only, never Fenced.
 	Swap(ctx context.Context, from, to State) error
-	// Fence records that receiver now refuses every version below v. A
-	// lower v than the one recorded changes nothing.
+	// Fence records that receiver now refuses every version below v. v
+	// must be the pending version, Next; anything else is refused with
+	// ErrNotPending, so a fence never counts for a later change.
 	Fence(ctx context.Context, receiver string, v ring.Version) error
 	// Gone returns those of receivers that are really gone: they can never
 	// accept a request again (in Kubernetes: the pod object is deleted,

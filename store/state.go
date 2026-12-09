@@ -23,6 +23,10 @@ var (
 	// ErrNotAllFenced refuses a commit while a receiver of the ring in use
 	// has neither fenced at the next version nor gone.
 	ErrNotAllFenced = errors.New("not every receiver of the ring in use has fenced")
+	// ErrNotAStep refuses a write that is neither a proposal nor a commit.
+	ErrNotAStep = errors.New("the new state is neither a proposal nor a commit of the old one")
+	// ErrNotPending refuses a fence at any version but the pending one.
+	ErrNotPending = errors.New("a fence must be at the pending version")
 )
 
 // State is what the store holds. It is a value: the rules below return a
@@ -83,6 +87,27 @@ func Commit(s State, gone []string) (State, error) {
 	next.Current, next.Receivers = s.Next, slices.Clone(s.NextReceivers)
 	next.Next, next.NextReceivers = 0, nil
 	return next, nil
+}
+
+// CheckStep says whether to can follow from: a proposal (Next goes from 0
+// to Current + 1) or a commit (Current becomes Next, Next becomes 0). An
+// adapter calls it before every Swap, so the versions only go up and each
+// pair of versions is written once.
+func CheckStep(from, to State) error {
+	proposal := from.Next == 0 && to.Current == from.Current && to.Next == from.Current+1
+	commit := from.Next != 0 && to.Current == from.Next && to.Next == 0
+	if !proposal && !commit {
+		return fmt.Errorf("%w: from %d/%d to %d/%d", ErrNotAStep, from.Current, from.Next, to.Current, to.Next)
+	}
+	return nil
+}
+
+// checkFence refuses a fence at any version but the pending one.
+func checkFence(s State, v ring.Version) error {
+	if s.Next == 0 || v != s.Next {
+		return fmt.Errorf("%w: fence at %d, pending %d", ErrNotPending, v, s.Next)
+	}
+	return nil
 }
 
 // clone copies every list and map, so a new State shares nothing with s.

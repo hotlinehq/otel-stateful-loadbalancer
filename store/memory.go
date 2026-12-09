@@ -9,7 +9,8 @@ import (
 )
 
 // Memory is an Adapter that keeps the state in this process, for tests of
-// the other parts. Delete stands for a receiver's pod being deleted.
+// the other parts. Delete stands for a receiver's pod being deleted, and
+// Create for a new one of the same name.
 type Memory struct {
 	lock     sync.Mutex
 	state    State
@@ -58,6 +59,9 @@ func (m *Memory) Watch(ctx context.Context) (<-chan State, error) {
 func (m *Memory) Swap(_ context.Context, from, to State) error {
 	m.lock.Lock()
 	defer m.lock.Unlock()
+	if err := CheckStep(from, to); err != nil {
+		return err
+	}
 	if m.state.Current != from.Current || m.state.Next != from.Next {
 		return ErrConflict
 	}
@@ -67,11 +71,14 @@ func (m *Memory) Swap(_ context.Context, from, to State) error {
 	return nil
 }
 
-// Fence records receiver's fence at v, unless it already fenced higher.
+// Fence records receiver's fence at the pending version v.
 func (m *Memory) Fence(_ context.Context, receiver string, v ring.Version) error {
 	m.lock.Lock()
 	defer m.lock.Unlock()
-	if m.state.Fenced[receiver] >= v {
+	if err := checkFence(m.state, v); err != nil {
+		return err
+	}
+	if m.state.Fenced[receiver] == v {
 		return nil
 	}
 	m.state.Fenced[receiver] = v
@@ -84,6 +91,14 @@ func (m *Memory) Delete(receiver string) {
 	m.lock.Lock()
 	defer m.lock.Unlock()
 	m.gone[receiver] = true
+}
+
+// Create marks a receiver of that name as present again, as a new pod
+// with the same name is.
+func (m *Memory) Create(receiver string) {
+	m.lock.Lock()
+	defer m.lock.Unlock()
+	delete(m.gone, receiver)
 }
 
 // Gone returns those of receivers that were deleted.
