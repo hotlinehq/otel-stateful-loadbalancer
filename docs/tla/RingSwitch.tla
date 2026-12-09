@@ -70,7 +70,16 @@ EXTENDS Naturals, FiniteSets
 \*   Mode       = "fence" or "vote" (see above).
 \*   MaxCrashes = how many receiver crashes the checker may try in one run.
 \*                A limit keeps the number of states finite.
-CONSTANTS Mode, MaxCrashes
+\*   Break      = "none" for the real algorithm. Any other value breaks ONE
+\*                rule of the spec on purpose, to show that the rule is
+\*                needed: the checker must then find two writers.
+\*                  "ackFirst"     a receiver may acknowledge before it fences
+\*                  "blindRestart" a receiver restarts without reading the store
+\*                  "mixedHeader"  a sender puts the newest version number on a
+\*                                 request it routed with an older ring
+\*                  "falseGone"    the commit does not wait for receivers: the
+\*                                 adapter wrongly reports live ones as gone
+CONSTANTS Mode, MaxCrashes, Break
 
 (*****************************************************************************)
 (* THE TINY WORLD                                                            *)
@@ -178,7 +187,11 @@ Init ==
 Send(t, c) ==
   /\ c \in queue[t]
   /\ (Mode = "vote" => t \notin voted)
-  /\ LET m == [t |-> t, c |-> c, v |-> view[t], d |-> Owner[view[t]][RouteOf[c]]]
+  /\ LET m == [t |-> t, c |-> c,
+                \* The version on the request is the version of the ring that
+                \* picked the owner. (Break "mixedHeader" gets this wrong.)
+                v |-> IF Break = "mixedHeader" THEN current ELSE view[t],
+                d |-> Owner[view[t]][RouteOf[c]]]
      IN /\ m \notin msgs
         /\ msgs' = msgs \cup {m}
   /\ UNCHANGED <<current, next, acks, voted, up, floor, view, queue, replies,
@@ -257,7 +270,8 @@ Fence(p) ==
 \* happen between them, and the order "fence first, then acknowledge" is what
 \* makes the algorithm safe.
 Ack(p) ==
-  /\ Mode = "fence" /\ up[p] /\ next # 0 /\ floor[p] >= next /\ p \notin acks
+  /\ Mode = "fence" /\ up[p] /\ next # 0 /\ p \notin acks
+  /\ (Break # "ackFirst" => floor[p] >= next)
   /\ acks' = acks \cup {p}
   /\ UNCHANGED <<current, next, voted, up, floor, view, queue, msgs, replies,
                  saved, accVer, accPod, twoWriters, crashes>>
@@ -280,7 +294,9 @@ Restart(p) ==
   /\ ~up[p]
   /\ up' = [up EXCEPT ![p] = TRUE]
   /\ floor' = [floor EXCEPT ![p] =
-                 IF Mode = "fence" THEN (IF next # 0 THEN next ELSE current) ELSE 1]
+                 IF Mode = "fence" /\ Break # "blindRestart"
+                 THEN (IF next # 0 THEN next ELSE current)
+                 ELSE 1]
   /\ UNCHANGED <<current, next, acks, voted, view, queue, msgs, replies, saved,
                  accVer, accPod, twoWriters, crashes>>
 
@@ -305,7 +321,7 @@ Propose ==
 Commit ==
   /\ next # 0
   /\ IF Mode = "fence"
-     THEN \A p \in Members[current] : p \in acks \/ ~up[p]
+     THEN Break = "falseGone" \/ \A p \in Members[current] : p \in acks \/ ~up[p]
      ELSE voted # {}
   /\ current' = next /\ next' = 0 /\ acks' = {}
   /\ UNCHANGED <<voted, up, floor, view, queue, msgs, replies, saved, accVer,
@@ -350,6 +366,26 @@ OneWriter == ~twoWriters
 \* Rule 2, must hold in EVERY state: nothing is lost.
 \* Every call is either still on its sender's disk or saved by a receiver.
 NothingLost == \A c \in Calls : c \in saved \/ c \in queue[Home[c]]
+
+\* Rule 5, must hold in EVERY state: a request only ever goes to the owner
+\* that its own version number names. So a receiver that accepts a request
+\* is always the right owner for that version.
+OnlyOwnerGetsRequest ==
+  \A m \in msgs : m.d = Owner[m.v][RouteOf[m.c]]
+
+\* Rule 6, must hold in EVERY state: a commit never comes before the fencing.
+\* Once version N is committed, every running receiver of ring N-1 refuses
+\* everything below N.
+FencedBeforeCommit ==
+  current > 1 => \A p \in Members[current - 1] : up[p] => floor[p] >= current
+
+\* Rule 7, must hold in EVERY step: versions and floors never go down.
+\* "[][ ... ]_vars" reads "in every step, ... holds".
+\* (A receiver that crashes forgets its floor; that is fine, because it reads
+\* the store again before it accepts anything.)
+NeverGoesDown ==
+  [][ /\ current' >= current
+      /\ \A p \in T2 : (up[p] /\ up'[p]) => floor'[p] >= floor[p] ]_vars
 
 \* Rule 3, about the END of every run: ring changes finish.
 \* "<>[]" reads "from some moment on, forever".
