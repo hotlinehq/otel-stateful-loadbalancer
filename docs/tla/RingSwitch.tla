@@ -79,7 +79,11 @@ EXTENDS Naturals, FiniteSets
 \*                                 request it routed with an older ring
 \*                  "falseGone"    the commit does not wait for receivers: the
 \*                                 adapter wrongly reports live ones as gone
-CONSTANTS Mode, MaxCrashes, Break
+\*                  "blindWrite"   a proposer writes the store without checking
+\*                                 that the versions it read are still there
+\*   Proposers  = the pods that may act as proposer, as a set of names. One is
+\*                enough for most checks; two show what compare-and-swap is for.
+CONSTANTS Mode, MaxCrashes, Break, Proposers
 
 (*****************************************************************************)
 (* THE TINY WORLD                                                            *)
@@ -120,7 +124,8 @@ VARIABLES
   \* --- the store (in Kubernetes: a ConfigMap and Leases) ---
   current,   \* the committed ring version; senders may route with it
   next,      \* a proposed version that is not committed yet; 0 means none
-  acks,      \* receivers that wrote "I am fenced at next"
+  acks,      \* acks[p]: the highest version receiver p wrote "I am fenced at"
+            \* to the store; 0 means none. It never goes down, as in the code.
   voted,     \* senders that wrote "I am paused" (only used in mode "vote")
 
   \* --- each receiver ---
@@ -130,6 +135,11 @@ VARIABLES
   \* --- each sender ---
   view,      \* view[t] is the ring version sender t routes with right now
   queue,     \* queue[t] is the set of calls on sender t's disk
+
+  \* --- each proposer ---
+  seen,      \* seen[q] = <<current, next>> as proposer q last read them from
+            \* the store. It may be out of date: another proposer may have
+            \* written since.
 
   \* --- the network ---
   msgs,      \* requests sent and not yet handled by a receiver
@@ -144,7 +154,7 @@ VARIABLES
 
 \* All variables in one list, for the lines that say "nothing else changes".
 vars == <<current, next, acks, voted, up, floor, view, queue, msgs, replies,
-          saved, accVer, accPod, twoWriters, crashes>>
+          saved, accVer, accPod, twoWriters, crashes, seen>>
 
 Routes == {"r1", "r2"}
 
@@ -160,7 +170,8 @@ Max(x, y) == IF x > y THEN x ELSE y
 (*****************************************************************************)
 
 Init ==
-  /\ current = 1 /\ next = 0 /\ acks = {} /\ voted = {}   \* ring 1, no change pending
+  /\ current = 1 /\ next = 0 /\ voted = {}                \* ring 1, no change pending
+  /\ acks = [p \in T2 |-> 0]                              \* nobody fenced yet
   /\ up = [p \in T2 |-> TRUE]                             \* all receivers run
   /\ floor = [p \in T2 |-> 1]                             \* and accept version 1 and up
   /\ view = [t \in T1 |-> 1]                              \* all senders use ring 1
@@ -170,6 +181,7 @@ Init ==
   /\ accPod = [r \in Routes |-> "none"]
   /\ twoWriters = FALSE
   /\ crashes = 0
+  /\ seen = [q \in Proposers |-> <<1, 0>>]              \* every proposer read the store
 
 (*****************************************************************************)
 (* PART 2: ACTIONS                                                           *)
@@ -195,7 +207,7 @@ Send(t, c) ==
      IN /\ m \notin msgs
         /\ msgs' = msgs \cup {m}
   /\ UNCHANGED <<current, next, acks, voted, up, floor, view, queue, replies,
-                 saved, accVer, accPod, twoWriters, crashes>>
+                 saved, accVer, accPod, twoWriters, crashes, seen>>
 
 \* Sender t reads the store and takes the committed ring.
 \* WHEN: its view is older than the committed version.
@@ -206,7 +218,7 @@ Switch(t) ==
   /\ view' = [view EXCEPT ![t] = current]
   /\ voted' = voted \ {t}
   /\ UNCHANGED <<current, next, acks, up, floor, queue, msgs, replies, saved,
-                 accVer, accPod, twoWriters, crashes>>
+                 accVer, accPod, twoWriters, crashes, seen>>
 
 \* A "200 OK" reply reaches its sender.
 \* WHAT: the reply is used up and the call leaves the sender's disk.
@@ -216,14 +228,14 @@ GotReply(rep) ==
   /\ replies' = replies \ {rep}
   /\ queue' = [queue EXCEPT ![rep.t] = @ \ {rep.c}]
   /\ UNCHANGED <<current, next, acks, voted, up, floor, view, msgs, saved,
-                 accVer, accPod, twoWriters, crashes>>
+                 accVer, accPod, twoWriters, crashes, seen>>
 
 \* Only in mode "vote" (the failed draft): sender t pauses and writes its vote.
 Vote(t) ==
   /\ Mode = "vote" /\ next # 0 /\ t \notin voted
   /\ voted' = voted \cup {t}
   /\ UNCHANGED <<current, next, acks, up, floor, view, queue, msgs, replies,
-                 saved, accVer, accPod, twoWriters, crashes>>
+                 saved, accVer, accPod, twoWriters, crashes, seen>>
 
 (* ----------------------------- receivers -------------------------------- *)
 
@@ -252,7 +264,7 @@ Handle(m) ==
              THEN /\ accVer' = [accVer EXCEPT ![r] = m.v]
                   /\ accPod' = [accPod EXCEPT ![r] = m.d]
              ELSE UNCHANGED <<accVer, accPod>>
-  /\ UNCHANGED <<current, next, acks, voted, up, view, queue, crashes>>
+  /\ UNCHANGED <<current, next, acks, voted, up, view, queue, crashes, seen>>
 
 \* Only in mode "fence": receiver p sees a pending change and fences.
 \* WHEN: it runs, a change is pending, and its floor is still below it.
@@ -262,19 +274,20 @@ Fence(p) ==
   /\ Mode = "fence" /\ up[p] /\ next # 0 /\ floor[p] < next
   /\ floor' = [floor EXCEPT ![p] = next]
   /\ UNCHANGED <<current, next, acks, voted, up, view, queue, msgs, replies,
-                 saved, accVer, accPod, twoWriters, crashes>>
+                 saved, accVer, accPod, twoWriters, crashes, seen>>
 
 \* Only in mode "fence": receiver p writes its acknowledgement to the store.
 \* WHEN: it has already fenced (floor at or above the pending version).
 \* Fencing and acknowledging are two separate steps on purpose: anything may
 \* happen between them, and the order "fence first, then acknowledge" is what
 \* makes the algorithm safe.
+\* The store takes an acknowledgement only for the pending version.
 Ack(p) ==
-  /\ Mode = "fence" /\ up[p] /\ next # 0 /\ p \notin acks
+  /\ Mode = "fence" /\ up[p] /\ next # 0 /\ acks[p] < next
   /\ (Break # "ackFirst" => floor[p] >= next)
-  /\ acks' = acks \cup {p}
+  /\ acks' = [acks EXCEPT ![p] = next]
   /\ UNCHANGED <<current, next, voted, up, floor, view, queue, msgs, replies,
-                 saved, accVer, accPod, twoWriters, crashes>>
+                 saved, accVer, accPod, twoWriters, crashes, seen>>
 
 \* Receiver p crashes. It may happen at any moment, up to MaxCrashes times.
 \* What it saved stays saved. Requests on the wire to it simply wait.
@@ -283,7 +296,7 @@ Crash(p) ==
   /\ up' = [up EXCEPT ![p] = FALSE]
   /\ crashes' = crashes + 1
   /\ UNCHANGED <<current, next, acks, voted, floor, view, queue, msgs, replies,
-                 saved, accVer, accPod, twoWriters>>
+                 saved, accVer, accPod, twoWriters, seen>>
 
 \* Receiver p starts again.
 \* Mode "fence": before accepting anything it reads the store. Its floor is
@@ -298,34 +311,58 @@ Restart(p) ==
                  THEN (IF next # 0 THEN next ELSE current)
                  ELSE 1]
   /\ UNCHANGED <<current, next, acks, voted, view, queue, msgs, replies, saved,
-                 accVer, accPod, twoWriters, crashes>>
+                 accVer, accPod, twoWriters, crashes, seen>>
 
 (* ------------------------------ proposer -------------------------------- *)
 
-\* The proposer starts a ring change.
-\* WHEN: no change is pending and the last version is not reached yet.
-\* WHAT: the next version is written to the store as "pending".
-Propose ==
-  /\ next = 0 /\ current < MaxVer
-  /\ next' = current + 1
-  /\ UNCHANGED <<current, acks, voted, up, floor, view, queue, msgs, replies,
+\* Several pods may act as proposer at once (only one should, but a frozen
+\* proposer can wake up after another took over). Each one reads the store,
+\* decides, and then writes with compare-and-swap: the write goes through
+\* only if the store still holds the versions it read (current and next).
+\* Otherwise the write is refused and the proposer reads again.
+\* (Break "blindWrite" leaves the check out.)
+CanWrite(q) == Break = "blindWrite" \/ <<current, next>> = seen[q]
+
+\* Proposer q reads the store again.
+\* WHEN: what it saw is out of date.
+ReadStore(q) ==
+  /\ seen[q] # <<current, next>>
+  /\ seen' = [seen EXCEPT ![q] = <<current, next>>]
+  /\ UNCHANGED <<current, next, acks, voted, up, floor, view, queue, msgs,
+                 replies, saved, accVer, accPod, twoWriters, crashes>>
+
+\* Proposer q starts a ring change.
+\* WHEN: in what it read, no change is pending and the last version is not
+\*       reached yet; and the compare-and-swap lets the write through.
+\* WHAT: it writes its read version as committed and the one after it as
+\*       pending. The write holds both numbers, as the store's record does.
+Propose(q) ==
+  /\ seen[q][2] = 0 /\ seen[q][1] < MaxVer
+  /\ CanWrite(q)
+  /\ current' = seen[q][1] /\ next' = seen[q][1] + 1
+  /\ seen' = [seen EXCEPT ![q] = <<seen[q][1], seen[q][1] + 1>>]
+  /\ UNCHANGED <<acks, voted, up, floor, view, queue, msgs, replies,
                  saved, accVer, accPod, twoWriters, crashes>>
 
-\* The proposer commits the pending change.
-\* WHEN, mode "fence": every receiver of the CURRENT ring has acknowledged,
-\*                     or is really down.
+\* Proposer q commits the pending change it read.
+\* WHEN, mode "fence": every receiver of the ring it read as committed has
+\*                     acknowledged the pending version, or is really down;
+\*                     and the compare-and-swap lets the write through.
 \* WHEN, mode "vote":  some sender voted. A sender that stays silent is
 \*                     treated as "its lease ran out" and is not waited for.
 \*                     That is the weakness of the draft.
-\* WHAT: the pending version becomes the committed one.
-Commit ==
-  /\ next # 0
+\* WHAT: the pending version becomes the committed one, nothing is pending.
+Commit(q) ==
+  /\ seen[q][2] # 0
+  /\ CanWrite(q)
   /\ IF Mode = "fence"
-     THEN Break = "falseGone" \/ \A p \in Members[current] : p \in acks \/ ~up[p]
+     THEN Break = "falseGone" \/
+          \A p \in Members[seen[q][1]] : acks[p] >= seen[q][2] \/ ~up[p]
      ELSE voted # {}
-  /\ current' = next /\ next' = 0 /\ acks' = {}
-  /\ UNCHANGED <<voted, up, floor, view, queue, msgs, replies, saved, accVer,
-                 accPod, twoWriters, crashes>>
+  /\ current' = seen[q][2] /\ next' = 0
+  /\ seen' = [seen EXCEPT ![q] = <<seen[q][2], 0>>]
+  /\ UNCHANGED <<acks, voted, up, floor, view, queue, msgs, replies, saved,
+                 accVer, accPod, twoWriters, crashes>>
 
 (* ------------------- every step the world can take ---------------------- *)
 
@@ -337,7 +374,7 @@ Next ==
   \/ \E rep \in replies : GotReply(rep)
   \/ \E m \in msgs : Handle(m)
   \/ \E p \in T2 : Fence(p) \/ Ack(p) \/ Crash(p) \/ Restart(p)
-  \/ Propose \/ Commit
+  \/ \E q \in Proposers : ReadStore(q) \/ Propose(q) \/ Commit(q)
 
 \* Fairness: "a step that stays possible is taken at some point".
 \* Without it the checker could say "the change never finishes" simply
@@ -350,7 +387,8 @@ Fairness ==
   /\ \A t \in T1, c \in Calls : WF_vars(GotReply([t |-> t, c |-> c]))
   /\ \A m \in AllMsgs : WF_vars(Handle(m))
   /\ \A p \in T2 : WF_vars(Fence(p)) /\ WF_vars(Ack(p)) /\ WF_vars(Restart(p))
-  /\ WF_vars(Propose) /\ WF_vars(Commit)
+  /\ \A q \in Proposers : WF_vars(ReadStore(q)) /\ WF_vars(Propose(q))
+                         /\ WF_vars(Commit(q))
 
 \* The whole model: start in Init, then take Next steps, fairly.
 Spec == Init /\ [][Next]_vars /\ Fairness

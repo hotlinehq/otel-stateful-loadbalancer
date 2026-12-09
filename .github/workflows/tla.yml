@@ -1,7 +1,8 @@
 # The model check of the spec (docs/tla/README.md). On a pull request that
 # changes the model, the checks that break one rule on purpose must each
-# still find two writers (seconds each). The real algorithm's full run
-# takes about half an hour on 4 cores, so it runs nightly and by hand:
+# still find two writers (seconds each, blindWrite about 8 minutes). The
+# real algorithm's full runs take about half an hour each on 4 cores, so
+# they run nightly and by hand:
 # Actions tab, "tla", Run workflow. 02:00 UTC is 03:00 in Prague in winter.
 name: tla
 on:
@@ -22,7 +23,7 @@ jobs:
   safety:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: the real algorithm passes every rule

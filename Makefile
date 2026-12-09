@@ -76,7 +76,7 @@ manifest-check:
 	git diff --exit-code distro/manifest.yaml distro/config.yaml
 
 # tla-break runs the model checks that break one rule on purpose; each must
-# find two writers (docs/tla/README.md). Seconds each.
+# find two writers (docs/tla/README.md). Seconds each, blindWrite about 8 minutes.
 tla-break: docs/tla/tla2tools.jar
 	cd docs/tla && for c in vote.cfg break-*.cfg; do \
 		flags=-deadlock; [ $$c = vote.cfg ] && flags=; \
@@ -85,9 +85,10 @@ tla-break: docs/tla/tla2tools.jar
 		echo "$$c: finds two writers, as it must"; \
 	done
 
-# tla-safety runs the real algorithm's checks: about half an hour on 4 cores.
+# tla-safety runs the real algorithm's checks: about half an hour each on 4 cores.
 tla-safety: docs/tla/tla2tools.jar
 	cd docs/tla && java -cp tla2tools.jar tlc2.TLC -deadlock -workers auto -config fence-safety.cfg RingSwitch.tla
+	cd docs/tla && java -cp tla2tools.jar tlc2.TLC -deadlock -workers auto -config cas-safety.cfg RingSwitch.tla
 	cd docs/tla && java -cp tla2tools.jar tlc2.TLC -deadlock -lncheck final -workers auto -config fence-live.cfg RingSwitch.tla
 
 TLA_TOOLS_VERSION = 1.8.0
