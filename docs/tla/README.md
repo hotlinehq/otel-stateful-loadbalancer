@@ -25,8 +25,8 @@ The last two assume every pod that can take a step eventually does, and a bounde
 |---|---|---|---|
 | Spec: one writer, nothing lost | `fence-safety.cfg` | 2 | No violation. 14,969,528 distinct states, all explored. |
 | Spec: changes finish, all calls saved | `fence-live.cfg` with `MaxCrashes = 0` | 0 | No violation. 696,747 distinct states, all explored. |
-| Spec: changes finish, all calls saved | `fence-live.cfg` | 1 | Still running when this was written; no violation in the first 4.5 million states. |
-| Earlier draft (senders vote) | `vote.cfg` | 0 | `OneWriter` is violated after 9 steps: a sender still on version 1 gets a call accepted by the old owner after the new owner accepted one. |
+| Spec: changes finish, all calls saved | `fence-live.cfg` | 1 | No violation. 4,779,405 distinct states, all explored. |
+| Earlier draft (senders vote) | `vote.cfg` | 0 | `OneWriter` is violated after 8 steps: a sender still on version 1 gets a call accepted by the old owner after the new owner accepted one. |
 
 ## Run it
 

@@ -118,4 +118,4 @@ The cost is always time, never lost data or a second owner.
 
 ## Earlier design that failed
 
-In an earlier draft the senders paused and voted, and receivers learned the version only from request headers. A sender that freezes, or loses the store but still reaches the receivers, then sends a moved key to its old owner, which accepts because it has not yet seen the new version: two owners. The model checker finds this in 9 steps (`tla/vote.cfg`). Closing it on the sender side needs trusted clocks, so the acknowledgement moved to the receivers.
+In an earlier draft the senders paused and voted, and receivers learned the version only from request headers. A sender that freezes, or loses the store but still reaches the receivers, then sends a moved key to its old owner, which accepts because it has not yet seen the new version: two owners. The model checker finds this in 8 steps (`tla/vote.cfg`). Closing it on the sender side needs trusted clocks, so the acknowledgement moved to the receivers.
