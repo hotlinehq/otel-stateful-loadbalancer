@@ -10,6 +10,12 @@ cd "$root"
 . .github/scripts/collector.env
 status=0
 while IFS= read -r mod; do
+  # A replace of a Collector module would build against another version
+  # here than in anyone's build, which ignores replaces in dependencies.
+  if replaced=$(grep -E '^[[:space:]]*(replace[[:space:]]+)?go\.opentelemetry\.io/collector[^ ]*( v[^ ]+)?[[:space:]]+=>' "$mod"); then
+    echo "$mod: replaces a Collector module: $replaced"
+    status=1
+  fi
   go=$(awk '$1 == "go" { print $2; exit }' "$mod")
   if [ "$go" != "$COLLECTOR_GO" ]; then
     echo "$mod: go $go, want go $COLLECTOR_GO, as Collector v$COLLECTOR_VERSION"

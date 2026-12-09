@@ -28,9 +28,10 @@ func main() {
 		if err != nil {
 			return err
 		}
-		// Go itself skips folders whose name starts with _ or ., such as
-		// the checkout of contrib's releases repository in _upstream.
-		if d.IsDir() && path != os.Args[1] && (strings.HasPrefix(d.Name(), "_") || strings.HasPrefix(d.Name(), ".")) {
+		// Go itself skips testdata and folders whose name starts with _ or
+		// ., such as the checkout of contrib's releases repository in
+		// _upstream; their files need not even parse.
+		if d.IsDir() && path != os.Args[1] && (d.Name() == "testdata" || strings.HasPrefix(d.Name(), "_") || strings.HasPrefix(d.Name(), ".")) {
 			return filepath.SkipDir
 		}
 		if d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
@@ -41,21 +42,23 @@ func main() {
 		if err != nil {
 			return err
 		}
-		// The line each comment group ends on, and whether it holds the marker.
-		marked := map[int]bool{}
+		// The line each comment group ends on, and the column it starts
+		// in, when it holds the marker. A marker counts only in a comment
+		// of its own, starting in the go statement's column, so a note at
+		// the end of the line above does not.
+		type place struct{ line, column int }
+		marked := map[place]bool{}
 		for _, group := range file.Comments {
-			ok := false
 			for _, c := range group.List {
 				if marker.MatchString(strings.TrimSpace(strings.TrimPrefix(c.Text, "//"))) {
-					ok = true
+					marked[place{files.Position(group.End()).Line, files.Position(group.Pos()).Column}] = true
 				}
 			}
-			marked[files.Position(group.End()).Line] = ok
 		}
 		ast.Inspect(file, func(n ast.Node) bool {
 			if g, ok := n.(*ast.GoStmt); ok {
 				at := files.Position(g.Pos())
-				if !marked[at.Line-1] {
+				if !marked[place{at.Line - 1, at.Column}] {
 					fmt.Printf("%s:%d: go statement with no catcher\n", path, at.Line)
 					found++
 				}
