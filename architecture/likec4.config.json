@@ -1,0 +1,94 @@
+{
+  "$schema": "https://likec4.dev/schemas/config.json",
+  "name": "stateful-loadbalancer",
+  "styles": {
+    "theme": {
+      "colors": {
+        "project": {
+          "elements": {
+            "fill": "#E4E0FD",
+            "stroke": "#5B4FD0",
+            "hiContrast": "#2E2670",
+            "loContrast": "#5A5390"
+          },
+          "relationships": {
+            "line": "#6F768A",
+            "label": "#3D4255",
+            "labelBg": "#FFFFFF"
+          }
+        },
+        "outside": {
+          "elements": {
+            "fill": "#FBE1D4",
+            "stroke": "#C2582B",
+            "hiContrast": "#6E2C12",
+            "loContrast": "#8F5238"
+          },
+          "relationships": {
+            "line": "#6F768A",
+            "label": "#3D4255",
+            "labelBg": "#FFFFFF"
+          }
+        },
+        "customer": {
+          "elements": {
+            "fill": "#FFFFFF",
+            "stroke": "#6B7789",
+            "hiContrast": "#1F2937",
+            "loContrast": "#556070"
+          },
+          "relationships": {
+            "line": "#6F768A",
+            "label": "#3D4255",
+            "labelBg": "#FFFFFF"
+          }
+        },
+        "people": {
+          "elements": {
+            "fill": "#D6EFE7",
+            "stroke": "#24705F",
+            "hiContrast": "#134E43",
+            "loContrast": "#3F6F65"
+          },
+          "relationships": {
+            "line": "#6F768A",
+            "label": "#3D4255",
+            "labelBg": "#FFFFFF"
+          }
+        },
+        "muted": {
+          "elements": {
+            "fill": "#F7F8FA",
+            "stroke": "#8E95A3",
+            "hiContrast": "#374151",
+            "loContrast": "#6B7280"
+          },
+          "relationships": {
+            "line": "#6F768A",
+            "label": "#3D4255",
+            "labelBg": "#FFFFFF"
+          }
+        },
+        "gray": {
+          "elements": {
+            "fill": "#FFFFFF",
+            "stroke": "#6B7789",
+            "hiContrast": "#1F2937",
+            "loContrast": "#556070"
+          },
+          "relationships": {
+            "line": "#6F768A",
+            "label": "#3D4255",
+            "labelBg": "#FFFFFF"
+          }
+        }
+      }
+    },
+    "defaults": {
+      "relationship": {
+        "color": "gray",
+        "line": "solid"
+      }
+    }
+  }
+}
