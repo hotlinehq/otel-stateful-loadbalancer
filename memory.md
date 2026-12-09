@@ -8,6 +8,7 @@ Decisions already made, so a new session does not dig through old threads and pu
 - The model check of the spec, and how to run it: [docs/tla/README.md](docs/tla/README.md). `make tla-break` runs the broken-on-purpose checks; `make tla-safety` the full run.
 - The build order, one pull request per step: [docs/work-plan.md](docs/work-plan.md).
 - How to work and test: [CLAUDE.md](CLAUDE.md).
+- Ask Peter every question with the decomplect skill, in its Interview shape (as CLAUDE.md describes): one numbered question per message, context, the pick and a tradeoff table. Never a multiple choice card (Peter, 2026-12-09).
 
 ## Decisions by topic
 
