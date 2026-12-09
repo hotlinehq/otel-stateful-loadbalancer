@@ -1,0 +1,361 @@
+------------------------------ MODULE RingSwitch ------------------------------
+(*****************************************************************************)
+(* A small model of the algorithm in docs/spec.md, for the TLC checker.      *)
+(*                                                                           *)
+(* HOW TO READ THIS FILE IF YOU DO NOT KNOW TLA+                             *)
+(*                                                                           *)
+(* The file describes a tiny world: a few senders, a few receivers, a few    *)
+(* calls. It has three parts:                                                *)
+(*                                                                           *)
+(*   1. VARIABLES: everything that can change. One assignment of values to   *)
+(*      all variables is called a "state".                                   *)
+(*   2. ACTIONS: the steps that can happen, such as "a sender sends a call"  *)
+(*      or "a receiver crashes". Each action says when it may happen and     *)
+(*      what the variables look like afterwards.                             *)
+(*   3. RULES: statements that must be true in every state, such as "never   *)
+(*      two writers".                                                        *)
+(*                                                                           *)
+(* The checker starts from the first state and tries every action that may   *)
+(* happen, in every possible order, until it has seen every reachable state. *)
+(* If a rule is false in any state, it prints the steps that led there.      *)
+(*                                                                           *)
+(* NOTATION, the little that is needed:                                      *)
+(*                                                                           *)
+(*   x' = ...          the value of x AFTER the step. Plain x is the value   *)
+(*                     before the step.                                      *)
+(*   /\                "and". A list of lines starting with /\ must all hold.*)
+(*   \/                "or".                                                 *)
+(*   ~                 "not".                                                *)
+(*   #                 "is not equal to".                                    *)
+(*   \in  \notin       "is a member of" / "is not a member of" a set.        *)
+(*   \cup              union of two sets (add members).                      *)
+(*   S \ T             the set S without the members of T.                   *)
+(*   \A x \in S : P    "for all x in S, P holds".                            *)
+(*   \E x \in S : P    "there is some x in S for which P holds".             *)
+(*   f[x]              the value that table f holds for x.                   *)
+(*   [f EXCEPT ![x] = v]   table f with only the entry for x changed to v.   *)
+(*                         Inside it, @ means "the old entry".               *)
+(*   [a |-> 1, b |-> 2]    a record (or table) with fields a and b.          *)
+(*   UNCHANGED <<x, y>>    x and y keep their values in this step.           *)
+(*   A == ...          "A is defined as ...".                                *)
+(*                                                                           *)
+(* An action is a list of conditions. Lines without a ' say WHEN the step    *)
+(* may happen. Lines with a ' say WHAT changes.                              *)
+(*                                                                           *)
+(* NAMES                                                                     *)
+(*                                                                           *)
+(*   T1 = the senders   (Collector pods; "tier 1").                          *)
+(*   T2 = the receivers (the stateful service; "tier 2").                    *)
+(*   The spec's "routing key" is called a "route" here.                      *)
+(*                                                                           *)
+(* TWO MODES                                                                 *)
+(*                                                                           *)
+(*   Mode "fence" is the algorithm of the spec: receivers fence and          *)
+(*   acknowledge before a new ring is committed.                             *)
+(*   Mode "vote" is the earlier draft that failed: senders vote "paused",    *)
+(*   and receivers learn the version only from request headers. It is kept   *)
+(*   to show that the checker finds its bug.                                 *)
+(*                                                                           *)
+(* FROZEN AND SLOW PODS, LOST REPLIES                                        *)
+(*                                                                           *)
+(*   These need no action of their own. A pod that takes no step for a long  *)
+(*   time is a frozen pod, and the checker tries every such ordering. A      *)
+(*   reply that is never picked up is a lost reply.                          *)
+(*****************************************************************************)
+
+\* Bring in whole numbers (+, <, 1..3) and set sizes.
+EXTENDS Naturals, FiniteSets
+
+\* Values given from outside, in the .cfg file next to this one:
+\*   Mode       = "fence" or "vote" (see above).
+\*   MaxCrashes = how many receiver crashes the checker may try in one run.
+\*                A limit keeps the number of states finite.
+CONSTANTS Mode, MaxCrashes
+
+(*****************************************************************************)
+(* THE TINY WORLD                                                            *)
+(*****************************************************************************)
+
+T1 == {"ta", "tb"}                       \* two senders
+T2 == {"c1", "c2", "c3"}                 \* three receivers
+
+\* Three calls. Calls a and b belong to route r1, call c to route r2.
+Calls == {"a", "b", "c"}
+RouteOf == [a |-> "r1", b |-> "r1", c |-> "r2"]
+
+\* Which sender received each call from a client. Calls a and b are on
+\* different senders on purpose: the dangerous case is two senders that
+\* disagree about the ring for the same route.
+Home == [a |-> "ta", b |-> "tb", c |-> "ta"]
+
+\* The ring goes through three versions: 1, then 2, then 3.
+MaxVer == 3
+
+\* Which receivers are in the ring at each version.
+\*   version 1: c1 and c2
+\*   version 2: c1, c2 and c3   (scale up)
+\*   version 3: c1 and c2       (scale down again)
+Members == <<{"c1", "c2"}, {"c1", "c2", "c3"}, {"c1", "c2"}>>
+
+\* Who owns each route at each version. This stands in for the hash ring.
+\* Route r1 moves from c1 to c3 and back to c1. Route r2 stays on c2.
+Owner == << [r1 |-> "c1", r2 |-> "c2"],
+            [r1 |-> "c3", r2 |-> "c2"],
+            [r1 |-> "c1", r2 |-> "c2"] >>
+
+(*****************************************************************************)
+(* PART 1: VARIABLES (everything that can change)                            *)
+(*****************************************************************************)
+
+VARIABLES
+  \* --- the store (in Kubernetes: a ConfigMap and Leases) ---
+  current,   \* the committed ring version; senders may route with it
+  next,      \* a proposed version that is not committed yet; 0 means none
+  acks,      \* receivers that wrote "I am fenced at next"
+  voted,     \* senders that wrote "I am paused" (only used in mode "vote")
+
+  \* --- each receiver ---
+  up,        \* up[p] is TRUE while receiver p is running
+  floor,     \* floor[p] is the lowest version receiver p accepts
+
+  \* --- each sender ---
+  view,      \* view[t] is the ring version sender t routes with right now
+  queue,     \* queue[t] is the set of calls on sender t's disk
+
+  \* --- the network ---
+  msgs,      \* requests sent and not yet handled by a receiver
+  replies,   \* "200 OK" replies sent and not yet picked up by a sender
+
+  \* --- bookkeeping, only for checking the rules ---
+  saved,     \* calls that some receiver saved (this survives crashes)
+  accVer,    \* accVer[r]: the highest version under which route r was accepted
+  accPod,    \* accPod[r]: the receiver that accepted route r under accVer[r]
+  twoWriters,\* becomes TRUE the moment the one-writer rule is broken
+  crashes    \* how many crashes happened so far
+
+\* All variables in one list, for the lines that say "nothing else changes".
+vars == <<current, next, acks, voted, up, floor, view, queue, msgs, replies,
+          saved, accVer, accPod, twoWriters, crashes>>
+
+Routes == {"r1", "r2"}
+
+\* Every request that could ever exist: sender t sends call c with version v
+\* to receiver d. Only needed for the fairness part at the end.
+AllMsgs == [t : T1, c : Calls, v : 1..MaxVer, d : T2]
+
+\* The larger of two numbers.
+Max(x, y) == IF x > y THEN x ELSE y
+
+(*****************************************************************************)
+(* THE FIRST STATE                                                           *)
+(*****************************************************************************)
+
+Init ==
+  /\ current = 1 /\ next = 0 /\ acks = {} /\ voted = {}   \* ring 1, no change pending
+  /\ up = [p \in T2 |-> TRUE]                             \* all receivers run
+  /\ floor = [p \in T2 |-> 1]                             \* and accept version 1 and up
+  /\ view = [t \in T1 |-> 1]                              \* all senders use ring 1
+  /\ queue = [t \in T1 |-> {c \in Calls : Home[c] = t}]   \* each call waits on its sender
+  /\ msgs = {} /\ replies = {} /\ saved = {}              \* nothing sent, nothing saved
+  /\ accVer = [r \in Routes |-> 0]
+  /\ accPod = [r \in Routes |-> "none"]
+  /\ twoWriters = FALSE
+  /\ crashes = 0
+
+(*****************************************************************************)
+(* PART 2: ACTIONS                                                           *)
+(*****************************************************************************)
+
+(* ------------------------------ senders --------------------------------- *)
+
+\* Sender t sends (or sends again) call c.
+\* WHEN: the call is still on its disk, and the same request is not already
+\*       on the wire. In mode "vote" a paused sender does not send.
+\* WHAT: a request goes on the wire. It carries the sender's ring version
+\*       and goes to the owner that this ring gives for the call's route.
+\* Note that the sender uses its own view, which may be out of date. That is
+\* how a slow or frozen sender shows up in the model.
+Send(t, c) ==
+  /\ c \in queue[t]
+  /\ (Mode = "vote" => t \notin voted)
+  /\ LET m == [t |-> t, c |-> c, v |-> view[t], d |-> Owner[view[t]][RouteOf[c]]]
+     IN /\ m \notin msgs
+        /\ msgs' = msgs \cup {m}
+  /\ UNCHANGED <<current, next, acks, voted, up, floor, view, queue, replies,
+                 saved, accVer, accPod, twoWriters, crashes>>
+
+\* Sender t reads the store and takes the committed ring.
+\* WHEN: its view is older than the committed version.
+\* WHAT: its view becomes the committed version (and its vote is cleared).
+\* A sender may delay this step for as long as it likes: that is a slow sender.
+Switch(t) ==
+  /\ view[t] < current
+  /\ view' = [view EXCEPT ![t] = current]
+  /\ voted' = voted \ {t}
+  /\ UNCHANGED <<current, next, acks, up, floor, queue, msgs, replies, saved,
+                 accVer, accPod, twoWriters, crashes>>
+
+\* A "200 OK" reply reaches its sender.
+\* WHAT: the reply is used up and the call leaves the sender's disk.
+\* This is the ONLY action that removes a call from a disk queue.
+GotReply(rep) ==
+  /\ rep \in replies
+  /\ replies' = replies \ {rep}
+  /\ queue' = [queue EXCEPT ![rep.t] = @ \ {rep.c}]
+  /\ UNCHANGED <<current, next, acks, voted, up, floor, view, msgs, saved,
+                 accVer, accPod, twoWriters, crashes>>
+
+\* Only in mode "vote" (the failed draft): sender t pauses and writes its vote.
+Vote(t) ==
+  /\ Mode = "vote" /\ next # 0 /\ t \notin voted
+  /\ voted' = voted \cup {t}
+  /\ UNCHANGED <<current, next, acks, up, floor, view, queue, msgs, replies,
+                 saved, accVer, accPod, twoWriters, crashes>>
+
+(* ----------------------------- receivers -------------------------------- *)
+
+\* A request m arrives at its receiver m.d.
+\* WHEN: the request is on the wire and the receiver is running.
+\* WHAT: the request leaves the wire, and then one of two things:
+\*   - its version is below the receiver's floor: refused (a 503). Nothing
+\*     else changes; the sender still has the call and will send it again.
+\*   - otherwise: accepted. The floor rises to the request's version, the
+\*     call is saved, and a "200 OK" goes on the wire.
+\* The accepted branch also keeps the bookkeeping for the one-writer rule:
+\* the rule is broken if this receiver accepts a route that ANOTHER receiver
+\* already accepted under the same or a newer version.
+Handle(m) ==
+  /\ m \in msgs /\ up[m.d]
+  /\ msgs' = msgs \ {m}
+  /\ IF m.v < floor[m.d]
+     THEN UNCHANGED <<floor, saved, replies, accVer, accPod, twoWriters>>
+     ELSE LET r == RouteOf[m.c] IN
+          /\ floor' = [floor EXCEPT ![m.d] = Max(@, m.v)]
+          /\ saved' = saved \cup {m.c}
+          /\ replies' = replies \cup {[t |-> m.t, c |-> m.c]}
+          /\ twoWriters' = (twoWriters \/ (accVer[r] > m.v /\ accPod[r] # m.d)
+                                       \/ (accVer[r] = m.v /\ accPod[r] # m.d))
+          /\ IF m.v >= accVer[r]
+             THEN /\ accVer' = [accVer EXCEPT ![r] = m.v]
+                  /\ accPod' = [accPod EXCEPT ![r] = m.d]
+             ELSE UNCHANGED <<accVer, accPod>>
+  /\ UNCHANGED <<current, next, acks, voted, up, view, queue, crashes>>
+
+\* Only in mode "fence": receiver p sees a pending change and fences.
+\* WHEN: it runs, a change is pending, and its floor is still below it.
+\* WHAT: its floor rises to the pending version. From now on it refuses
+\*       every request with the old version.
+Fence(p) ==
+  /\ Mode = "fence" /\ up[p] /\ next # 0 /\ floor[p] < next
+  /\ floor' = [floor EXCEPT ![p] = next]
+  /\ UNCHANGED <<current, next, acks, voted, up, view, queue, msgs, replies,
+                 saved, accVer, accPod, twoWriters, crashes>>
+
+\* Only in mode "fence": receiver p writes its acknowledgement to the store.
+\* WHEN: it has already fenced (floor at or above the pending version).
+\* Fencing and acknowledging are two separate steps on purpose: anything may
+\* happen between them, and the order "fence first, then acknowledge" is what
+\* makes the algorithm safe.
+Ack(p) ==
+  /\ Mode = "fence" /\ up[p] /\ next # 0 /\ floor[p] >= next /\ p \notin acks
+  /\ acks' = acks \cup {p}
+  /\ UNCHANGED <<current, next, voted, up, floor, view, queue, msgs, replies,
+                 saved, accVer, accPod, twoWriters, crashes>>
+
+\* Receiver p crashes. It may happen at any moment, up to MaxCrashes times.
+\* What it saved stays saved. Requests on the wire to it simply wait.
+Crash(p) ==
+  /\ up[p] /\ crashes < MaxCrashes
+  /\ up' = [up EXCEPT ![p] = FALSE]
+  /\ crashes' = crashes + 1
+  /\ UNCHANGED <<current, next, acks, voted, floor, view, queue, msgs, replies,
+                 saved, accVer, accPod, twoWriters>>
+
+\* Receiver p starts again.
+\* Mode "fence": before accepting anything it reads the store. Its floor is
+\*               the pending version if a change is pending, else the
+\*               committed one.
+\* Mode "vote":  it knows nothing and starts from the lowest version.
+Restart(p) ==
+  /\ ~up[p]
+  /\ up' = [up EXCEPT ![p] = TRUE]
+  /\ floor' = [floor EXCEPT ![p] =
+                 IF Mode = "fence" THEN (IF next # 0 THEN next ELSE current) ELSE 1]
+  /\ UNCHANGED <<current, next, acks, voted, view, queue, msgs, replies, saved,
+                 accVer, accPod, twoWriters, crashes>>
+
+(* ------------------------------ proposer -------------------------------- *)
+
+\* The proposer starts a ring change.
+\* WHEN: no change is pending and the last version is not reached yet.
+\* WHAT: the next version is written to the store as "pending".
+Propose ==
+  /\ next = 0 /\ current < MaxVer
+  /\ next' = current + 1
+  /\ UNCHANGED <<current, acks, voted, up, floor, view, queue, msgs, replies,
+                 saved, accVer, accPod, twoWriters, crashes>>
+
+\* The proposer commits the pending change.
+\* WHEN, mode "fence": every receiver of the CURRENT ring has acknowledged,
+\*                     or is really down.
+\* WHEN, mode "vote":  some sender voted. A sender that stays silent is
+\*                     treated as "its lease ran out" and is not waited for.
+\*                     That is the weakness of the draft.
+\* WHAT: the pending version becomes the committed one.
+Commit ==
+  /\ next # 0
+  /\ IF Mode = "fence"
+     THEN \A p \in Members[current] : p \in acks \/ ~up[p]
+     ELSE voted # {}
+  /\ current' = next /\ next' = 0 /\ acks' = {}
+  /\ UNCHANGED <<voted, up, floor, view, queue, msgs, replies, saved, accVer,
+                 accPod, twoWriters, crashes>>
+
+(* ------------------- every step the world can take ---------------------- *)
+
+\* One step of the world is any one of the actions above, for any sender,
+\* receiver, call, request or reply. The checker tries them all.
+Next ==
+  \/ \E t \in T1, c \in Calls : Send(t, c)
+  \/ \E t \in T1 : Switch(t) \/ Vote(t)
+  \/ \E rep \in replies : GotReply(rep)
+  \/ \E m \in msgs : Handle(m)
+  \/ \E p \in T2 : Fence(p) \/ Ack(p) \/ Crash(p) \/ Restart(p)
+  \/ Propose \/ Commit
+
+\* Fairness: "a step that stays possible is taken at some point".
+\* Without it the checker could say "the change never finishes" simply
+\* because a pod chose to do nothing forever. It is only used for the two
+\* "finishes in the end" rules below, not for the safety rules.
+\* Crash is left out on purpose: nothing is ever forced to crash.
+Fairness ==
+  /\ \A t \in T1, c \in Calls : WF_vars(Send(t, c))
+  /\ \A t \in T1 : WF_vars(Switch(t))
+  /\ \A t \in T1, c \in Calls : WF_vars(GotReply([t |-> t, c |-> c]))
+  /\ \A m \in AllMsgs : WF_vars(Handle(m))
+  /\ \A p \in T2 : WF_vars(Fence(p)) /\ WF_vars(Ack(p)) /\ WF_vars(Restart(p))
+  /\ WF_vars(Propose) /\ WF_vars(Commit)
+
+\* The whole model: start in Init, then take Next steps, fairly.
+Spec == Init /\ [][Next]_vars /\ Fairness
+
+(*****************************************************************************)
+(* PART 3: THE RULES                                                         *)
+(*****************************************************************************)
+
+\* Rule 1, must hold in EVERY state: never two writers.
+\* No receiver accepts a route after a newer owner already accepted it.
+OneWriter == ~twoWriters
+
+\* Rule 2, must hold in EVERY state: nothing is lost.
+\* Every call is either still on its sender's disk or saved by a receiver.
+NothingLost == \A c \in Calls : c \in saved \/ c \in queue[Home[c]]
+
+\* Rule 3, about the END of every run: ring changes finish.
+\* "<>[]" reads "from some moment on, forever".
+ChangesFinish == <>[](current = MaxVer)
+
+\* Rule 4, about the END of every run: every call ends up saved.
+\* "<>" reads "at some moment".
+AllSaved == \A c \in Calls : <>(c \in saved)
+===============================================================================
