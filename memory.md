@@ -16,6 +16,7 @@ Decisions already made, so a new session does not dig through old threads and pu
 
 - Scaffold: modules, guardrails taken from Hotline, the outside build check, the image (Peter, 2026-12-09): [docs/decisions/scaffold.md](docs/decisions/scaffold.md).
 - Store: where the change rules live, compare-and-swap by versions, fences, the ring's parity with upstream: [docs/decisions/store.md](docs/decisions/store.md).
+- Protocol: OTLP over HTTP first, gRPC later: [docs/decisions/protocol.md](docs/decisions/protocol.md).
 
 ## Status
 
