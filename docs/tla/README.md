@@ -12,32 +12,56 @@ A frozen or slow pod needs no step of its own: a pod that takes no step for a wh
 
 ## Rules checked
 
+In every state:
 - `OneWriter`: no receiver accepts a key after a newer owner already did.
 - `NothingLost`: every call is on a sender's disk or saved by a receiver.
+- `OnlyOwnerGetsRequest`: a request only goes to the owner that its own version number names.
+- `FencedBeforeCommit`: once version N is committed, every running receiver of ring N-1 refuses everything below N.
+
+In every step:
+- `NeverGoesDown`: versions and floors never go down.
+
+About the end of every run:
 - `ChangesFinish`: the ring reaches the last version and stays there.
 - `AllSaved`: every call is saved in the end.
 
 The last two assume every pod that can take a step eventually does, and a bounded number of crashes.
 
+## Broken-rule checks
+
+The constant `Break` breaks one rule of the spec on purpose. The checker must then find two writers. This shows that the rule is needed and that the model can notice when it is missing.
+
 ## Results (2026-12-09, TLC 2026.12.06)
 
-| Check | Config | Crashes allowed | Result |
-|---|---|---|---|
-| Spec: one writer, nothing lost | `fence-safety.cfg` | 2 | No violation. 14,969,528 distinct states, all explored. |
-| Spec: changes finish, all calls saved | `fence-live.cfg` with `MaxCrashes = 0` | 0 | No violation. 696,747 distinct states, all explored. |
-| Spec: changes finish, all calls saved | `fence-live.cfg` | 1 | No violation. 4,779,405 distinct states, all explored. |
-| Earlier draft (senders vote) | `vote.cfg` | 0 | `OneWriter` is violated after 8 steps: a sender still on version 1 gets a call accepted by the old owner after the new owner accepted one. |
+The real algorithm (`Break = "none"`): all must pass.
+
+| Check | Config | Crashes allowed | Distinct states | Result |
+|---|---|---|---|---|
+| The four state rules and `NeverGoesDown` | `fence-safety.cfg` | 2 | 14,969,528 (all) | Passed |
+| `ChangesFinish`, `AllSaved` | `fence-live.cfg` with `MaxCrashes = 0` | 0 | 696,747 (all) | Passed |
+| `ChangesFinish`, `AllSaved` | `fence-live.cfg` | 1 | 4,779,405 (all) | Passed |
+
+Broken on purpose: all must fail on `OneWriter`.
+
+| What is broken | Config | Result |
+|---|---|---|
+| Earlier draft: senders vote, receivers learn the version from headers | `vote.cfg` | Fails after 8 steps |
+| A receiver acknowledges before it fences | `break-ackFirst.cfg` | Fails after 9 steps |
+| A receiver restarts without reading the store | `break-blindRestart.cfg` | Fails after 11 steps |
+| A sender puts the newest version on a request routed with an older ring | `break-mixedHeader.cfg` | Fails after 11 steps |
+| A live receiver is reported as gone, so the commit does not wait | `break-falseGone.cfg` | Fails after 7 steps |
 
 ## Run it
 
 ```
 curl -LO https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
 java -cp tla2tools.jar tlc2.TLC -deadlock -workers 4 -config fence-safety.cfg RingSwitch.tla
-java -cp tla2tools.jar tlc2.TLC -deadlock -workers 4 -config fence-live.cfg RingSwitch.tla
+java -cp tla2tools.jar tlc2.TLC -deadlock -lncheck final -workers 4 -config fence-live.cfg RingSwitch.tla
 java -cp tla2tools.jar tlc2.TLC -workers 4 -config vote.cfg RingSwitch.tla
+for c in break-*.cfg; do java -cp tla2tools.jar tlc2.TLC -deadlock -config $c RingSwitch.tla; done
 ```
 
-`-deadlock` turns off the report for the normal end state, where everything is saved and nothing is left to do.
+The full run takes about half an hour on 4 cores. `-lncheck final` checks the "in the end" rules once, after all states are found. `-deadlock` turns off the report for the normal end state, where everything is saved and nothing is left to do.
 
 ## What it does not cover
 
