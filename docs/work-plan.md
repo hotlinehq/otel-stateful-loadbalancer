@@ -39,18 +39,24 @@ Tests:
 - Two proposers: only one compare-and-swap wins.
 - Versions only go up.
 
-## Step 2: `receiver` middleware
+## Step 2: `receiver` guard and its Collector extension
 
-Build: `receiver.Guard` wrapping an `http.Handler`.
-- On start: fresh read of the store, floor = `Next` if pending, else `Current`. Until that read succeeds, answer 503.
-- Per request: no header, pass on; below floor, 503; else pass on and raise the floor.
-- Watch: on a pending change raise the floor first, then write the acknowledgement.
-- The header name is configurable, default `ring-version`.
+The receiver needs plain HTTP only: no store, no Kubernetes (decisions 8 and 9 in [decisions/store.md](decisions/store.md)).
+
+Build: `receiver.Guard` wrapping an `http.Handler` (core module, standard library only).
+- On start: closed, floor 0, a new random start token. Not ready until opened.
+- Data request: no version header, pass on (spec rule 6); closed or below the floor, 503; else pass on and raise the floor.
+- Fence call (an empty request with the version header): raise the floor first, then answer 200. While closed: with no token, raise the floor, stay closed, answer 200; with a token that is not the current one, refuse; with the current token, open.
+- A closed receiver puts its start token in a reply header, so the proposer can open it.
+- The header names are configurable; the version header defaults to `ring-version`.
+
+Build: a Collector extension (its own module) that offers the guard as an HTTP server middleware, so a Collector's OTLP receiver turns it on in YAML (`middlewares:` in `protocols: http:`). Added to `distro/manifest.yaml`.
 
 Tests:
 - Each line above.
-- After the acknowledgement is written, no request with the old version is ever passed on (race test with many goroutines).
-- Store unreachable at start: nothing is passed on.
+- After a fence call is answered, no request with an older version is ever passed on (race test with many goroutines).
+- An old start token never opens a receiver.
+- The extension: a Collector with the OTLP receiver and the middleware refuses an old version and passes a current one.
 
 ## Step 3: `exporter`
 
