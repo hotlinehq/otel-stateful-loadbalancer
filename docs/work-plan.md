@@ -82,6 +82,8 @@ Tests: profiles reach their key's one owner over both protocols, whole, with tab
 
 ## Step 4: `store/storetest`, `store/kube`, Kubernetes receivers
 
+Steps 4 and 5 come in one pull request (store decision 15).
+
 Build: the store promises as shared Ginkgo tests in their own module `store/storetest` (store decision 14). The Kubernetes adapter, a plain module the exporter uses inside (`store.kubernetes`): one ConfigMap for the state, written with compare-and-swap on the versions and the ConfigMap's `resourceVersion`; one Lease for the proposer role, both named after the exporter. `receivers.kubernetes`: the pods matching a service's selector; "gone" means the pod object is deleted. The ring holds each pod's name, and the address is looked up when sending (decision 11).
 
 Tests: `store/storetest` against the in-memory store and, with `envtest` (a local Kubernetes API server for tests), against this adapter.
