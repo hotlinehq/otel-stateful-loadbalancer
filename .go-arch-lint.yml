@@ -16,6 +16,7 @@ excludeFiles:
 exclude:
   - exporter
   - extension
+  - store/storetest
   - distro
   - _upstream
   - .github

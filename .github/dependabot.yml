@@ -18,6 +18,7 @@ updates:
       - /
       - /exporter/statefulloadbalancingexporter
       - /extension/ringguardextension
+      - /store/storetest
     schedule:
       interval: weekly
     ignore:

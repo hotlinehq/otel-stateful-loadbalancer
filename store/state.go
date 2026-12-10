@@ -1,8 +1,9 @@
 // Package store holds the one agreed record of the ring (docs/spec.md,
 // "Store"): the version in use and the change in progress; the rules that
-// change it; and the Adapter interface each store implements. Receivers
-// never read or write it: the proposer fences them with fence calls and
-// keeps their answers (docs/decisions/store.md, decision 8). It uses only
+// change it; and an in-memory store. Each store keeps the promises tested
+// in store/storetest, and each caller declares the store calls it needs.
+// Receivers never read or write it: the proposer fences them with fence
+// calls and keeps their answers (docs/decisions/store.md, decision 8). It uses only
 // Go's standard library.
 package store
 
@@ -13,6 +14,10 @@ import (
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
 )
+
+// ErrConflict refuses a Swap because the store changed since it was read.
+// The caller reads again and decides again.
+var ErrConflict = errors.New("the store changed since it was read")
 
 var (
 	// ErrChangePending refuses a proposal while another change is under
@@ -45,7 +50,7 @@ type State struct {
 }
 
 // Propose starts a change to a new list of receivers: Next becomes
-// Current + 1. The proposer writes the result with Adapter.Swap.
+// Current + 1. The proposer writes the result with its store's Swap.
 func Propose(s State, receivers []string) (State, error) {
 	if s.Next != 0 {
 		return State{}, fmt.Errorf("%w: version %d", ErrChangePending, s.Next)
@@ -67,7 +72,7 @@ func Propose(s State, receivers []string) (State, error) {
 // proposer recorded it. Commit is refused until every receiver of the ring
 // in use is fenced at Next or is in gone: then no receiver of the old ring
 // can still accept a key the new ring moved. The proposer writes the
-// result with Adapter.Swap.
+// result with its store's Swap.
 func Commit(s State, fencedAt map[string]ring.Version, gone []string) (State, error) {
 	if s.Next == 0 {
 		return State{}, ErrNoChange

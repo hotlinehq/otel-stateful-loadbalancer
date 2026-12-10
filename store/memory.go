@@ -6,8 +6,9 @@ import (
 	"sync"
 )
 
-// Memory is an Adapter that keeps the state in this process, for tests of
-// the other parts. Delete stands for a receiver's pod being deleted, and
+// Memory is the store that keeps the state in this process, for one
+// sender alone and for tests of the other parts. It keeps every store's
+// promises (store/storetest). Delete stands for a receiver's pod being deleted, and
 // Create for a new one of the same name.
 type Memory struct {
 	lock     sync.Mutex
@@ -17,8 +18,6 @@ type Memory struct {
 	// proposer holds one token while the role is held.
 	proposer chan struct{}
 }
-
-var _ Adapter = (*Memory)(nil)
 
 // NewMemory starts the store with a state.
 func NewMemory(start State) *Memory {

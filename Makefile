@@ -3,7 +3,10 @@ include .github/scripts/collector.env
 
 # Every Go module here. The core has the standard library only; each
 # Collector component is a module of its own (docs/decisions/scaffold.md).
-MODULES = . exporter/statefulloadbalancingexporter extension/ringguardextension
+MODULES = . exporter/statefulloadbalancingexporter extension/ringguardextension store/storetest
+# The store tests run in their own module, so the in-memory store they
+# test is counted there (store decision 14).
+CORE = github.com/hotlinehq/otel-stateful-loadbalancer
 BUILDER = $(shell go env GOPATH)/bin/builder
 
 .PHONY: test cover lint ocb-check contrib image upstream builder manifest-check tla-break tla-safety tla-check
@@ -13,7 +16,9 @@ BUILDER = $(shell go env GOPATH)/bin/builder
 test:
 	echo "mode: atomic" > cover.out
 	for m in $(MODULES); do \
-		(cd $$m && go test -race -count=1 -covermode=atomic -coverprofile=cover.part ./...) || exit 1; \
+		cover=""; \
+		if [ $$m = store/storetest ]; then cover=-coverpkg=./...,$(CORE)/store; fi; \
+		(cd $$m && go test -race -count=1 -covermode=atomic -coverprofile=cover.part $$cover ./...) || exit 1; \
 		tail -n +2 $$m/cover.part >> cover.out; \
 	done
 
