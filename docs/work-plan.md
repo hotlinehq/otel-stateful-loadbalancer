@@ -90,7 +90,7 @@ Tests: `store/storetest` against the in-memory store and, with `store/kube/kubet
 
 ## Step 5: proposer (built)
 
-Build: the proposer's rules in a core package (standard library only), run inside the exporter's one instance on the sender holding the proposer role. It watches the wanted receivers, sends every receiver a fence call every 2 seconds (store decision 13), opens closed receivers with their start token after a fresh read, proposes when the wanted receivers change and are up, and commits once each old receiver has answered at the new version or is gone. The exporter then follows the store's ring as it changes. `dns` receivers come after.
+Build: the proposer's rules in a core package (standard library only), run inside the exporter's one instance on the sender holding the proposer role. It watches the wanted receivers, sends every receiver a fence call every 2 seconds (store decision 13), opens closed receivers with their start token after a fresh read, proposes when the wanted receivers change and are up, and commits once each old receiver has answered at the new version or is gone. The exporter then follows the store's ring as it changes. `dns` receivers came after (exporter decision 30).
 
 Tests: with the in-memory adapter and fake receivers behind the real guard: scale up, scale down, proposer replaced mid-change finishes the change, a receiver restarted mid-change is opened at `next`.
 

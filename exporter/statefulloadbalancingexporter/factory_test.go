@@ -1,6 +1,8 @@
 package statefulloadbalancingexporter_test
 
 import (
+	"time"
+
 	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/component/componenttest"
@@ -93,6 +95,47 @@ var _ = Describe("The exporter's settings", func() {
 		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrKubernetesReceivers))
 		config.Receivers.Kubernetes = &statefulloadbalancingexporter.KubernetesReceiversConfig{Service: "latency"}
 		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrKubernetesReceivers))
+	})
+
+	It("takes the receivers from DNS, alone", func() {
+		config := sut.FromYAML(map[string]any{
+			"routing_key": map[string]any{"default": []any{"route"}},
+			"receivers":   map[string]any{"dns": map[string]any{"hostname": "receivers.example", "port": 4318}},
+		})
+		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrNoReceivers))
+		config.Receivers.Static = nil
+		Expect(config.Validate()).To(Succeed())
+		config.Receivers.Kubernetes = &statefulloadbalancingexporter.KubernetesReceiversConfig{Service: "latency", Port: 4318}
+		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrNoReceivers))
+	})
+
+	It("looks up DNS receivers every 5 seconds, and gives up a lookup after 1 second, by default", func() {
+		config := sut.FromYAML(map[string]any{
+			"routing_key": map[string]any{"default": []any{"route"}},
+			"receivers":   map[string]any{"dns": map[string]any{"hostname": "receivers.example", "port": 4318}},
+		})
+		Expect(config.Receivers.DNS.Interval).To(Equal(5 * time.Second))
+		Expect(config.Receivers.DNS.Timeout).To(Equal(time.Second))
+	})
+
+	It("needs a hostname and a port for DNS receivers, and an interval and a timeout above zero", func() {
+		config := sut.Valid()
+		config.Receivers.Static = nil
+		valid := func() *statefulloadbalancingexporter.DNSReceiversConfig {
+			return &statefulloadbalancingexporter.DNSReceiversConfig{Hostname: "receivers.example", Port: 4318, Interval: time.Second, Timeout: time.Second}
+		}
+		config.Receivers.DNS = valid()
+		Expect(config.Validate()).To(Succeed())
+		for _, broken := range []func(*statefulloadbalancingexporter.DNSReceiversConfig){
+			func(d *statefulloadbalancingexporter.DNSReceiversConfig) { d.Hostname = "" },
+			func(d *statefulloadbalancingexporter.DNSReceiversConfig) { d.Port = 0 },
+			func(d *statefulloadbalancingexporter.DNSReceiversConfig) { d.Interval = 0 },
+			func(d *statefulloadbalancingexporter.DNSReceiversConfig) { d.Timeout = 0 },
+		} {
+			config.Receivers.DNS = valid()
+			broken(config.Receivers.DNS)
+			Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrDNSReceivers))
+		}
 	})
 
 	It("needs to know where the ring is kept: in memory or in Kubernetes, not both", func() {

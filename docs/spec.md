@@ -88,7 +88,7 @@ All keys pause from the first fence to the switch: a few seconds when all pods a
 - **Nothing lost.** A sender deletes only after a 200; a receiver answers 200 only after saving; a full sender answers 503 and the client keeps its data.
 - **Same ring everywhere.** Senders build the ring only from the list stored with the version, never from what each of them observes.
 
-One assumption: the adapter never reports a receiver as gone while it can still accept requests. In Kubernetes: "gone" means the pod object is deleted, not "not ready".
+One assumption: the adapter never reports a receiver as gone while it can still accept requests. In Kubernetes: "gone" means the pod object is deleted, not "not ready". With DNS service discovery, "gone" means the last good lookup no longer lists it (Peter, 2026-12-10): this trusts DNS to drop only receivers that have stopped, and a receiver that left DNS while still running, as a Kubernetes pod shutting down or not ready, can break the assumption ([decisions/exporter.md](decisions/exporter.md), decision 30).
 
 ## Changes in senders
 

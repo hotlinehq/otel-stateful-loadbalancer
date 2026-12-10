@@ -90,7 +90,7 @@ model {
       store = component 'Store' 'Holds only the ring: in_memory on the sender\'s disk, or kubernetes in a ConfigMap and a Lease' {
         technology 'Go, built (step 4)'
       }
-      discovery = component 'Service discovery' 'Which receivers exist, how to reach them, which are gone: a static list, or the pods of a Kubernetes service' {
+      discovery = component 'Service discovery' 'Which receivers exist, how to reach them, which are gone: a static list, the pods of a Kubernetes service, or the addresses a name resolves to in DNS' {
         technology 'Go, built (step 4)'
       }
 
