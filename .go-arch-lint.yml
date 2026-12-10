@@ -26,6 +26,7 @@ components:
   ring: { in: ring }
   store: { in: store }
   receiver: { in: receiver }
+  proposer: { in: proposer }
 
 # Each package names the core packages it may use. ring uses none: it
 # lists only itself, because the tool needs every entry to name one.
@@ -40,3 +41,7 @@ deps:
   # 2026-12-09, work plan step 2).
   receiver:
     mayDependOn: [ring]
+  # The proposer reads and writes the store's state and fences receivers at
+  # ring versions (Peter, 2026-12-10, work plan step 5).
+  proposer:
+    mayDependOn: [ring, store]
