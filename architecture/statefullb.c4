@@ -52,12 +52,11 @@ model {
   }
   metrics = external 'Metrics backend' 'Any OTLP backend for the senders\' own metrics'
 
-  // The stateful service is the user's own; only the guard in it comes from this project.
+  // The stateful service is the user's own Collectors; only the guard in them comes from this project.
   service = system 'Stateful service' 'Keeps state per routing key, for example latency percentiles per route' {
     style { size large }
-    guard = component 'Receiver guard' 'Refuses versions below its floor; answers fence calls; starts closed until opened' {
-      #planned
-      technology 'Go, standard library only (step 2)'
+    guard = component 'ring_guard extension' 'Refuses versions below its floor; answers fence calls; starts closed until opened' {
+      technology 'Collector extension, an HTTP server middleware'
     }
     app = component 'Service logic' 'The service\'s own handlers; saves, then answers 200' {
       style { color customer }

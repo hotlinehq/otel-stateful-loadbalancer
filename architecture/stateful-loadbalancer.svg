@@ -94,7 +94,7 @@
   <!-- Stateful service -->
   <rect x="900" y="180" width="520" height="400" rx="20" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="2"/>
   <text x="924" y="220" font-size="22" font-weight="700" fill="#0F172A">Stateful service</text>
-  <text x="924" y="244" font-size="15" fill="#64748B">your receivers; each keeps state per routing key</text>
+  <text x="924" y="244" font-size="15" fill="#64748B">your Collectors, each with the ring_guard extension</text>
   <g filter="url(#shadow)">
     <rect x="920" y="265" width="480" height="88" rx="14" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="2"/>
     <rect x="920" y="370" width="480" height="88" rx="14" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="2"/>
@@ -109,9 +109,14 @@
     <circle cx="1003" cy="291" r="7" fill="#F59E0B"/><text x="1018" y="296">owns its keys alone</text>
     <circle cx="1003" cy="396" r="7" fill="#10B981"/><text x="1018" y="401">owns its keys alone</text>
     <circle cx="1003" cy="501" r="7" fill="#EC4899"/><text x="1018" y="506">owns its keys alone</text>
-    <text x="940" y="330">guard: refuses versions below its floor; plain HTTP</text>
-    <text x="940" y="435">guard: refuses versions below its floor; plain HTTP</text>
-    <text x="940" y="540">guard: refuses versions below its floor; plain HTTP</text>
+  </g>
+  <g font-size="13">
+    <rect x="936" y="314" width="352" height="28" rx="8" fill="#ECFEFF" stroke="#0E7490" stroke-width="1.5"/>
+    <rect x="936" y="419" width="352" height="28" rx="8" fill="#ECFEFF" stroke="#0E7490" stroke-width="1.5"/>
+    <rect x="936" y="524" width="352" height="28" rx="8" fill="#ECFEFF" stroke="#0E7490" stroke-width="1.5"/>
+    <text x="948" y="333" fill="#155E75"><tspan font-weight="700">ring_guard</tspan> extension: refuses old versions</text>
+    <text x="948" y="438" fill="#155E75"><tspan font-weight="700">ring_guard</tspan> extension: refuses old versions</text>
+    <text x="948" y="543" fill="#155E75"><tspan font-weight="700">ring_guard</tspan> extension: refuses old versions</text>
   </g>
   <g font-size="13" font-weight="700" fill="#155E75">
     <rect x="1300" y="280" width="84" height="26" rx="13" fill="#ECFEFF" stroke="#0E7490" stroke-width="1.5"/>
