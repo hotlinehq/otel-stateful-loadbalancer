@@ -63,8 +63,8 @@
 (*   reply that is never picked up is a lost reply.                          *)
 (*****************************************************************************)
 
-\* Bring in whole numbers (+, <, 1..3) and set sizes.
-EXTENDS Naturals, FiniteSets
+\* Bring in whole numbers (+, <, 1..3), set sizes, and Permutations (TLC).
+EXTENDS Naturals, FiniteSets, TLC
 
 \* Values given from outside, in the .cfg file next to this one:
 \*   Mode       = "fence" or "vote" (see above).
@@ -478,17 +478,30 @@ Fairness ==
 \* The whole model: start in Init, then take Next steps, fairly.
 Spec == Init /\ [][Next]_vars /\ Fairness
 
-\* A limit on the network, used only by broken-on-purpose checks, so the
-\* checker finds their failure in minutes, not hours. It hides some orders of
-\* steps, so the real algorithm is never checked with it. A broken check must
+\* Limits on the network, used only by broken-on-purpose checks, so the
+\* checker finds their failure in minutes, not hours. They hide some orders of
+\* steps, so the real algorithm is never checked with one. A broken check must
 \* still leave room for the steps its failure needs: one that finds nothing
 \* under a limit proves nothing.
-SmallNet == Cardinality(msgs) <= 1 /\ Cardinality(fmsgs) <= 1 /\ Cardinality(freps) <= 1
 
-\* SmallNet with room for two fence calls at once. "closedStart" needs it: its
-\* failure has an old call that opens a receiver still on the wire while the
-\* proposer fences another receiver for the next ring.
+\* At most one message of any kind on the network at a time: requests, their
+\* replies, fence calls and their answers. "blindWrite" uses it: its failure
+\* is 31 steps deep, each step waiting for the one before, and a looser limit
+\* leaves billions of states before that depth.
+OneMessageInFlight == Cardinality(msgs) + Cardinality(replies)
+                      + Cardinality(fmsgs) + Cardinality(freps) <= 1
+
+\* One request and one fence answer at a time, but room for two fence calls.
+\* "closedStart" uses it: its failure has an old call that opens a receiver
+\* still on the wire while the proposer fences another receiver for the next
+\* ring.
 SmallNetTwoFenceCalls == Cardinality(msgs) <= 1 /\ Cardinality(fmsgs) <= 2 /\ Cardinality(freps) <= 1
+
+\* The proposers are interchangeable: nothing in the model tells pa from pb.
+\* "SYMMETRY ProposerSymmetry" in a config with two proposers lets the
+\* checker visit only one of each pair of mirror-image states, which halves
+\* the work. Safety checks only: with "in the end" rules it can miss a failure.
+ProposerSymmetry == Permutations(Proposers)
 
 (*****************************************************************************)
 (* PART 3: THE RULES                                                         *)
