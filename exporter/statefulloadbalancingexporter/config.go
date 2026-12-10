@@ -2,6 +2,7 @@ package statefulloadbalancingexporter
 
 import (
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/receiver"
@@ -9,52 +10,49 @@ import (
 	"go.opentelemetry.io/collector/config/configcompression"
 	"go.opentelemetry.io/collector/config/configstorage"
 	"go.opentelemetry.io/collector/config/configtls"
-	"golang.org/x/net/http/httpguts"
 )
 
 // compressNone sends without compression.
 const compressNone = configcompression.Type("none")
 
-// The routing keys, upstream's values for logs and traces
-// (docs/decisions/exporter.md, decision 2).
-const (
-	routeByTraceID    = "traceID"
-	routeByService    = "service"
-	routeByAttributes = "attributes"
-)
+// protocolHTTP is OTLP over HTTP, the one protocol built so far; grpc
+// comes next (docs/decisions/exporter.md, decision 10).
+const protocolHTTP = "http"
 
 var (
-	// ErrNoStore refuses a config without the store extension's name.
-	ErrNoStore = errors.New("store: the name of the store extension is required")
+	// ErrProtocol refuses a protocol other than http.
+	ErrProtocol = errors.New("protocol: must be http (grpc is not built yet)")
+	// ErrNoReceivers refuses a config that does not say where the
+	// receivers are.
+	ErrNoReceivers = errors.New("receivers: static must list the receivers' addresses")
+	// ErrNoStore refuses a config that does not say where the ring is kept.
+	ErrNoStore = errors.New("store: in_memory is required")
 	// ErrNoQueueStorage refuses a config whose queue is not on disk: a
 	// restart would lose what is queued.
 	ErrNoQueueStorage = errors.New("queue.storage: the name of a storage extension, such as file_storage, is required")
-	// ErrRoutingKey refuses a routing key other than traceID, service and
-	// attributes.
-	ErrRoutingKey = errors.New("routing_key: must be traceID, service or attributes")
-	// ErrRoutingAttributes refuses routing attributes without routing_key
-	// attributes, and routing_key attributes without them, as upstream.
-	ErrRoutingAttributes = errors.New("routing_attributes: required with routing_key attributes, and only then")
-	// ErrVersionHeader refuses a version header name that HTTP does not
-	// allow, such as an empty one or one with a space.
-	ErrVersionHeader = errors.New("version_header: must be a valid HTTP header name")
+	// ErrRoutingKey refuses a routing key that names nothing, or has an
+	// empty name.
+	ErrRoutingKey = errors.New("routing_key: list one or more names, none empty")
+	// ErrVersionHeader refuses a version header name that does not start
+	// with x- or that HTTP does not allow.
+	ErrVersionHeader = errors.New("version_header: must start with x- and be a valid HTTP header name")
 	// ErrCompression refuses a compression other than gzip and none.
 	ErrCompression = errors.New("compression: must be gzip or none")
 	// ErrTimeout refuses a timeout of zero or less.
 	ErrTimeout = errors.New("timeout: must be above zero")
 )
 
-// Config is the exporter's settings (docs/decisions/exporter.md, decision
-// 2). Retries are not a setting: they go on forever.
+// Config is the exporter's settings (docs/decisions/exporter.md, decisions
+// 6 to 12). Retries are not a setting: they go on forever.
 type Config struct {
-	// Store is the name of the store extension that holds the ring.
-	Store component.ID `mapstructure:"store"`
-	// RoutingKey says what a record's key is: traceID, service or
-	// attributes.
-	RoutingKey string `mapstructure:"routing_key"`
-	// RoutingAttributes are the attribute names of the key, in order, with
-	// routing_key attributes.
-	RoutingAttributes []string `mapstructure:"routing_attributes"`
+	// Protocol is how data reaches the receivers: http.
+	Protocol string `mapstructure:"protocol"`
+	// Receivers says where the receivers are.
+	Receivers ReceiversConfig `mapstructure:"receivers"`
+	// Store says where the ring and its version are kept.
+	Store StoreConfig `mapstructure:"store"`
+	// RoutingKey is the names whose values make a record's key, in order.
+	RoutingKey []string `mapstructure:"routing_key"`
 	// VersionHeader names the header that carries the ring's version.
 	VersionHeader string `mapstructure:"version_header"`
 	// Timeout is how long one request to a receiver may take.
@@ -67,6 +65,25 @@ type Config struct {
 	Queue QueueConfig `mapstructure:"queue"`
 }
 
+// ReceiversConfig says where the receivers are; kubernetes and dns come
+// later.
+type ReceiversConfig struct {
+	// Static is a fixed list of receiver addresses, such as
+	// http://receiver-0:4318.
+	Static []string `mapstructure:"static"`
+}
+
+// StoreConfig says where the ring is kept; kubernetes comes later.
+type StoreConfig struct {
+	// InMemory keeps the ring in this sender, for one sender only. Its
+	// version is kept on disk, in the queue's storage, so a restart never
+	// starts below the version the receivers hold.
+	InMemory *InMemoryConfig `mapstructure:"in_memory"`
+}
+
+// InMemoryConfig has no settings: `in_memory: {}` turns it on.
+type InMemoryConfig struct{}
+
 // QueueConfig is the queue's one setting.
 type QueueConfig struct {
 	// Storage is the name of the storage extension the queue lives in.
@@ -75,7 +92,6 @@ type QueueConfig struct {
 
 func defaultConfig() component.Config {
 	return &Config{
-		RoutingKey:    routeByTraceID,
 		VersionHeader: receiver.DefaultVersionHeader,
 		Timeout:       5 * time.Second,
 		Compression:   configcompression.TypeGzip,
@@ -85,25 +101,22 @@ func defaultConfig() component.Config {
 // Validate refuses settings the exporter cannot work with.
 func (c *Config) Validate() error {
 	var errs []error
-	if c.Store == (component.ID{}) {
+	if c.Protocol != protocolHTTP {
+		errs = append(errs, ErrProtocol)
+	}
+	if len(c.Receivers.Static) == 0 {
+		errs = append(errs, ErrNoReceivers)
+	}
+	if c.Store.InMemory == nil {
 		errs = append(errs, ErrNoStore)
 	}
 	if c.Queue.Storage == (configstorage.ID{}) {
 		errs = append(errs, ErrNoQueueStorage)
 	}
-	switch c.RoutingKey {
-	case routeByTraceID, routeByService:
-		if len(c.RoutingAttributes) > 0 {
-			errs = append(errs, ErrRoutingAttributes)
-		}
-	case routeByAttributes:
-		if len(c.RoutingAttributes) == 0 {
-			errs = append(errs, ErrRoutingAttributes)
-		}
-	default:
+	if len(c.RoutingKey) == 0 || slices.Contains(c.RoutingKey, "") {
 		errs = append(errs, ErrRoutingKey)
 	}
-	if !httpguts.ValidHeaderFieldName(c.VersionHeader) {
+	if !receiver.ValidHeaderName(c.VersionHeader) {
 		errs = append(errs, ErrVersionHeader)
 	}
 	if c.Compression != configcompression.TypeGzip && c.Compression != compressNone {

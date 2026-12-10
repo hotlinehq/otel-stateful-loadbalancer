@@ -156,12 +156,37 @@ var _ = Describe("The receiver guard", func() {
 		})
 
 		It("refuses an empty header name, or the same name twice", func() {
-			_, err := receiver.NewGuard("", "ring-start")
+			_, err := receiver.NewGuard("", "x-ring-start")
 			Expect(err).To(MatchError(receiver.ErrHeaderNames))
-			_, err = receiver.NewGuard("ring-version", "")
+			_, err = receiver.NewGuard("x-ring-version", "")
 			Expect(err).To(MatchError(receiver.ErrHeaderNames))
-			_, err = receiver.NewGuard("ring-version", "Ring-Version")
+			_, err = receiver.NewGuard("x-ring-version", "X-Ring-Version")
 			Expect(err).To(MatchError(receiver.ErrHeaderNames))
+		})
+
+		It("refuses a header name that does not start with x- (Peter, 2026-12-10)", func() {
+			_, err := receiver.NewGuard("ring-version", "x-ring-start")
+			Expect(err).To(MatchError(receiver.ErrHeaderNames))
+			_, err = receiver.NewGuard("x-ring-version", "ring-start")
+			Expect(err).To(MatchError(receiver.ErrHeaderNames))
+		})
+
+		It("names its headers x-ring-version and x-ring-start by default", func() {
+			Expect(receiver.DefaultVersionHeader).To(Equal("x-ring-version"))
+			Expect(receiver.DefaultStartTokenHeader).To(Equal("x-ring-start"))
+		})
+	})
+
+	Context("checking a header name", func() {
+		It("accepts a name that starts with x-, in any case, and has only the letters HTTP allows", func() {
+			Expect(receiver.ValidHeaderName("x-ring-version")).To(BeTrue())
+			Expect(receiver.ValidHeaderName("X-Ring_Version.2")).To(BeTrue())
+		})
+
+		It("refuses a name without x-, x- alone, and a name with a space or other letters HTTP does not allow", func() {
+			for _, name := range []string{"", "ring-version", "x-", "x-ring version", "x-ring:version", "x-ringé"} {
+				Expect(receiver.ValidHeaderName(name)).To(BeFalse(), name)
+			}
 		})
 	})
 })

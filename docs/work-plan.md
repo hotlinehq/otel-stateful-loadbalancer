@@ -48,7 +48,7 @@ Build: `receiver.Guard` wrapping an `http.Handler` (core module, standard librar
 - Data request: no version header, pass on (spec rule 6); closed or below the floor, 503; else pass on and raise the floor.
 - Fence call (an empty request with the version header, also when the Collector unpacked it and its length is unknown): wait until the requests already let through have finished, raise the floor, then answer 200. While closed: with no token, raise the floor, stay closed, answer 200; with a token that is not the current one, refuse; with the current token, open.
 - A closed receiver puts its start token in a reply header, so the proposer can open it.
-- The header names are configurable; the version header defaults to `ring-version`.
+- The header names are configurable; the version header defaults to `x-ring-version`.
 
 Build: a Collector extension (its own module) that offers the guard as an HTTP server middleware, so a Collector's OTLP receiver turns it on in YAML (`middlewares:` in `protocols: http:`). Added to `distro/manifest.yaml`.
 
@@ -60,27 +60,31 @@ Tests:
 
 ## Step 3: `exporter`
 
-Build: a Collector exporter for logs and traces.
-- Settings: `store`, `routing_key`, `routing_attributes`, `version_header`, `timeout`, `compression`, `tls`, `queue.storage` ([decisions/exporter.md](decisions/exporter.md)).
-- Splits a batch by routing key, one key per record, and sends each part over OTLP HTTP to its owner, with the version of the ring that picked the owner.
-- On a new `Current`: swap ring and version together.
-- Retries forever; a retry is routed again, and only the failed parts are retried.
-- Persistent queue through the Collector's storage extension.
+Build: one Collector exporter for traces, metrics and logs, shared by every pipeline that names it ([decisions/exporter.md](decisions/exporter.md), decisions 6 to 12).
+- Settings: `protocol` (`http`), `receivers.static`, `store.in_memory`, `routing_key` (a list of names, required), `version_header`, `timeout`, `compression`, `tls`, `queue.storage`.
+- Splits a batch by routing key, one key per record (per data point for metrics), and sends each part over OTLP HTTP to its owner, with the ring's version.
+- `in_memory` keeps its version in the queue's storage and takes the next one at each start, so a restart never goes below the receivers' floors.
+- Retries forever; only the failed parts are retried.
 
-Tests:
-- A part never carries a version other than the one of the ring that routed it (swap during send).
-- 503 from a receiver keeps the data and retries; 200 removes it.
-- After a switch, queued data goes to the new owner.
+Tests: each key reaches its one owner; 503 keeps the data and retries only that part; the disk queue survives a restart and goes to the new owners with the next version; one instance for all pipelines.
 
-## Step 4: `store/kube` and `k8s_stateful_loadbalancer`
+## Step 3a: gRPC
 
-Build: the Kubernetes adapter, a plain module, and the extension `k8s_stateful_loadbalancer` around it (decisions 10 to 12 in [decisions/store.md](decisions/store.md)). One ConfigMap for the state, written with compare-and-swap on the versions and the ConfigMap's `resourceVersion`; one Lease for the proposer role. The proposer keeps fence answers itself, so there is no Lease per receiver. "Gone" means the pod object is deleted.
+Build: `protocol: grpc` in the exporter, and `ring_guard` for gRPC servers too, sharing the guard's rules (decision 10).
 
-Tests: against `envtest` (a local Kubernetes API server for tests): the Step 1 adapter tests, run against this adapter.
+## Step 3b: profiles
+
+Build: profiles in the exporter, in their own pull request, as the Collector's profile interfaces are experimental (decision 7).
+
+## Step 4: `store/storetest`, `store/kube`, Kubernetes receivers
+
+Build: the store promises as shared Ginkgo tests in their own module `store/storetest` (store decision 14). The Kubernetes adapter, a plain module the exporter uses inside (`store.kubernetes`): one ConfigMap for the state, written with compare-and-swap on the versions and the ConfigMap's `resourceVersion`; one Lease for the proposer role, both named after the exporter. `receivers.kubernetes`: the pods matching a service's selector; "gone" means the pod object is deleted. The ring holds each pod's name, and the address is looked up when sending (decision 11).
+
+Tests: `store/storetest` against the in-memory store and, with `envtest` (a local Kubernetes API server for tests), against this adapter.
 
 ## Step 5: proposer
 
-Build: the proposer's rules in a core package (standard library only), run by `k8s_stateful_loadbalancer` on the sender holding the proposer Lease. It watches the receivers' StatefulSet, sends every receiver a fence call every 2 seconds (decision 13), opens closed receivers with their start token after a fresh read, proposes when the wanted receivers change and are up, and commits once each old receiver has answered at the new version or is gone.
+Build: the proposer's rules in a core package (standard library only), run inside the exporter's one instance on the sender holding the proposer role. It watches the wanted receivers, sends every receiver a fence call every 2 seconds (store decision 13), opens closed receivers with their start token after a fresh read, proposes when the wanted receivers change and are up, and commits once each old receiver has answered at the new version or is gone. The exporter then follows the store's ring as it changes. `dns` receivers come after.
 
 Tests: with the in-memory adapter and fake receivers behind the real guard: scale up, scale down, proposer replaced mid-change finishes the change, a receiver restarted mid-change is opened at `next`.
 

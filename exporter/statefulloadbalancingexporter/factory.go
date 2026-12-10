@@ -1,10 +1,11 @@
 // Package statefulloadbalancingexporter is the Collector exporter that sends
 // each routing key to its one owner, safe across ring changes
-// (docs/spec.md; docs/work-plan.md, step 3).
+// (docs/spec.md; docs/decisions/exporter.md).
 package statefulloadbalancingexporter
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/collector/component"
@@ -15,24 +16,50 @@ import (
 	"go.opentelemetry.io/collector/exporter/exporterhelper"
 )
 
-// NewFactory returns the factory the Collector builder lists.
+// NewFactory returns the factory the Collector builder lists. It keeps one
+// exporter per name in the config, shared by every pipeline that names it
+// (docs/decisions/exporter.md, decision 6).
 func NewFactory() exporter.Factory {
+	shared := &sharedExporters{byID: map[component.ID]*ringExporter{}}
 	return exporter.NewFactory(
 		component.MustNewType("stateful_loadbalancing"),
 		defaultConfig,
-		exporter.WithTraces(createTraces, component.StabilityLevelDevelopment),
-		exporter.WithLogs(createLogs, component.StabilityLevelDevelopment),
+		exporter.WithTraces(func(ctx context.Context, settings exporter.Settings, config component.Config) (exporter.Traces, error) {
+			e := shared.get(settings, config.(*Config))
+			return exporterhelper.NewTraces(ctx, settings, config, e.pushTraces, e.options()...)
+		}, component.StabilityLevelDevelopment),
+		exporter.WithMetrics(func(ctx context.Context, settings exporter.Settings, config component.Config) (exporter.Metrics, error) {
+			e := shared.get(settings, config.(*Config))
+			return exporterhelper.NewMetrics(ctx, settings, config, e.pushMetrics, e.options()...)
+		}, component.StabilityLevelDevelopment),
+		exporter.WithLogs(func(ctx context.Context, settings exporter.Settings, config component.Config) (exporter.Logs, error) {
+			e := shared.get(settings, config.(*Config))
+			return exporterhelper.NewLogs(ctx, settings, config, e.pushLogs, e.options()...)
+		}, component.StabilityLevelDevelopment),
 	)
 }
 
-func createTraces(ctx context.Context, settings exporter.Settings, config component.Config) (exporter.Traces, error) {
-	e := newRingExporter(config.(*Config), settings.TelemetrySettings, "/v1/traces")
-	return exporterhelper.NewTraces(ctx, settings, config, e.pushTraces, e.options()...)
+// sharedExporters is the one exporter of each name in the config.
+type sharedExporters struct {
+	lock sync.Mutex
+	byID map[component.ID]*ringExporter
 }
 
-func createLogs(ctx context.Context, settings exporter.Settings, config component.Config) (exporter.Logs, error) {
-	e := newRingExporter(config.(*Config), settings.TelemetrySettings, "/v1/logs")
-	return exporterhelper.NewLogs(ctx, settings, config, e.pushLogs, e.options()...)
+func (s *sharedExporters) get(settings exporter.Settings, config *Config) *ringExporter {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	e, ok := s.byID[settings.ID]
+	if !ok {
+		e = newRingExporter(config, settings, func() { s.forget(settings.ID) })
+		s.byID[settings.ID] = e
+	}
+	return e
+}
+
+func (s *sharedExporters) forget(id component.ID) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	delete(s.byID, id)
 }
 
 // options wrap the exporter in the Collector's queue on disk and its retry,

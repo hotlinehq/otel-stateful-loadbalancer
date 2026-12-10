@@ -77,17 +77,17 @@ model {
       queue = component 'Disk queue' 'Upstream file storage; keeps data until a receiver answers 200' {
         style { color muted }
       }
-      router = component 'stateful_loadbalancing exporter' 'Splits a batch by routing key, picks each owner from the ring, adds ring-version; retries only failed parts' {
+      router = component 'stateful_loadbalancing exporter' 'One for every pipeline: splits traces, metrics and logs by routing key, picks each owner from the ring, adds x-ring-version; retries only failed parts' {
         technology 'Go, built (step 3)'
       }
       ring = component 'Ring' 'Hash ring, same as upstream: crc32, 200 points per receiver' {
         technology 'Go, built (step 1)'
       }
-      proposer = component 'Proposer' 'Runs in k8s_stateful_loadbalancer on one sender at a time: fence calls every 2 seconds, proposes and commits ring changes' {
+      proposer = component 'Proposer' 'Runs inside the exporter on one sender at a time: fence calls every 2 seconds, proposes and commits ring changes' {
         #planned
         technology 'Go, core package (step 5)'
       }
-      kubeExt = component 'k8s_stateful_loadbalancer extension' 'The Kubernetes store as a Collector extension, found by name; runs the proposer' {
+      kubeExt = component 'Kubernetes store' 'The exporter\'s store.kubernetes and receivers.kubernetes: a plain module used inside the exporter' {
         #planned
         technology 'Go (step 4)'
       }
@@ -110,7 +110,7 @@ model {
   }
 
   clients -> lb.sender.otlp 'OTLP'
-  lb.sender.router -> service.guard 'OTLP + ring-version'
+  lb.sender.router -> service.guard 'OTLP + x-ring-version'
   lb.sender.kubeExt -> lb.adapter 'uses'
   lb.sender.proposer -> service.guard 'fence calls'
   lb.adapter -> kube 'compare-and-swap'
@@ -162,7 +162,7 @@ views {
     clients <- lb.sender.otlp '200'
     lb.sender.queue -> lb.sender.router 'batch'
     lb.sender.router -> lb.sender.ring 'owner of each key'
-    lb.sender.router -> service.guard 'part, ring-version N'
+    lb.sender.router -> service.guard 'part, x-ring-version N'
     service.guard -> service.app 'version at or above floor'
     lb.sender.router <- service.guard '200, or 503 below the floor'
   }
@@ -173,13 +173,13 @@ views {
     variant sequence
     lb.sender.proposer -> lb.adapter 'propose: next = 9'
     lb.adapter -> kube 'compare-and-swap'
-    lb.sender.proposer -> service.guard 'fence call, ring-version 9'
+    lb.sender.proposer -> service.guard 'fence call, x-ring-version 9'
     service.guard -> service.guard 'floor = 9'
     lb.sender.proposer <- service.guard '200'
     lb.sender.proposer -> lb.adapter 'commit: current = 9'
     lb.adapter -> kube 'compare-and-swap'
     lb.sender.router <- lb.adapter 'sees current = 9'
-    lb.sender.router -> service.guard 'ring 9, ring-version 9'
+    lb.sender.router -> service.guard 'ring 9, x-ring-version 9'
   }
 
   // A receiver that started is opened with its start token (decision 9 in docs/decisions/store.md).

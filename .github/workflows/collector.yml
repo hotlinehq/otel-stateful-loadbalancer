@@ -33,14 +33,14 @@ jobs:
         run: |
           set -u
           printf '%s\n' 'receivers: {otlp: {protocols: {http: {}}}}' \
-            'exporters: {stateful_loadbalancing: {store: k8s_stateful_loadbalancer, queue: {storage: file_storage}}}' \
+            'exporters: {stateful_loadbalancing: {protocol: http, receivers: {static: ["http://receiver-0:4318"]}, store: {in_memory: {}}, routing_key: [route], queue: {storage: file_storage}}}' \
             'service: {pipelines: {traces: {receivers: [otlp], exporters: [stateful_loadbalancing]}}}' > check.yaml
           distro/_build/ocb-check/otelcol-ocb-check validate --config check.yaml
-          sed -i 's/store: k8s_stateful_loadbalancer, //' check.yaml
+          sed -i 's/store: {in_memory: {}}, //' check.yaml
           if out=$(distro/_build/ocb-check/otelcol-ocb-check validate --config check.yaml 2>&1); then
             echo "the Collector accepted an exporter without a store"; exit 1
           fi
-          echo "$out" | grep -q 'store: the name of the store extension is required' || { echo "$out"; exit 1; }
+          echo "$out" | grep -q 'store: in_memory is required' || { echo "$out"; exit 1; }
   manifest:
     runs-on: ubuntu-24.04
     steps:

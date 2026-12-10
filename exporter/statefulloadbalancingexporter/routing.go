@@ -1,110 +1,103 @@
 package statefulloadbalancingexporter
 
 import (
-	"crypto/rand"
+	"iter"
 	"strings"
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
+	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 )
 
-// Upstream's pseudo attributes: values that are fields of a record, not
-// attributes.
+// The names that are a record's own fields, not attributes
+// (docs/decisions/exporter.md, decision 8).
 const (
-	pseudoSpanName    = "span.name"
-	pseudoSpanKind    = "span.kind"
-	pseudoLogSeverity = "log.severity"
-	pseudoLogBody     = "log.body"
+	fieldTraceID     = "trace_id"
+	fieldSpanName    = "span.name"
+	fieldSpanKind    = "span.kind"
+	fieldLogSeverity = "log.severity"
+	fieldLogBody     = "log.body"
+	fieldMetricName  = "metric.name"
 )
 
-// keys gives each record its routing key: one key per record, so a record
-// never goes to two owners (docs/decisions/exporter.md, decision 3).
-type keys struct {
-	// byTraceID keys a record by its trace ID; otherwise by attributes.
-	byTraceID  bool
-	attributes []string
-}
+// keys is the routing key's names, in order. Every record has exactly one
+// key, so one record never goes to two owners.
+type keys []string
 
-func keysFor(c *Config) keys {
-	switch c.RoutingKey {
-	case routeByTraceID:
-		return keys{byTraceID: true}
-	case routeByService:
-		return keys{attributes: []string{"service.name"}}
-	default:
-		return keys{attributes: c.RoutingAttributes}
-	}
-}
+// field gives a record's own field by name, if the record has it.
+type field func(name string) (string, bool)
 
-func (k keys) span(resource pcommon.Resource, scope pcommon.InstrumentationScope, span ptrace.Span) []byte {
-	return k.of(span.TraceID(), resource, scope, span.Attributes(), func(name string) (string, bool) {
-		switch name {
-		case pseudoSpanName:
-			return span.Name(), true
-		case pseudoSpanKind:
-			return span.Kind().String(), true
-		}
-		return "", false
-	})
-}
-
-func (k keys) log(resource pcommon.Resource, scope pcommon.InstrumentationScope, record plog.LogRecord) []byte {
-	return k.of(record.TraceID(), resource, scope, record.Attributes(), func(name string) (string, bool) {
-		switch name {
-		case pseudoLogSeverity:
-			return record.SeverityText(), true
-		case pseudoLogBody:
-			return record.Body().AsString(), true
-		}
-		return "", false
-	})
-}
-
-// of builds one record's key. By trace ID: its 16 bytes, or a random key
-// when it has none, as upstream does for logs. By attributes: each name
-// in order, from the resource, else the scope, else a pseudo attribute,
-// else the record, written name=value| or name=| when missing, as upstream.
-func (k keys) of(traceID pcommon.TraceID, resource pcommon.Resource, scope pcommon.InstrumentationScope,
-	record pcommon.Map, pseudo func(string) (string, bool),
-) []byte {
-	if k.byTraceID {
-		if traceID.IsEmpty() {
-			return randomKey()
-		}
-		return traceID[:]
-	}
+// of builds one record's key: for each name, the resource's attribute,
+// else the scope's, else the record's field, else the record's
+// attribute, written name=value|, or name=| when missing.
+func (k keys) of(resource pcommon.Resource, scope pcommon.InstrumentationScope, fields field, attributes pcommon.Map) []byte {
 	var key strings.Builder
-	for _, name := range k.attributes {
-		key.WriteString(name + "=" + valueOf(name, resource, scope, record, pseudo) + "|")
+	for _, name := range k {
+		key.WriteString(name + "=" + valueOf(name, resource, scope, fields, attributes) + "|")
 	}
 	return []byte(key.String())
 }
 
-func valueOf(name string, resource pcommon.Resource, scope pcommon.InstrumentationScope,
-	record pcommon.Map, pseudo func(string) (string, bool),
-) string {
+func valueOf(name string, resource pcommon.Resource, scope pcommon.InstrumentationScope, fields field, attributes pcommon.Map) string {
 	if value, ok := resource.Attributes().Get(name); ok {
 		return value.AsString()
 	}
 	if value, ok := scope.Attributes().Get(name); ok {
 		return value.AsString()
 	}
-	if value, ok := pseudo(name); ok {
+	if value, ok := fields(name); ok {
 		return value
 	}
-	if value, ok := record.Get(name); ok {
+	if value, ok := attributes.Get(name); ok {
 		return value.AsString()
 	}
 	return ""
 }
 
-// randomKey spreads records without a trace ID over the receivers.
-func randomKey() []byte {
-	key := make([]byte, 16)
-	_, _ = rand.Read(key) // never fails: crypto/rand panics instead
-	return key
+func traceIDField(id pcommon.TraceID) string {
+	if id.IsEmpty() {
+		return ""
+	}
+	return id.String()
+}
+
+func spanFields(span ptrace.Span) field {
+	return func(name string) (string, bool) {
+		switch name {
+		case fieldTraceID:
+			return traceIDField(span.TraceID()), true
+		case fieldSpanName:
+			return span.Name(), true
+		case fieldSpanKind:
+			return span.Kind().String(), true
+		}
+		return "", false
+	}
+}
+
+func logFields(record plog.LogRecord) field {
+	return func(name string) (string, bool) {
+		switch name {
+		case fieldTraceID:
+			return traceIDField(record.TraceID()), true
+		case fieldLogSeverity:
+			return record.SeverityText(), true
+		case fieldLogBody:
+			return record.Body().AsString(), true
+		}
+		return "", false
+	}
+}
+
+func metricFields(metric pmetric.Metric) field {
+	return func(name string) (string, bool) {
+		if name == fieldMetricName {
+			return metric.Name(), true
+		}
+		return "", false
+	}
 }
 
 // splitTraces puts each span into the part for its owner in owners,
@@ -115,7 +108,7 @@ func splitTraces(traces ptrace.Traces, k keys, owners ring.Ring) map[string]ptra
 		for _, scope := range resource.ScopeSpans().All() {
 			copies := map[string]ptrace.ScopeSpans{}
 			for _, span := range scope.Spans().All() {
-				owner := owners.Owner(k.span(resource.Resource(), scope.Scope(), span))
+				owner := owners.Owner(k.of(resource.Resource(), scope.Scope(), spanFields(span), span.Attributes()))
 				into, ok := copies[owner]
 				if !ok {
 					part, ok := parts[owner]
@@ -146,7 +139,7 @@ func splitLogs(logs plog.Logs, k keys, owners ring.Ring) map[string]plog.Logs {
 		for _, scope := range resource.ScopeLogs().All() {
 			copies := map[string]plog.ScopeLogs{}
 			for _, record := range scope.LogRecords().All() {
-				owner := owners.Owner(k.log(resource.Resource(), scope.Scope(), record))
+				owner := owners.Owner(k.of(resource.Resource(), scope.Scope(), logFields(record), record.Attributes()))
 				into, ok := copies[owner]
 				if !ok {
 					part, ok := parts[owner]
@@ -167,4 +160,116 @@ func splitLogs(logs plog.Logs, k keys, owners ring.Ring) map[string]plog.Logs {
 		}
 	}
 	return parts
+}
+
+// splitMetrics puts each data point into the part for its owner in owners,
+// keeping its resource, scope and metric: a metric's points can go to
+// different owners, as their attributes differ.
+func splitMetrics(metrics pmetric.Metrics, k keys, owners ring.Ring) map[string]pmetric.Metrics {
+	parts := map[string]pmetric.Metrics{}
+	for _, resource := range metrics.ResourceMetrics().All() {
+		for _, scope := range resource.ScopeMetrics().All() {
+			scopes := map[string]pmetric.ScopeMetrics{}
+			for _, metric := range scope.Metrics().All() {
+				copies := map[string]pmetric.Metric{}
+				// into gives the copy of this metric in owner's part, making
+				// the part, the resource, the scope and the metric when new.
+				into := func(attributes pcommon.Map) pmetric.Metric {
+					owner := owners.Owner(k.of(resource.Resource(), scope.Scope(), metricFields(metric), attributes))
+					if copied, ok := copies[owner]; ok {
+						return copied
+					}
+					copiedScope, ok := scopes[owner]
+					if !ok {
+						part, ok := parts[owner]
+						if !ok {
+							part = pmetric.NewMetrics()
+							parts[owner] = part
+						}
+						copiedResource := part.ResourceMetrics().AppendEmpty()
+						resource.Resource().CopyTo(copiedResource.Resource())
+						copiedResource.SetSchemaUrl(resource.SchemaUrl())
+						copiedScope = copiedResource.ScopeMetrics().AppendEmpty()
+						scope.Scope().CopyTo(copiedScope.Scope())
+						copiedScope.SetSchemaUrl(scope.SchemaUrl())
+						scopes[owner] = copiedScope
+					}
+					copied := copiedScope.Metrics().AppendEmpty()
+					copyMetricWithoutPoints(metric, copied)
+					copies[owner] = copied
+					return copied
+				}
+				splitPoints(metric, into)
+				if len(copies) == 0 && metric.Type() != pmetric.MetricTypeEmpty {
+					// A metric with a type but no points still goes, to the
+					// owner of its key without point attributes.
+					into(pcommon.NewMap())
+				}
+			}
+		}
+	}
+	return parts
+}
+
+// copyMetricWithoutPoints copies everything of a metric but its data
+// points: name, description, unit, metadata, type and the type's settings.
+func copyMetricWithoutPoints(from, to pmetric.Metric) {
+	to.SetName(from.Name())
+	to.SetDescription(from.Description())
+	to.SetUnit(from.Unit())
+	from.Metadata().CopyTo(to.Metadata())
+	switch from.Type() {
+	case pmetric.MetricTypeGauge:
+		to.SetEmptyGauge()
+	case pmetric.MetricTypeSum:
+		to.SetEmptySum().SetAggregationTemporality(from.Sum().AggregationTemporality())
+		to.Sum().SetIsMonotonic(from.Sum().IsMonotonic())
+	case pmetric.MetricTypeHistogram:
+		to.SetEmptyHistogram().SetAggregationTemporality(from.Histogram().AggregationTemporality())
+	case pmetric.MetricTypeExponentialHistogram:
+		to.SetEmptyExponentialHistogram().SetAggregationTemporality(from.ExponentialHistogram().AggregationTemporality())
+	case pmetric.MetricTypeSummary:
+		to.SetEmptySummary()
+	case pmetric.MetricTypeEmpty:
+	}
+}
+
+// splitPoints copies each data point of metric into the metric copy into
+// picks for the point's attributes. A metric of no type has no points.
+func splitPoints(metric pmetric.Metric, into func(pcommon.Map) pmetric.Metric) {
+	switch metric.Type() {
+	case pmetric.MetricTypeGauge:
+		copyPoints(metric.Gauge().DataPoints().All(), into, func(m pmetric.Metric) pmetric.NumberDataPoint {
+			return m.Gauge().DataPoints().AppendEmpty()
+		})
+	case pmetric.MetricTypeSum:
+		copyPoints(metric.Sum().DataPoints().All(), into, func(m pmetric.Metric) pmetric.NumberDataPoint {
+			return m.Sum().DataPoints().AppendEmpty()
+		})
+	case pmetric.MetricTypeHistogram:
+		copyPoints(metric.Histogram().DataPoints().All(), into, func(m pmetric.Metric) pmetric.HistogramDataPoint {
+			return m.Histogram().DataPoints().AppendEmpty()
+		})
+	case pmetric.MetricTypeExponentialHistogram:
+		copyPoints(metric.ExponentialHistogram().DataPoints().All(), into, func(m pmetric.Metric) pmetric.ExponentialHistogramDataPoint {
+			return m.ExponentialHistogram().DataPoints().AppendEmpty()
+		})
+	case pmetric.MetricTypeSummary:
+		copyPoints(metric.Summary().DataPoints().All(), into, func(m pmetric.Metric) pmetric.SummaryDataPoint {
+			return m.Summary().DataPoints().AppendEmpty()
+		})
+	case pmetric.MetricTypeEmpty:
+	}
+}
+
+// point is what every kind of data point offers.
+type point[P any] interface {
+	Attributes() pcommon.Map
+	CopyTo(dest P)
+}
+
+func copyPoints[P point[P]](points iter.Seq2[int, P], into func(pcommon.Map) pmetric.Metric, appendTo func(pmetric.Metric) P) {
+	for _, p := range points {
+		p.CopyTo(appendTo(into(p.Attributes())))
+	}
 }

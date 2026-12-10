@@ -6,14 +6,16 @@ import (
 	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/config/configcompression"
 	"go.opentelemetry.io/collector/config/configstorage"
+	"go.opentelemetry.io/collector/confmap"
 	"go.opentelemetry.io/collector/exporter"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
 
-// The exporter's settings (docs/decisions/exporter.md, decisions 1 and 2):
-// a small set, named like upstream's where they mean the same.
+// The exporter's settings (docs/decisions/exporter.md, decisions 6 to 12):
+// one component, a small set, with what matters stated rather than
+// defaulted.
 var _ = Describe("The exporter's settings", func() {
 	var sut configSUT
 	BeforeEach(func() { sut = forConfig() })
@@ -26,20 +28,46 @@ var _ = Describe("The exporter's settings", func() {
 		Expect(componenttest.CheckConfigStruct(sut.Default())).To(Succeed())
 	})
 
-	It("routes by trace ID, names the header ring-version, waits 5 seconds and compresses with gzip by default", func() {
-		Expect(sut.Default().RoutingKey).To(Equal("traceID"))
-		Expect(sut.Default().VersionHeader).To(Equal("ring-version"))
+	It("names the header x-ring-version, waits 5 seconds and compresses with gzip by default", func() {
+		Expect(sut.Default().VersionHeader).To(Equal("x-ring-version"))
 		Expect(sut.Default().Timeout.Seconds()).To(Equal(5.0))
 		Expect(sut.Default().Compression).To(Equal(configcompression.TypeGzip))
 	})
 
-	It("accepts a config with a store and a queue on disk", func() {
+	It("reads the YAML of the README", func() {
+		config := sut.FromYAML(map[string]any{
+			"protocol":    "http",
+			"receivers":   map[string]any{"static": []any{"http://a:4318", "http://b:4318"}},
+			"store":       map[string]any{"in_memory": map[string]any{}},
+			"routing_key": []any{"service.instance.id", "domain", "route"},
+			"queue":       map[string]any{"storage": "file_storage"},
+		})
+		Expect(config.Validate()).To(Succeed())
+		Expect(config.Receivers.Static).To(Equal([]string{"http://a:4318", "http://b:4318"}))
+		Expect(config.RoutingKey).To(Equal([]string{"service.instance.id", "domain", "route"}))
+	})
+
+	It("accepts a config with every required setting", func() {
 		Expect(sut.Valid().Validate()).To(Succeed())
 	})
 
-	It("needs a store", func() {
+	It("needs the protocol stated, and takes only http until grpc is built", func() {
 		config := sut.Valid()
-		config.Store = component.ID{}
+		config.Protocol = ""
+		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrProtocol))
+		config.Protocol = "grpc"
+		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrProtocol))
+	})
+
+	It("needs the receivers' addresses", func() {
+		config := sut.Valid()
+		config.Receivers.Static = nil
+		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrNoReceivers))
+	})
+
+	It("needs to know where the ring is kept", func() {
+		config := sut.Valid()
+		config.Store.InMemory = nil
 		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrNoStore))
 	})
 
@@ -49,28 +77,20 @@ var _ = Describe("The exporter's settings", func() {
 		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrNoQueueStorage))
 	})
 
-	It("refuses an unknown routing key", func() {
+	It("needs a routing key, with no default and no empty name", func() {
 		config := sut.Valid()
-		config.RoutingKey = "metric"
+		config.RoutingKey = nil
+		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrRoutingKey))
+		config.RoutingKey = []string{"route", ""}
 		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrRoutingKey))
 	})
 
-	It("needs routing attributes when routing by attributes, and refuses them otherwise, as upstream", func() {
+	It("refuses a version header name without x- or that HTTP does not allow", func() {
 		config := sut.Valid()
-		config.RoutingKey = "attributes"
-		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrRoutingAttributes))
-		config.RoutingAttributes = []string{"route"}
-		Expect(config.Validate()).To(Succeed())
-		config.RoutingKey = "service"
-		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrRoutingAttributes))
-	})
-
-	It("refuses a version header name that HTTP does not allow", func() {
-		config := sut.Valid()
-		config.VersionHeader = ""
-		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrVersionHeader))
-		config.VersionHeader = "ring version"
-		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrVersionHeader))
+		for _, name := range []string{"", "ring-version", "x-ring version"} {
+			config.VersionHeader = name
+			Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrVersionHeader), name)
+		}
 		config.VersionHeader = "x-ring"
 		Expect(config.Validate()).To(Succeed())
 	})
@@ -104,10 +124,21 @@ func (s configSUT) Default() *statefulloadbalancingexporter.Config {
 	return s.factory.CreateDefaultConfig().(*statefulloadbalancingexporter.Config)
 }
 
-// Valid is the default config plus the two required settings.
+// FromYAML reads settings as the Collector reads its YAML file, over the
+// defaults.
+func (s configSUT) FromYAML(settings map[string]any) *statefulloadbalancingexporter.Config {
+	config := s.Default()
+	Expect(confmap.NewFromStringMap(settings).Unmarshal(config)).WithOffset(1).To(Succeed())
+	return config
+}
+
+// Valid is the default config plus every required setting.
 func (s configSUT) Valid() *statefulloadbalancingexporter.Config {
 	config := s.Default()
-	config.Store = component.MustNewID("ring_store")
+	config.Protocol = "http"
+	config.Receivers.Static = []string{"http://a:4318"}
+	config.Store.InMemory = &statefulloadbalancingexporter.InMemoryConfig{}
+	config.RoutingKey = []string{"route"}
 	config.Queue.Storage = configstorage.ID(component.MustNewID("file_storage"))
 	return config
 }

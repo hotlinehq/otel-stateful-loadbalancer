@@ -6,7 +6,7 @@ OpenTelemetry Collector load balancing with one owner per routing key, safe acro
 
 Some receivers of telemetry keep state per key, such as latency percentiles per route and minute. They give right answers only when all data for one key reaches one instance, and never two at once. The Collector's `loadbalancing` exporter routes by key, but while the set of receivers changes, two receivers can get the same key. This project closes that gap. How and why: [docs/spec.md](docs/spec.md), checked with a model checker ([docs/tla/](docs/tla/README.md)).
 
-Status: the design is agreed; the code is being built step by step ([docs/work-plan.md](docs/work-plan.md)). Built: the receiver guard and its `ring_guard` extension, and the exporter. Next: the Kubernetes store (step 4) and the proposer (step 5); until then the exporter has no store to run with outside tests.
+Status: the design is agreed; the code is being built step by step ([docs/work-plan.md](docs/work-plan.md)). Built: the receiver guard and its `ring_guard` extension, and the exporter for traces, metrics and logs, with `static` receivers and the `in_memory` store. Next: gRPC, profiles, the Kubernetes store and receivers, then the proposer. Until the proposer is built, nothing opens a receiver behind `ring_guard`, so the exporter runs only against receivers without it.
 
 ## What is here
 
@@ -15,7 +15,7 @@ Status: the design is agreed; the code is being built step by step ([docs/work-p
 | `github.com/hotlinehq/otel-stateful-loadbalancer` | The core: the ring, the store interface, and the guard a stateful service puts in front of its OTLP handler. Standard library only. |
 | `.../exporter/statefulloadbalancingexporter` | The Collector exporter, `stateful_loadbalancing` in config. |
 | `.../extension/ringguardextension` | The guard as a Collector extension, `ring_guard` in config, for each receiving Collector. |
-| store adapters (step 4) | Kubernetes first, as a plain module plus a Collector extension each. |
+| store adapters | Kubernetes first, each a plain module that the exporter uses inside. |
 
 ## In your own Collector build
 
@@ -43,44 +43,56 @@ service:
   extensions: [ring_guard]
 ```
 
-## On Kubernetes (planned until step 5)
+## Sending
 
-The sending side needs the Kubernetes store and proposer of steps 4 and 5, so this example does not run yet; the settings are agreed ([docs/decisions/exporter.md](docs/decisions/exporter.md), [docs/decisions/store.md](docs/decisions/store.md), decisions 10 to 13).
+Every sender names how it reaches the receivers, where they are, where the ring is kept and the routing key; none of these has a default ([docs/decisions/exporter.md](docs/decisions/exporter.md), decisions 6 to 12). The queue is on disk, so a restart loses nothing. One exporter serves every pipeline that names it.
 
-Senders: a StatefulSet of Collectors, each with a queue on disk. One of them at a time also runs the proposer.
+One sender with a fixed list of receivers:
 
 ```yaml
 extensions:
   file_storage:
-    directory: /var/lib/otelcol/queue      # a volume per pod
-  k8s_stateful_loadbalancer:
-    name: latency-ring                     # names the ConfigMap and the Lease
-    receivers:
-      statefulset: latency                 # its replica count is the wanted number
-      service: latency-receiver            # headless service: one address per pod
-      port: 4318
-receivers:
-  otlp:
-    protocols:
-      http:
+    directory: /var/lib/otelcol/queue
 exporters:
   stateful_loadbalancing:
-    store: k8s_stateful_loadbalancer
-    routing_key: attributes
-    routing_attributes: [integration, domain, route]
+    protocol: http
+    receivers:
+      static: [http://receiver-0:4318, http://receiver-1:4318]
+    store:
+      in_memory: {}                        # one sender only
+    routing_key: [service.instance.id, domain, route]
     queue:
       storage: file_storage
 service:
-  extensions: [file_storage, k8s_stateful_loadbalancer]
+  extensions: [file_storage]
   pipelines:
-    traces:
-      receivers: [otlp]
-      exporters: [stateful_loadbalancing]
+    traces:  {receivers: [otlp], exporters: [stateful_loadbalancing]}
+    metrics: {receivers: [otlp], exporters: [stateful_loadbalancing]}
+    logs:    {receivers: [otlp], exporters: [stateful_loadbalancing]}
 ```
 
-Receivers: the StatefulSet `latency`, each pod a Collector (or your own service) with `ring_guard` in front of its OTLP receiver, as above. A headless service gives each pod its address, such as `http://latency-1.latency-receiver.telemetry:4318`.
+Each name of `routing_key` is looked up on the resource, then the scope, then the record; `trace_id`, `span.name`, `span.kind`, `log.severity`, `log.body` and `metric.name` are the record's own fields. `routing_key: [trace_id]` keeps each trace whole. Optional: `version_header` (default `x-ring-version`), `timeout` (5s), `compression` (`gzip` or `none`), `tls`.
 
-The senders' service account needs, in their namespace: ConfigMaps and Leases (get, list, watch, create, update), Pods (get, list, watch) and StatefulSets (get, list, watch).
+## On Kubernetes (planned)
+
+Several senders share the ring in a ConfigMap, and one of them at a time runs the proposer, under a Lease. This example does not run yet:
+
+```yaml
+exporters:
+  stateful_loadbalancing:
+    protocol: http
+    receivers:
+      kubernetes: {service: latency-receiver, port: 4318}   # the pods matching the service's selector
+    store:
+      kubernetes: {}                       # a ConfigMap and a Lease named after the exporter
+    routing_key: [service.instance.id, domain, route]
+    queue:
+      storage: file_storage
+```
+
+Receivers: each pod a Collector (or your own service) with `ring_guard` in front of its OTLP receiver, as above.
+
+The senders' service account needs, in their namespace: ConfigMaps and Leases (get, list, watch, create, update), Pods and Services (get, list, watch).
 
 ## The image
 
