@@ -35,18 +35,19 @@ var (
 )
 
 // State is what the store holds. It is a value: the rules below return a
-// new State and never change the one they are given.
+// new State and never change the one they are given. A store that keeps
+// it as text keeps it as JSON with these names.
 type State struct {
 	// Current is the version of the ring senders use now; 0 before the
 	// first ring.
-	Current ring.Version
+	Current ring.Version `json:"current"`
 	// Receivers are the receivers of ring Current.
-	Receivers []string
+	Receivers []string `json:"receivers"`
 	// Next is the version of the ring being changed to; 0 when no change
 	// is pending.
-	Next ring.Version
+	Next ring.Version `json:"next"`
 	// NextReceivers are the receivers of ring Next.
-	NextReceivers []string
+	NextReceivers []string `json:"next_receivers"`
 }
 
 // Propose starts a change to a new list of receivers: Next becomes

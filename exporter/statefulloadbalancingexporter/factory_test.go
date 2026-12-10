@@ -69,9 +69,39 @@ var _ = Describe("The exporter's settings", func() {
 		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrNoReceivers))
 	})
 
-	It("needs to know where the ring is kept", func() {
+	It("takes the receivers from a list or from Kubernetes, not both", func() {
+		config := sut.FromYAML(map[string]any{
+			"routing_key": map[string]any{"default": []any{"route"}},
+			"receivers":   map[string]any{"kubernetes": map[string]any{"service": "latency", "port": 4318}},
+		})
+		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrNoReceivers))
+		config.Receivers.Static = nil
+		Expect(config.Validate()).To(Succeed())
+	})
+
+	It("needs a service and a port for Kubernetes receivers, reached by ip or dns", func() {
+		config := sut.Valid()
+		config.Receivers.Static = nil
+		config.Receivers.Kubernetes = &statefulloadbalancingexporter.KubernetesReceiversConfig{Service: "latency", Port: 4318}
+		for _, address := range []string{"", "ip", "dns"} {
+			config.Receivers.Kubernetes.Address = address
+			Expect(config.Validate()).To(Succeed(), address)
+		}
+		config.Receivers.Kubernetes.Address = "hostname"
+		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrKubernetesReceivers))
+		config.Receivers.Kubernetes = &statefulloadbalancingexporter.KubernetesReceiversConfig{Port: 4318}
+		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrKubernetesReceivers))
+		config.Receivers.Kubernetes = &statefulloadbalancingexporter.KubernetesReceiversConfig{Service: "latency"}
+		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrKubernetesReceivers))
+	})
+
+	It("needs to know where the ring is kept: in memory or in Kubernetes, not both", func() {
 		config := sut.Valid()
 		config.Store.InMemory = nil
+		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrNoStore))
+		config.Store.Kubernetes = &statefulloadbalancingexporter.KubernetesStoreConfig{}
+		Expect(config.Validate()).To(Succeed())
+		config.Store.InMemory = &statefulloadbalancingexporter.InMemoryConfig{}
 		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrNoStore))
 	})
 
@@ -109,6 +139,17 @@ var _ = Describe("The exporter's settings", func() {
 			Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrVersionHeader), name)
 		}
 		config.VersionHeader = "x-ring"
+		Expect(config.Validate()).To(Succeed())
+	})
+
+	It("refuses a start token header name the guard would refuse, or the version header's", func() {
+		config := sut.Valid()
+		Expect(config.StartTokenHeader).To(Equal("x-ring-start"))
+		for _, name := range []string{"", "ring-start", "x-ring start", "X-Ring-Version"} {
+			config.StartTokenHeader = name
+			Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrStartTokenHeader), name)
+		}
+		config.StartTokenHeader = "x-start"
 		Expect(config.Validate()).To(Succeed())
 	})
 

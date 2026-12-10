@@ -73,17 +73,19 @@ func New(s Store, receivers Receivers) *Proposer {
 
 // Round does one round at time now: it fences every receiver that is due,
 // opens those that are closed, then commits the pending change or proposes
-// a new one. An error from the store ends the round early; the next round
-// starts again from a fresh read.
-func (p *Proposer) Round(ctx context.Context, now time.Time) error {
+// a new one. wrote says it wrote the store, so the caller can run the next
+// round at once rather than wait: a proposal is fenced and committed in
+// milliseconds when every receiver answers. An error from the store ends
+// the round early; the next round starts again from a fresh read.
+func (p *Proposer) Round(ctx context.Context, now time.Time) (wrote bool, err error) {
 	state, err := p.store.Read(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	wanted := p.receivers.Wanted()
 	closed := p.fence(ctx, now, state, wanted)
 	if err := p.open(ctx, closed); err != nil {
-		return err
+		return false, err
 	}
 	if state.Next != 0 {
 		return p.commit(ctx, state)
@@ -152,7 +154,7 @@ func (p *Proposer) open(ctx context.Context, closed map[string]string) error {
 
 // commit writes the pending change once every receiver of the ring in use
 // has fenced at Next or is gone; until then it waits.
-func (p *Proposer) commit(ctx context.Context, state store.State) error {
+func (p *Proposer) commit(ctx context.Context, state store.State) (bool, error) {
 	var waiting []string
 	for _, receiver := range state.Receivers {
 		if p.fencedAt[receiver] < state.Next {
@@ -163,32 +165,39 @@ func (p *Proposer) commit(ctx context.Context, state store.State) error {
 	if len(waiting) > 0 {
 		var err error
 		if gone, err = p.receivers.Gone(ctx, waiting); err != nil {
-			return err
+			return false, err
 		}
 	}
 	next, err := store.Commit(state, p.fencedAt, gone)
 	if errors.Is(err, store.ErrNotAllFenced) {
-		return nil
+		return false, nil
 	}
-	return p.store.Swap(ctx, state, next)
+	return p.swap(ctx, state, next)
 }
 
 // propose writes a change to the wanted receivers once each of them
 // answers. An empty list keeps the ring: no receivers is never a ring.
-func (p *Proposer) propose(ctx context.Context, now time.Time, state store.State, wanted []string) error {
+func (p *Proposer) propose(ctx context.Context, now time.Time, state store.State, wanted []string) (bool, error) {
 	if len(wanted) == 0 || sameMembers(wanted, state.Receivers) {
-		return nil
+		return false, nil
 	}
 	for _, receiver := range wanted {
 		if !p.health[receiver].up(now) {
-			return nil
+			return false, nil
 		}
 	}
 	next, err := store.Propose(state, wanted)
 	if err != nil {
-		return err
+		return false, err
 	}
-	return p.store.Swap(ctx, state, next)
+	return p.swap(ctx, state, next)
+}
+
+func (p *Proposer) swap(ctx context.Context, from, to store.State) (bool, error) {
+	if err := p.store.Swap(ctx, from, to); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // answer is what one fence call got back.

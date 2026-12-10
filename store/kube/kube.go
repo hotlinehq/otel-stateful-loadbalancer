@@ -13,7 +13,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -56,14 +55,6 @@ func New(client kubernetes.Interface, namespace, name, identity string) *Store {
 	return &Store{client: client, namespace: namespace, name: name, identity: identity}
 }
 
-// stored is the state as the ConfigMap holds it.
-type stored struct {
-	Current       ring.Version `json:"current"`
-	Receivers     []string     `json:"receivers"`
-	Next          ring.Version `json:"next"`
-	NextReceivers []string     `json:"next_receivers"`
-}
-
 // Read returns the state as stored now; no ConfigMap yet is the empty
 // state, before the first ring.
 func (s *Store) Read(ctx context.Context) (store.State, error) {
@@ -85,11 +76,11 @@ func (s *Store) read(ctx context.Context) (store.State, *corev1.ConfigMap, error
 }
 
 func parse(configMap *corev1.ConfigMap) (store.State, error) {
-	var saved stored
+	var saved store.State
 	if err := json.Unmarshal([]byte(configMap.Data[stateKey]), &saved); err != nil {
 		return store.State{}, fmt.Errorf("%w: %w", ErrUnreadable, err)
 	}
-	return store.State(saved), nil
+	return saved, nil
 }
 
 // Swap writes to only if the stored Current and Next are still from's,
@@ -106,7 +97,7 @@ func (s *Store) Swap(ctx context.Context, from, to store.State) error {
 	if now.Current != from.Current || now.Next != from.Next {
 		return store.ErrConflict
 	}
-	data, err := json.Marshal(stored(to))
+	data, err := json.Marshal(to)
 	switch {
 	case err != nil:
 	case configMap == nil:

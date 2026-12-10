@@ -72,6 +72,22 @@ var _ = Describe("The proposer", func() {
 			Expect(sut.TwoOwnersSeen()).To(BeEmpty())
 		})
 
+		It("says which rounds wrote the store, so the next one can run at once", func() {
+			sut.Want("r-0", "r-1", "r-2", "r-3")
+			sut.WaitUntilRing(9)
+			Expect(sut.Writes()).To(Equal(2))
+			sut.Wait(10 * time.Second)
+			Expect(sut.Writes()).To(Equal(2))
+		})
+
+		It("says it wrote nothing when another proposer wrote first", func() {
+			sut.Want("r-0", "r-1", "r-2", "r-3")
+			sut.AnotherProposerWritesFirst()
+			sut.Wait(2 * time.Second)
+			Expect(sut.LastError()).To(MatchError(store.ErrConflict))
+			Expect(sut.Writes()).To(BeZero())
+		})
+
 		It("waits to scale up while a wanted receiver does not answer, and never opens the new one before it is in a ring", func() {
 			sut.Want("r-0", "r-1", "r-2", "r-3")
 			sut.Stop("r-0")
@@ -192,6 +208,8 @@ type proposerSUT struct {
 	// seen is the ring in use after the last round.
 	seen      store.State
 	twoOwners []string
+	// writes counts the rounds that said they wrote the store.
+	writes int
 }
 
 func forNoRing(wanted ...string) *proposerSUT {
@@ -274,7 +292,11 @@ func (s *proposerSUT) waitUntil(done func(store.State) bool, what string, v ring
 
 func (s *proposerSUT) round() {
 	s.now = s.now.Add(proposer.Interval)
-	s.lastErr = s.proposer.Round(context.Background(), s.now)
+	wrote, err := s.proposer.Round(context.Background(), s.now)
+	s.lastErr = err
+	if wrote {
+		s.writes++
+	}
 	s.checkOneOwner()
 }
 
@@ -305,9 +327,16 @@ func (s *proposerSUT) Receivers() []string { return s.Stored().Receivers }
 func (s *proposerSUT) Accepts(name string, v ring.Version) bool { return s.receivers.accepts(name, v) }
 
 func (s *proposerSUT) TwoOwnersSeen() []string { return s.twoOwners }
+
+// Writes counts the rounds that said they wrote the store.
+func (s *proposerSUT) Writes() int             { return s.writes }
 func (s *proposerSUT) LastError() error        { return s.lastErr }
 func (s *proposerSUT) CallsTo(name string) int { return s.receivers.callsTo(name) }
 func (s *proposerSUT) ForgetCalls()            { s.receivers.forgetCalls() }
+
+// AnotherProposerWritesFirst makes the next write lose to another
+// proposer, which proposes r-0 alone in between.
+func (s *proposerSUT) AnotherProposerWritesFirst() { s.store.setRace(true) }
 
 // BreakStoreAfterReads lets n reads through, then fails every read.
 func (s *proposerSUT) BreakStoreAfterReads(n int) { s.store.setReadsLeft(n) }
@@ -323,6 +352,27 @@ type breakableStore struct {
 	lock sync.Mutex
 	// readsLeft is how many reads still work; -1 for all of them.
 	readsLeft int
+	// race makes the next Swap lose to another proposer's write.
+	race bool
+}
+
+func (b *breakableStore) Swap(ctx context.Context, from, to store.State) error {
+	b.lock.Lock()
+	race := b.race
+	b.race = false
+	b.lock.Unlock()
+	if race {
+		other, err := store.Propose(from, []string{"r-0"})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(b.Memory.Swap(ctx, from, other)).To(Succeed())
+	}
+	return b.Memory.Swap(ctx, from, to)
+}
+
+func (b *breakableStore) setRace(race bool) {
+	b.lock.Lock()
+	defer b.lock.Unlock()
+	b.race = race
 }
 
 func (b *breakableStore) Read(ctx context.Context) (store.State, error) {

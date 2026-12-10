@@ -7,6 +7,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
@@ -31,37 +32,89 @@ const protocolGRPC = "grpc"
 // grpcTransport is OTLP over gRPC: one connection per receiver, the
 // version in the call's metadata. Only an OK answer counts as delivered.
 type grpcTransport struct {
-	connections map[string]*grpc.ClientConn
-	// versionHeader is a metadata name: always small letters.
+	// versionHeader and tokenHeader are metadata names: always small
+	// letters.
 	versionHeader string
+	tokenHeader   string
 	timeout       time.Duration
+	addressOf     addressOf
+	// dial opens a connection to an address; it connects on first use.
+	dial func(address string) (*grpc.ClientConn, error)
+
+	lock sync.Mutex
+	// connections holds each receiver's connection and the address it
+	// goes to; a receiver whose address changed gets a new one.
+	connections map[string]connection
 }
 
-func newGRPCTransport(ctx context.Context, host component.Host, telemetry component.TelemetrySettings, config *Config) (*grpcTransport, error) {
-	t := &grpcTransport{
-		connections:   map[string]*grpc.ClientConn{},
-		versionHeader: strings.ToLower(config.VersionHeader),
-		timeout:       config.Timeout,
-	}
+type connection struct {
+	address string
+	conn    *grpc.ClientConn
+}
+
+func newGRPCTransport(ctx context.Context, host component.Host, telemetry component.TelemetrySettings, config *Config, addressOf addressOf) (*grpcTransport, error) {
 	for _, address := range config.Receivers.Static {
 		if !isHostAndPort(address) {
-			return nil, errors.Join(fmt.Errorf("%w: %q", ErrReceiverAddress, address), t.close())
+			return nil, fmt.Errorf("%w: %q", ErrReceiverAddress, address)
 		}
-		settings := configgrpc.NewDefaultClientConfig()
-		settings.Endpoint = address
-		settings.TLS = config.TLS
-		if config.Compression != compressNone {
-			settings.Compression = config.Compression
-		} else {
-			settings.Compression = configcompression.Type("")
+	}
+	// Connections open later, as receivers come; a TLS setting that
+	// cannot be loaded is refused now.
+	if _, err := config.TLS.LoadTLSConfig(ctx); err != nil {
+		return nil, err
+	}
+	settings := configgrpc.NewDefaultClientConfig()
+	settings.TLS = config.TLS
+	if config.Compression != compressNone {
+		settings.Compression = config.Compression
+	} else {
+		settings.Compression = configcompression.Type("")
+	}
+	t := &grpcTransport{
+		versionHeader: strings.ToLower(config.VersionHeader),
+		tokenHeader:   strings.ToLower(config.StartTokenHeader),
+		timeout:       config.Timeout,
+		addressOf:     addressOf,
+		dial: func(address string) (*grpc.ClientConn, error) {
+			endpoint := settings
+			endpoint.Endpoint = address
+			// The context only carries the dial's telemetry: the connection
+			// lives until close.
+			return endpoint.ToClientConn(context.WithoutCancel(ctx), host.GetExtensions(), telemetry)
+		},
+		connections: map[string]connection{},
+	}
+	// A static address gRPC cannot dial is refused now, not at each send.
+	for _, address := range config.Receivers.Static {
+		if _, err := t.connectionTo(address); err != nil {
+			return nil, errors.Join(fmt.Errorf("%w: %w", ErrReceiverAddress, err), t.close())
 		}
-		connection, err := settings.ToClientConn(ctx, host.GetExtensions(), telemetry)
-		if err != nil {
-			return nil, errors.Join(err, t.close())
-		}
-		t.connections[address] = connection
 	}
 	return t, nil
+}
+
+// connectionTo gives the connection to owner's address now, opening a new
+// one, and closing the old, when the address changed.
+func (t *grpcTransport) connectionTo(owner string) (*grpc.ClientConn, error) {
+	address, err := t.addressOf(owner)
+	if err != nil {
+		return nil, err
+	}
+	t.lock.Lock()
+	defer t.lock.Unlock()
+	if known, ok := t.connections[owner]; ok {
+		if known.address == address {
+			return known.conn, nil
+		}
+		_ = known.conn.Close()
+		delete(t.connections, owner)
+	}
+	conn, err := t.dial(address)
+	if err != nil {
+		return nil, err
+	}
+	t.connections[owner] = connection{address: address, conn: conn}
+	return conn, nil
 }
 
 // isHostAndPort says whether address is a host and a port number, the
@@ -76,45 +129,75 @@ func isHostAndPort(address string) bool {
 	return err == nil && number > 0
 }
 
-// call gives a context for one export: the ring's version in its
-// metadata, and the per request timeout.
-func (t *grpcTransport) call(ctx context.Context, version ring.Version) (context.Context, context.CancelFunc) {
+// export runs one export to owner's connection, with the ring's version
+// in its metadata and the per request timeout.
+func (t *grpcTransport) export(ctx context.Context, owner string, version ring.Version, send func(context.Context, *grpc.ClientConn) error) error {
+	conn, err := t.connectionTo(owner)
+	if err != nil {
+		return err
+	}
 	ctx = metadata.AppendToOutgoingContext(ctx, t.versionHeader, strconv.FormatUint(uint64(version), 10))
-	return context.WithTimeout(ctx, t.timeout)
+	ctx, cancel := context.WithTimeout(ctx, t.timeout)
+	defer cancel()
+	return send(ctx, conn)
 }
 
 func (t *grpcTransport) sendTraces(ctx context.Context, owner string, version ring.Version, part ptrace.Traces) error {
-	ctx, cancel := t.call(ctx, version)
-	defer cancel()
-	_, err := ptraceotlp.NewGRPCClient(t.connections[owner]).Export(ctx, ptraceotlp.NewExportRequestFromTraces(part))
-	return err
+	return t.export(ctx, owner, version, func(ctx context.Context, conn *grpc.ClientConn) error {
+		_, err := ptraceotlp.NewGRPCClient(conn).Export(ctx, ptraceotlp.NewExportRequestFromTraces(part))
+		return err
+	})
 }
 
 func (t *grpcTransport) sendMetrics(ctx context.Context, owner string, version ring.Version, part pmetric.Metrics) error {
-	ctx, cancel := t.call(ctx, version)
-	defer cancel()
-	_, err := pmetricotlp.NewGRPCClient(t.connections[owner]).Export(ctx, pmetricotlp.NewExportRequestFromMetrics(part))
-	return err
+	return t.export(ctx, owner, version, func(ctx context.Context, conn *grpc.ClientConn) error {
+		_, err := pmetricotlp.NewGRPCClient(conn).Export(ctx, pmetricotlp.NewExportRequestFromMetrics(part))
+		return err
+	})
 }
 
 func (t *grpcTransport) sendLogs(ctx context.Context, owner string, version ring.Version, part plog.Logs) error {
-	ctx, cancel := t.call(ctx, version)
-	defer cancel()
-	_, err := plogotlp.NewGRPCClient(t.connections[owner]).Export(ctx, plogotlp.NewExportRequestFromLogs(part))
-	return err
+	return t.export(ctx, owner, version, func(ctx context.Context, conn *grpc.ClientConn) error {
+		_, err := plogotlp.NewGRPCClient(conn).Export(ctx, plogotlp.NewExportRequestFromLogs(part))
+		return err
+	})
 }
 
 func (t *grpcTransport) sendProfiles(ctx context.Context, owner string, version ring.Version, part pprofile.Profiles) error {
-	ctx, cancel := t.call(ctx, version)
-	defer cancel()
-	_, err := pprofileotlp.NewGRPCClient(t.connections[owner]).Export(ctx, pprofileotlp.NewExportRequestFromProfiles(part))
-	return err
+	return t.export(ctx, owner, version, func(ctx context.Context, conn *grpc.ClientConn) error {
+		_, err := pprofileotlp.NewGRPCClient(conn).Export(ctx, pprofileotlp.NewExportRequestFromProfiles(part))
+		return err
+	})
+}
+
+// fence sends an empty traces export. The guard answers it with OK, or
+// with an error that carries metadata of its own; an error without any
+// means no receiver answered.
+func (t *grpcTransport) fence(ctx context.Context, owner string, version ring.Version, token string) (bool, string, error) {
+	if token != "" {
+		ctx = metadata.AppendToOutgoingContext(ctx, t.tokenHeader, token)
+	}
+	var header metadata.MD
+	err := t.export(ctx, owner, version, func(ctx context.Context, conn *grpc.ClientConn) error {
+		_, err := ptraceotlp.NewGRPCClient(conn).Export(ctx, ptraceotlp.NewExportRequest(), grpc.Header(&header))
+		return err
+	})
+	var startToken string
+	if tokens := header.Get(t.tokenHeader); len(tokens) > 0 {
+		startToken = tokens[0]
+	}
+	if err != nil && startToken == "" {
+		return false, "", err
+	}
+	return err == nil, startToken, nil
 }
 
 func (t *grpcTransport) close() error {
+	t.lock.Lock()
+	defer t.lock.Unlock()
 	var errs []error
-	for _, connection := range t.connections {
-		errs = append(errs, connection.Close())
+	for _, known := range t.connections {
+		errs = append(errs, known.conn.Close())
 	}
 	return errors.Join(errs...)
 }

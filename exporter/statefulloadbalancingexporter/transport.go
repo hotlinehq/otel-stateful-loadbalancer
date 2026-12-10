@@ -28,8 +28,18 @@ type transport interface {
 	sendMetrics(ctx context.Context, owner string, version ring.Version, part pmetric.Metrics) error
 	sendLogs(ctx context.Context, owner string, version ring.Version, part plog.Logs) error
 	sendProfiles(ctx context.Context, owner string, version ring.Version, part pprofile.Profiles) error
+	// fence sends owner an empty request at version, carrying its start
+	// token or "": a fence call (docs/spec.md). fenced is a 200, and
+	// startToken the token a closed receiver names in its answer. An error
+	// means no answer came.
+	fence(ctx context.Context, owner string, version ring.Version, token string) (fenced bool, startToken string, err error)
 	close() error
 }
+
+// addressOf gives where to reach a receiver named in the ring: for http a
+// URL, for grpc host and port. Static receivers are named by their
+// address; Kubernetes receivers by pod name, whose address can change.
+type addressOf func(owner string) (string, error)
 
 // errNotDelivered keeps a part a receiver did not answer with 200.
 var errNotDelivered = errors.New("not delivered")
@@ -47,20 +57,26 @@ const (
 type httpTransport struct {
 	client        *http.Client
 	versionHeader string
-	// targets is each receiver's address, read once at start.
-	targets map[string]*url.URL
+	tokenHeader   string
+	addressOf     addressOf
 }
 
-func newHTTPTransport(ctx context.Context, host component.Host, telemetry component.TelemetrySettings, config *Config) (*httpTransport, error) {
-	targets := map[string]*url.URL{}
+// httpTarget reads a receiver's address. A user name or password would
+// show in every error, and in a static ring: changing the password would
+// move keys.
+func httpTarget(address string) (*url.URL, error) {
+	target, err := url.Parse(address)
+	if err != nil || (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" || target.User != nil {
+		return nil, fmt.Errorf("%w: %q", ErrReceiverAddress, address)
+	}
+	return target, nil
+}
+
+func newHTTPTransport(ctx context.Context, host component.Host, telemetry component.TelemetrySettings, config *Config, addressOf addressOf) (*httpTransport, error) {
 	for _, address := range config.Receivers.Static {
-		target, err := url.Parse(address)
-		// A user name or password would show in every error, and in the
-		// ring: changing the password would move keys.
-		if err != nil || (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" || target.User != nil {
-			return nil, fmt.Errorf("%w: %q", ErrReceiverAddress, address)
+		if _, err := httpTarget(address); err != nil {
+			return nil, err
 		}
-		targets[address] = target
 	}
 	settings := confighttp.NewDefaultClientConfig()
 	settings.Timeout = config.Timeout
@@ -73,7 +89,7 @@ func newHTTPTransport(ctx context.Context, host component.Host, telemetry compon
 	// A redirect would send data to an address that is not on the ring.
 	// The 3xx answer is kept, so the part counts as not delivered.
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &httpTransport{client: client, versionHeader: config.VersionHeader, targets: targets}, nil
+	return &httpTransport{client: client, versionHeader: config.VersionHeader, tokenHeader: config.StartTokenHeader, addressOf: addressOf}, nil
 }
 
 // Marshalling data the Collector already holds cannot fail.
@@ -104,29 +120,73 @@ func (t *httpTransport) sendProfiles(ctx context.Context, owner string, version 
 }
 
 func (t *httpTransport) post(ctx context.Context, owner, path string, version ring.Version, body []byte) error {
-	// The path starts with a slash, so a slash at the end of the address
-	// goes, to keep one between them.
-	target := *t.targets[owner]
-	target.Path = strings.TrimSuffix(target.Path, "/") + path
-	target.RawPath = ""
-	// A constant method and an empty address cannot fail; the address was
-	// read at start. NewRequest also lets the client send the body again
-	// on a connection the receiver closed.
-	request, _ := http.NewRequestWithContext(ctx, http.MethodPost, "", bytes.NewReader(body))
-	request.URL = &target
-	request.Host = target.Host
-	request.Header.Set("Content-Type", "application/x-protobuf")
-	request.Header.Set(t.versionHeader, strconv.FormatUint(uint64(version), 10))
-	reply, err := t.client.Do(request)
+	request, err := t.request(ctx, owner, path, version, body)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = reply.Body.Close() }()
-	_, _ = io.Copy(io.Discard, reply.Body)
-	if reply.StatusCode != http.StatusOK {
-		return fmt.Errorf("%w: %s answered %d", errNotDelivered, owner, reply.StatusCode)
+	status, _, err := t.do(request)
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return fmt.Errorf("%w: %s answered %d", errNotDelivered, owner, status)
 	}
 	return nil
+}
+
+// fence sends an empty traces request. It goes uncompressed: a packed
+// empty body is not empty, and a guard that reads the body as it came
+// would take the call for data.
+func (t *httpTransport) fence(ctx context.Context, owner string, version ring.Version, token string) (bool, string, error) {
+	request, err := t.request(ctx, owner, pathTraces, version, nil)
+	if err != nil {
+		return false, "", err
+	}
+	request.Header.Set("Content-Encoding", "identity")
+	if token != "" {
+		request.Header.Set(t.tokenHeader, token)
+	}
+	status, header, err := t.do(request)
+	if err != nil {
+		return false, "", err
+	}
+	return status == http.StatusOK, header.Get(t.tokenHeader), nil
+}
+
+// request makes a request to owner's address with the version.
+func (t *httpTransport) request(ctx context.Context, owner, path string, version ring.Version, body []byte) (*http.Request, error) {
+	address, err := t.addressOf(owner)
+	if err != nil {
+		return nil, err
+	}
+	// Every address was checked: a static one at start, and a Kubernetes
+	// one is built from a pod's IP or name.
+	target, _ := url.Parse(address)
+	// The path starts with a slash, so a slash at the end of the address
+	// goes, to keep one between them.
+	target.Path = strings.TrimSuffix(target.Path, "/") + path
+	target.RawPath = ""
+	// A constant method and an empty address cannot fail. NewRequest also
+	// lets the client send the body again on a connection the receiver
+	// closed.
+	request, _ := http.NewRequestWithContext(ctx, http.MethodPost, "", bytes.NewReader(body))
+	request.URL = target
+	request.Host = target.Host
+	request.Header.Set("Content-Type", "application/x-protobuf")
+	request.Header.Set(t.versionHeader, strconv.FormatUint(uint64(version), 10))
+	return request, nil
+}
+
+// do sends a request and gives its answer's status and headers. It reads
+// the answer to the end, so the connection can be used again.
+func (t *httpTransport) do(request *http.Request) (int, http.Header, error) {
+	reply, err := t.client.Do(request)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer func() { _ = reply.Body.Close() }()
+	_, _ = io.Copy(io.Discard, reply.Body)
+	return reply.StatusCode, reply.Header, nil
 }
 
 func (t *httpTransport) close() error {
