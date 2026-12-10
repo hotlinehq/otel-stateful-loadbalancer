@@ -105,6 +105,12 @@ func (t *grpcTransport) connectionTo(owner string) (*grpc.ClientConn, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A static or file ring member comes from the store, which may hold an
+	// address that was never on the list checked at start, such as a
+	// socket file gRPC would dial.
+	if !isHostAndPort(address) {
+		return nil, fmt.Errorf("%w: %q", ErrReceiverAddress, address)
+	}
 	if known, ok := t.connections[owner]; ok {
 		if known.address == address {
 			return known.conn, nil

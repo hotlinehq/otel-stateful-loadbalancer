@@ -26,13 +26,19 @@ var (
 	ErrProtocol = errors.New("protocol: must be grpc or http")
 	// ErrNoReceivers refuses a config that does not say where the
 	// receivers are, or says it twice.
-	ErrNoReceivers = errors.New("receivers: one of static, a list of the receivers' addresses, kubernetes or dns is required")
+	ErrNoReceivers = errors.New("receivers: one of static, a list of the receivers' addresses, kubernetes, dns, dns_srv or file is required")
 	// ErrKubernetesReceivers refuses Kubernetes receivers without a
 	// service or a port, or with an address other than ip or dns.
 	ErrKubernetesReceivers = errors.New("receivers.kubernetes: service and port are required, and address must be ip or dns")
 	// ErrDNSReceivers refuses DNS receivers without a hostname or a port,
 	// or with an interval or a timeout of zero or less.
 	ErrDNSReceivers = errors.New("receivers.dns: hostname and port are required, and interval and timeout must be above zero")
+	// ErrDNSSRVReceivers refuses DNS SRV receivers without a name, or with
+	// an interval or a timeout of zero or less.
+	ErrDNSSRVReceivers = errors.New("receivers.dns_srv: name is required, and interval and timeout must be above zero")
+	// ErrFileReceivers refuses file receivers without a path, or with an
+	// interval of zero or less.
+	ErrFileReceivers = errors.New("receivers.file: path is required, and interval must be above zero")
 	// ErrNoStore refuses a config that does not say where the ring is
 	// kept, or says it twice.
 	ErrNoStore = errors.New("store: one of in_memory or kubernetes is required")
@@ -80,8 +86,9 @@ type Config struct {
 	Queue QueueConfig `mapstructure:"queue"`
 }
 
-// ReceiversConfig says where the receivers are: one of Static, Kubernetes
-// or DNS (docs/decisions/exporter.md, decisions 11 and 30).
+// ReceiversConfig says where the receivers are: one of Static, Kubernetes,
+// DNS, DNSSRV or File (docs/decisions/exporter.md, decisions 11, 30 and
+// 31).
 type ReceiversConfig struct {
 	// Static is a fixed list of receiver addresses: such as
 	// http://receiver-0:4318 for http, receiver-0:4317 for grpc. A static
@@ -92,7 +99,53 @@ type ReceiversConfig struct {
 	Kubernetes *KubernetesReceiversConfig `mapstructure:"kubernetes"`
 	// DNS is the addresses a name resolves to.
 	DNS *DNSReceiversConfig `mapstructure:"dns"`
+	// DNSSRV is the targets of a name's DNS SRV records.
+	DNSSRV *DNSSRVReceiversConfig `mapstructure:"dns_srv"`
+	// File is the addresses a YAML file lists.
+	File *FileReceiversConfig `mapstructure:"file"`
 }
+
+// DNSSRVReceiversConfig is the targets of a name's SRV records, each with
+// its own port. The ring holds each target's name and port; one the last
+// good lookup no longer lists is gone (decision 31).
+type DNSSRVReceiversConfig struct {
+	// Name is the full SRV name, such as _otlp._tcp.receivers.internal.
+	Name string `mapstructure:"name"`
+	// Interval is how often the name is looked up: 5 seconds by default.
+	Interval time.Duration `mapstructure:"interval"`
+	// Timeout is how long one lookup may take: 1 second by default.
+	Timeout time.Duration `mapstructure:"timeout"`
+}
+
+// Unmarshal reads the settings over the defaults, as the Collector reads
+// its YAML file.
+func (d *DNSSRVReceiversConfig) Unmarshal(conf *confmap.Conf) error {
+	d.Interval, d.Timeout = 5*time.Second, time.Second
+	return conf.Unmarshal(d)
+}
+
+func (d *DNSSRVReceiversConfig) valid() bool {
+	return d.Name != "" && d.Interval > 0 && d.Timeout > 0
+}
+
+// FileReceiversConfig is a YAML file that lists the receivers' addresses,
+// as static takes them, and ends with `...`. One the file no longer lists
+// is gone (decision 31).
+type FileReceiversConfig struct {
+	// Path is where the file is.
+	Path string `mapstructure:"path"`
+	// Interval is how often the file is read: 5 seconds by default.
+	Interval time.Duration `mapstructure:"interval"`
+}
+
+// Unmarshal reads the settings over the defaults, as the Collector reads
+// its YAML file.
+func (f *FileReceiversConfig) Unmarshal(conf *confmap.Conf) error {
+	f.Interval = 5 * time.Second
+	return conf.Unmarshal(f)
+}
+
+func (f *FileReceiversConfig) valid() bool { return f.Path != "" && f.Interval > 0 }
 
 // DNSReceiversConfig is the addresses a name resolves to, each with one
 // port, as upstream's DNS resolver takes them. The ring holds each
@@ -122,7 +175,7 @@ func (d *DNSReceiversConfig) valid() bool {
 // kinds counts the kinds of service discovery set: exactly one is valid.
 func (r ReceiversConfig) kinds() int {
 	kinds := 0
-	for _, set := range []bool{len(r.Static) > 0, r.Kubernetes != nil, r.DNS != nil} {
+	for _, set := range []bool{len(r.Static) > 0, r.Kubernetes != nil, r.DNS != nil, r.DNSSRV != nil, r.File != nil} {
 		if set {
 			kinds++
 		}
@@ -230,6 +283,12 @@ func (c *Config) Validate() error {
 	}
 	if c.Receivers.DNS != nil && !c.Receivers.DNS.valid() {
 		errs = append(errs, ErrDNSReceivers)
+	}
+	if c.Receivers.DNSSRV != nil && !c.Receivers.DNSSRV.valid() {
+		errs = append(errs, ErrDNSSRVReceivers)
+	}
+	if c.Receivers.File != nil && !c.Receivers.File.valid() {
+		errs = append(errs, ErrFileReceivers)
 	}
 	if (c.Store.InMemory == nil) == (c.Store.Kubernetes == nil) {
 		errs = append(errs, ErrNoStore)

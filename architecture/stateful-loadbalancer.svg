@@ -157,12 +157,12 @@
   <rect x="1490" y="625" width="250" height="180" rx="20" fill="#ECFDF5" stroke="#059669" stroke-width="2" filter="url(#shadow)"/>
   <text x="1514" y="662" font-size="20" font-weight="700" fill="#065F46">Service discovery</text>
   <g font-size="14" fill="#047857">
-    <text x="1514" y="689"><tspan font-weight="700">static</tspan>: a fixed list,</text>
-    <text x="1514" y="708"><tspan font-weight="700">kubernetes</tspan>: a service's pods,</text>
-    <text x="1514" y="727">or <tspan font-weight="700">dns</tspan>: a name's addresses</text>
-    <text x="1514" y="754">which receivers exist,</text>
-    <text x="1514" y="772">how to reach them,</text>
-    <text x="1514" y="790">which are gone for good</text>
+    <text x="1514" y="688"><tspan font-weight="700">static</tspan>, <tspan font-weight="700">file</tspan>: a list,</text>
+    <text x="1514" y="706"><tspan font-weight="700">kubernetes</tspan>: a service's pods,</text>
+    <text x="1514" y="724"><tspan font-weight="700">dns</tspan>, <tspan font-weight="700">dns_srv</tspan>: a name's records</text>
+    <text x="1514" y="752">which receivers exist,</text>
+    <text x="1514" y="770">how to reach them,</text>
+    <text x="1514" y="788">which are gone for good</text>
   </g>
   <!-- Proposer asks service discovery -->
   <path d="M560,722 L560,820 L1615,820 L1615,809" fill="none" stroke="#059669" stroke-width="2.5" marker-end="url(#arrowGreen)"/>

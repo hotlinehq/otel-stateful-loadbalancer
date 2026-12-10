@@ -4,12 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"slices"
 	"sync"
 	"time"
 
-	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter/internal/dns"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/proposer"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store"
@@ -142,8 +140,8 @@ func (e *ringExporter) begin(ctx context.Context, host component.Host) error {
 	return errors.Join(err, e.closeDisk(ctx))
 }
 
-// open gives the store and the receivers the config names. Kubernetes
-// and DNS receivers are followed until run ends.
+// open gives the store and the receivers the config names. Kubernetes,
+// DNS and file receivers are followed until run ends.
 func (e *ringExporter) open(ctx, run context.Context, host component.Host) (ringStore, receivers, error) {
 	var client kubernetes.Interface
 	var namespace string
@@ -162,16 +160,15 @@ func (e *ringExporter) open(ctx, run context.Context, host component.Host) (ring
 		}
 		where = newKubernetesReceivers(pods, e.config, namespace)
 	}
-	if settings := e.config.Receivers.DNS; settings != nil {
-		byName := dns.NewReceivers(net.DefaultResolver, settings.Hostname, settings.Port, settings.Timeout)
+	if found, ok := foundReceiversOf(e.config); ok {
 		e.running.Add(1)
-		// uncaught: it only looks the name up and keeps the list, as the
-		// send path's own lookups run with no catcher.
+		// uncaught: it only looks the receivers up and keeps the list, as
+		// the send path's own lookups run with no catcher.
 		go func() {
 			defer e.running.Done()
-			byName.Follow(run, settings.Interval, e.settings.Logger)
+			found.Follow(run, e.settings.Logger)
 		}()
-		where = dnsReceivers{Receivers: byName, scheme: schemeOf(e.config)}
+		where = found
 	}
 	if e.config.Store.Kubernetes != nil {
 		if e.config.Store.Kubernetes.Namespace != "" {

@@ -1,4 +1,4 @@
-package dns_test
+package discovery_test
 
 import (
 	"testing"
@@ -7,7 +7,7 @@ import (
 	. "github.com/onsi/gomega"
 )
 
-func TestDNS(t *testing.T) {
+func TestDiscovery(t *testing.T) {
 	RegisterFailHandler(Fail)
-	RunSpecs(t, "DNS Service Discovery Suite")
+	RunSpecs(t, "Service Discovery Suite")
 }

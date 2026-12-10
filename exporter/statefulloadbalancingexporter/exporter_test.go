@@ -10,6 +10,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -421,6 +423,11 @@ var _ = Describe("The exporter", func() {
 	})
 
 	Context("with its ring on disk", func() {
+		It("over grpc, reaches no ring member that is not a host and a port, such as a socket file someone wrote in the store", func() {
+			sut = forExporterOnSocketRing()
+			Consistently(sut.RingInUse, "300ms").Should(Equal(ring.Version(1)))
+		})
+
 		It("starts above the version an older build kept on disk alone, and every floor it set", func() {
 			sut = forExporterOnDisk("version", "7")
 			sut.Send(letters()...)
@@ -1383,6 +1390,34 @@ func (s *exporterSUT) startReceiver() *fakeReceiver {
 	}
 	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	Expect(err).WithOffset(2).NotTo(HaveOccurred())
+	receiver.address = listener.Addr().String()
+	s.serveGRPC(receiver, listener)
+	return receiver
+}
+
+// startReceiverOnSocket starts a fake gRPC receiver on a socket file,
+// named by a unix:// address, which gRPC can dial but a ring must not
+// name.
+func (s *exporterSUT) startReceiverOnSocket() *fakeReceiver {
+	guard, err := receiver.NewGuard(s.versionHeader, s.tokenHeader)
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	receiver := &fakeReceiver{guard: guard}
+	// A socket file's path may be 104 bytes at most, which a test's own
+	// folder can pass.
+	folder, err := os.MkdirTemp("", "socket")
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	DeferCleanup(os.RemoveAll, folder)
+	path := filepath.Join(folder, "receiver.sock")
+	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", path)
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	receiver.address = "unix://" + path
+	s.serveGRPC(receiver, listener)
+	return receiver
+}
+
+// serveGRPC answers receiver's calls on listener until the test ends.
+func (s *exporterSUT) serveGRPC(receiver *fakeReceiver, listener net.Listener) {
+	guard := receiver.guard
 	server := grpc.NewServer(grpc.StatsHandler(encodingRecorder{s}),
 		grpc.UnaryInterceptor(guardInterceptor(guard, s.versionHeader, s.tokenHeader)))
 	fake := &grpcReceiver{s: s, receiver: receiver}
@@ -1391,9 +1426,8 @@ func (s *exporterSUT) startReceiver() *fakeReceiver {
 	plogotlp.RegisterGRPCServer(server, &grpcLogs{grpcReceiver: fake})
 	pprofileotlp.RegisterGRPCServer(server, &grpcProfiles{grpcReceiver: fake})
 	go func() { _ = server.Serve(listener) }()
-	receiver.address, receiver.stop = listener.Addr().String(), server.Stop
+	receiver.stop = server.Stop
 	DeferCleanup(server.Stop)
-	return receiver
 }
 
 // outcome is how a fake receiver answers.
@@ -1883,4 +1917,20 @@ func (m *memoryClient) Close(context.Context) error {
 	defer m.lock.Unlock()
 	m.closes++
 	return nil
+}
+
+// forExporterOnSocketRing runs a traces exporter over grpc with one
+// static receiver, whose ring kept on disk names a second receiver on a
+// socket file: receivers[1].
+func forExporterOnSocketRing() *exporterSUT {
+	var socket *fakeReceiver
+	s := forExporterFoundBy("grpc", nil, func(s *exporterSUT, c *statefulloadbalancingexporter.Config) {
+		socket = s.startReceiverOnSocket()
+		s.receivers = append(s.receivers, socket)
+		state, err := json.Marshal(map[string]any{"current": 1, "receivers": []string{socket.address}})
+		Expect(err).NotTo(HaveOccurred())
+		s.storage.set("state", string(state))
+		c.Receivers.Static = []string{s.receivers[0].address}
+	})
+	return s
 }

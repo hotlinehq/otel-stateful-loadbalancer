@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter/internal/dns"
+	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter/internal/discovery"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store/kube"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -42,8 +42,8 @@ func (staticReceivers) Gone(context.Context, []string) ([]string, error) { retur
 
 // address gives the name itself. It need not be on today's list: a
 // receiver of the ring in use that left the list is still sent its keys
-// and fenced until the change commits. The transport checks its form.
-func (staticReceivers) address(name string) (string, error) { return name, nil }
+// and fenced until the change commits.
+func (staticReceivers) address(name string) (string, error) { return asWritten(name) }
 
 // kubernetesReceivers are the pods a service selects, named by pod name
 // and reached by pod IP or pod.service.namespace (decisions 16 and 17).
@@ -71,11 +71,7 @@ func (k *kubernetesReceivers) address(name string) (string, error) {
 			return "", fmt.Errorf("%w: %s", errNoAddress, name)
 		}
 	}
-	address := net.JoinHostPort(host, k.port)
-	if k.scheme == "" {
-		return address, nil
-	}
-	return k.scheme + "://" + address, nil
+	return withScheme(k.scheme, net.JoinHostPort(host, k.port)), nil
 }
 
 // serviceAndNamespace reads a service setting, name or name.namespace,
@@ -114,29 +110,88 @@ func schemeOf(config *Config) string {
 	}
 }
 
-// errNotAnAddress keeps a part for a ring member that is not an IP
-// address and a port, as DNS discovery writes them. The ring comes from
-// the store, and whoever can write the store must not add a path or a
-// user name to a receiver's address.
-var errNotAnAddress = errors.New("the ring names a receiver that is not an IP address and a port")
+// errNotListable keeps a part for a ring member the configured discovery
+// could not have listed, such as a name with a path for DNS. The ring
+// comes from the store, and whoever can write the store must not add a
+// path or a user name to a receiver's address.
+var errNotListable = errors.New("the ring names a receiver its service discovery could not list")
 
-// dnsReceivers are the addresses a name resolves to, named host:port
-// (decision 30).
-type dnsReceivers struct {
-	*dns.Receivers
+// foundReceivers are the receivers a lookup finds: DNS addresses, DNS SRV
+// targets or the addresses in a file (decisions 30 and 31). They are
+// listed once Follow runs.
+type foundReceivers struct {
+	*discovery.Receivers
 
-	// scheme is http or https for OTLP over HTTP, and "" for gRPC.
-	scheme string
+	addressOf addressOf
 }
 
-func (d dnsReceivers) address(name string) (string, error) {
-	if !dns.IsAddress(name) {
-		return "", fmt.Errorf("%w: %q", errNotAnAddress, name)
+func (f foundReceivers) address(name string) (string, error) { return f.addressOf(name) }
+
+// foundReceiversOf gives the receivers the config's lookup finds, if it
+// names one.
+func foundReceiversOf(config *Config) (foundReceivers, bool) {
+	scheme := schemeOf(config)
+	settings := config.Receivers
+	switch {
+	case settings.DNS != nil:
+		return foundReceivers{
+			Receivers: discovery.New(discovery.Addresses(net.DefaultResolver,
+				settings.DNS.Hostname, settings.DNS.Port, settings.DNS.Timeout), settings.DNS.Interval),
+			addressOf: checkedAddress(scheme, discovery.IsAddress),
+		}, true
+	case settings.DNSSRV != nil:
+		return foundReceivers{
+			Receivers: discovery.New(discovery.ServiceRecords(net.DefaultResolver,
+				settings.DNSSRV.Name, settings.DNSSRV.Timeout), settings.DNSSRV.Interval),
+			addressOf: checkedAddress(scheme, discovery.IsServiceTarget),
+		}, true
+	case settings.File != nil:
+		// An address in the file is written as static takes it, and used
+		// as written: the transport checks its form at each send, as for
+		// static (decision 26).
+		return foundReceivers{
+			Receivers: discovery.New(discovery.File(settings.File.Path, usableBy(config.Protocol)), settings.File.Interval),
+			addressOf: asWritten,
+		}, true
+	default:
+		return foundReceivers{}, false
 	}
-	if d.scheme == "" {
-		return name, nil
+}
+
+// checkedAddress reaches a receiver named host:port, once listable says
+// its discovery could have listed that name.
+func checkedAddress(scheme string, listable func(name string) bool) addressOf {
+	return func(name string) (string, error) {
+		if !listable(name) {
+			return "", fmt.Errorf("%w: %q", errNotListable, name)
+		}
+		return withScheme(scheme, name), nil
 	}
-	return d.scheme + "://" + name, nil
+}
+
+// withScheme puts host:port in a URL of scheme, or gives it as it is for
+// gRPC, whose scheme is "".
+func withScheme(scheme, hostAndPort string) string {
+	if scheme == "" {
+		return hostAndPort
+	}
+	return scheme + "://" + hostAndPort
+}
+
+// asWritten reaches a receiver at its name, an address written as static
+// takes it. The transport checks its form at each send.
+func asWritten(name string) (string, error) { return name, nil }
+
+// usableBy says whether the protocol can use an address written as static
+// takes it.
+func usableBy(protocol string) func(address string) bool {
+	if protocol == protocolGRPC {
+		return isHostAndPort
+	}
+	return func(address string) bool {
+		_, err := httpTarget(address)
+		return err == nil
+	}
 }
 
 // fencing is what the proposer needs of the receivers: the list, the gone
