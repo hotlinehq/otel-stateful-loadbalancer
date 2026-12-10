@@ -12,19 +12,49 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
 )
 
-// Default header names. Both can be changed (spec rule 5).
+// Default header names. Both can be changed (spec rule 5); every name
+// starts with x- (Peter, 2026-12-10).
 const (
-	DefaultVersionHeader    = "ring-version"
-	DefaultStartTokenHeader = "ring-start"
+	DefaultVersionHeader    = "x-ring-version"
+	DefaultStartTokenHeader = "x-ring-start"
 )
 
-// ErrHeaderNames refuses an empty header name, or the same name twice.
-var ErrHeaderNames = errors.New("the version and start token headers need two different, non-empty names")
+// ErrHeaderNames refuses a header name ValidHeaderName refuses, or the
+// same name twice.
+var ErrHeaderNames = errors.New("the version and start token headers need two different names, each starting with x-")
+
+// headerPrefix starts every header name this project sends.
+const headerPrefix = "x-"
+
+// ValidHeaderName says whether name can name one of this project's
+// headers: it starts with x- in any case, has more after it, and has only
+// the letters HTTP allows in a header name (RFC 9110, "token").
+func ValidHeaderName(name string) bool {
+	if len(name) <= len(headerPrefix) || !strings.EqualFold(name[:len(headerPrefix)], headerPrefix) {
+		return false
+	}
+	for _, letter := range name {
+		if !isTokenLetter(letter) {
+			return false
+		}
+	}
+	return true
+}
+
+func isTokenLetter(letter rune) bool {
+	switch {
+	case 'a' <= letter && letter <= 'z', 'A' <= letter && letter <= 'Z', '0' <= letter && letter <= '9':
+		return true
+	default:
+		return strings.ContainsRune("!#$%&'*+-.^_`|~", letter)
+	}
+}
 
 // Guard holds one receiver's floor and start token. One Guard serves every
 // handler it wraps, so a receiver with several handlers has one floor.
@@ -52,7 +82,7 @@ type Guard struct {
 
 // NewGuard starts a guard: closed, floor 0, with a new random start token.
 func NewGuard(versionHeader, tokenHeader string) (*Guard, error) {
-	if versionHeader == "" || tokenHeader == "" ||
+	if !ValidHeaderName(versionHeader) || !ValidHeaderName(tokenHeader) ||
 		http.CanonicalHeaderKey(versionHeader) == http.CanonicalHeaderKey(tokenHeader) {
 		return nil, ErrHeaderNames
 	}

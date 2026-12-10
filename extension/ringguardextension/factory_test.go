@@ -40,8 +40,8 @@ var _ = Describe("The ring guard extension", func() {
 
 	It("refuses header names the guard cannot use", func() {
 		sut = forFactory()
-		Expect(sut.ValidateHeaders("ring-version", "ring-version")).To(MatchError(receiver.ErrHeaderNames))
-		Expect(sut.StartWithHeaders("", "ring-start")).To(MatchError(receiver.ErrHeaderNames))
+		Expect(sut.ValidateHeaders("x-ring-version", "x-ring-version")).To(MatchError(receiver.ErrHeaderNames))
+		Expect(sut.StartWithHeaders("ring-version", "x-ring-start")).To(MatchError(receiver.ErrHeaderNames))
 	})
 
 	Context("listed as a middleware of a Collector HTTP server", func() {

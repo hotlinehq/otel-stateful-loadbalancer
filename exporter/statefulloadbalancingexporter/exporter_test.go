@@ -1,0 +1,1111 @@
+package statefulloadbalancingexporter_test
+
+import (
+	"compress/gzip"
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter"
+	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
+	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/config/configstorage"
+	"go.opentelemetry.io/collector/exporter"
+	"go.opentelemetry.io/collector/exporter/exportertest"
+	"go.opentelemetry.io/collector/extension/xextension/storage"
+	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/collector/pdata/plog"
+	"go.opentelemetry.io/collector/pdata/pmetric"
+	"go.opentelemetry.io/collector/pdata/ptrace"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+)
+
+// The exporter of docs/spec.md, "Normal work", with static receivers and
+// the in_memory store (docs/decisions/exporter.md, decisions 6 to 12): it
+// splits each batch by routing key, sends each part to the key's owner
+// with the ring's version, and keeps anything not answered 200.
+var _ = Describe("The exporter", func() {
+	var sut *exporterSUT
+
+	for _, signal := range []string{"traces", "metrics", "logs"} {
+		Context("for "+signal+", routing by route, with two static receivers", func() {
+			BeforeEach(func() { sut = forExporter(signal, "route") })
+
+			It("sends each key to its one owner, with version 1 on its first start", func() {
+				// Enough keys that both receivers own some, whatever their ports.
+				sut.Send(letters()...)
+				Eventually(sut.Delivered).Should(ConsistOf(letters()))
+				Expect(sut.WrongOwners()).To(BeEmpty())
+				Expect(sut.Versions()).To(ConsistOf(ring.Version(1)))
+				Expect(sut.ReceiversThatGotData()).To(HaveLen(2))
+			})
+
+			It("keeps data a receiver refuses with 503, retries only that part, and sends it once the receiver accepts", func() {
+				sut.Refuse(0)
+				sut.Send(letters()...)
+				Eventually(sut.Refusals).Should(BeNumerically(">", 2))
+				sut.Accept(0)
+				// Each label once: the healthy receiver never got its part twice.
+				Eventually(sut.Delivered).Should(ConsistOf(letters()))
+				Expect(sut.WrongOwners()).To(BeEmpty())
+			})
+
+			It("keeps its queue on disk across a restart, and sends it with the next version to the new owners", func() {
+				sut.Stop(0)
+				sut.Send(letters()...)
+				Consistently(sut.Delivered, "300ms").ShouldNot(ContainElements(letters()))
+				sut.RestartWith(1, 2)
+				// The Collector's queue keeps the whole batch, not the failed
+				// part, so after a restart some records come twice.
+				Eventually(sut.Delivered).Should(ContainElements(letters()))
+				Expect(sut.WrongOwners()).To(BeEmpty())
+				Expect(sut.Versions()).To(ContainElement(ring.Version(2)))
+			})
+
+			It("never follows a redirect, which would put a key on another receiver", func() {
+				sut.Redirect(0, 1)
+				sut.Send(letters()...)
+				Eventually(sut.Redirects).Should(BeNumerically(">", 1))
+				Expect(sut.WrongOwners()).To(BeEmpty())
+				sut.EndRedirect(0)
+				Eventually(sut.Delivered).Should(ConsistOf(letters()))
+				Expect(sut.WrongOwners()).To(BeEmpty())
+			})
+
+			It("sends compressed with gzip by default", func() {
+				sut.Send("a")
+				Eventually(sut.Delivered).Should(ConsistOf("a"))
+				Expect(sut.Encodings()).To(ConsistOf("gzip"))
+			})
+		})
+	}
+
+	Context("with its settings changed", func() {
+		It("sends the version in the header it is told to use", func() {
+			sut = forTunedExporter("traces", func(c *statefulloadbalancingexporter.Config) { c.VersionHeader = "x-ring" }, "route")
+			sut.Send("a", "b")
+			Eventually(sut.Delivered).Should(ConsistOf("a", "b"))
+			Expect(sut.Versions()).To(ConsistOf(ring.Version(1)))
+		})
+
+		It("sends without compression when told to", func() {
+			sut = forTunedExporter("traces", func(c *statefulloadbalancingexporter.Config) { c.Compression = "none" }, "route")
+			sut.Send("a")
+			Eventually(sut.Delivered).Should(ConsistOf("a"))
+			Expect(sut.Encodings()).To(ConsistOf(""))
+		})
+
+		It("gives up on a request after its timeout and sends it again", func() {
+			sut = forTunedExporter("traces", func(c *statefulloadbalancingexporter.Config) { c.Timeout = 100 * time.Millisecond }, "route")
+			sut.Hold()
+			sut.Send("a")
+			Eventually(sut.Waiting).Should(BeNumerically(">", 1))
+			sut.Release()
+			Eventually(sut.Delivered).Should(ContainElement("a"))
+		})
+
+		It("sends to an address that ends in a slash", func() {
+			sut = forTunedExporter("traces", func(c *statefulloadbalancingexporter.Config) {
+				c.Receivers.Static = []string{c.Receivers.Static[0] + "/"}
+			}, "route")
+			sut.Send("a", "b")
+			Eventually(sut.Delivered).Should(ConsistOf("a", "b"))
+		})
+	})
+
+	Context("shared by the traces, metrics and logs pipelines", func() {
+		BeforeEach(func() { sut = forSharedExporter("route") })
+
+		It("is one exporter: every signal is sent with the same version, where three would take three versions", func() {
+			sut.SendAs("traces", "a")
+			sut.SendAs("metrics", "b")
+			sut.SendAs("logs", "c")
+			Eventually(sut.Delivered).Should(ConsistOf("a", "b", "c"))
+			Expect(sut.Versions()).To(ConsistOf(ring.Version(1)))
+			Expect(sut.WrongOwners()).To(BeEmpty())
+		})
+
+		It("keeps sending for the other pipelines while one shuts down, and starts anew with the next version", func() {
+			sut.ShutDown("traces")
+			sut.SendAs("metrics", "b")
+			Eventually(sut.Delivered).Should(ConsistOf("b"))
+			sut.RestartWith(0, 1)
+			sut.SendAs("logs", "c")
+			Eventually(sut.Delivered).Should(ConsistOf("b", "c"))
+			Expect(sut.Versions()).To(ConsistOf(ring.Version(1), ring.Version(2)))
+		})
+	})
+
+	Context("on one factory, as a Collector that reloads its config", func() {
+		It("closes each storage client once, after the last pipeline stops", func() {
+			sut = forSharedExporter("route")
+			sut.ShutDown("traces")
+			sut.ShutDown("metrics")
+			sut.ShutDown("logs")
+			Expect(sut.ClosedMoreThanOnce()).To(BeEmpty())
+		})
+
+		It("starts a new exporter with the new config once the old one stopped", func() {
+			sut = forExporter("traces", "route")
+			sut.ReloadWith(2, 3)
+			sut.Send(letters()...)
+			Eventually(sut.Delivered).Should(ConsistOf(letters()))
+			Expect(sut.Versions()).To(ConsistOf(ring.Version(2)))
+			Expect(sut.WrongOwners()).To(BeEmpty())
+		})
+
+		It("starts a new exporter with the new config after a start that failed", func() {
+			Expect(startTwiceOnOneFactory(withAddresses("ftp://receiver-0"), withAddresses("http://receiver-0:4318"))).To(Succeed())
+		})
+	})
+
+	Context("building a key", func() {
+		It("keeps a trace whole with trace_id, and puts every record without one together", func() {
+			sut = forExporter("traces", "trace_id")
+			sut.SendTraceSpans(map[byte]int{1: 3, 2: 2, 3: 4, 0: 2})
+			Eventually(sut.Delivered).Should(HaveLen(11))
+			Expect(sut.WrongOwners()).To(BeEmpty())
+		})
+
+		It("keeps a log record with its trace by trace_id", func() {
+			sut = forExporter("logs", "trace_id")
+			sut.SendTraceSpans(map[byte]int{1: 3, 2: 2, 0: 4})
+			Eventually(sut.Delivered).Should(HaveLen(9))
+			Expect(sut.WrongOwners()).To(BeEmpty())
+		})
+
+		It("takes each name from the resource, else the scope, else a span's field, else the span, and marks a missing one", func() {
+			sut = forExporter("traces", "tenant", "route", "span.name", "span.kind", "missing")
+			sut.SendLayered()
+			Eventually(sut.Delivered).Should(HaveLen(4))
+			Expect(sut.WrongOwners()).To(BeEmpty())
+		})
+
+		It("uses a log record's fields log.severity and log.body", func() {
+			sut = forExporter("logs", "log.severity", "log.body")
+			sut.SendLayered()
+			Eventually(sut.Delivered).Should(HaveLen(4))
+			Expect(sut.WrongOwners()).To(BeEmpty())
+		})
+
+		It("uses a metric's field metric.name and each data point's attributes", func() {
+			sut = forExporter("metrics", "metric.name", "route")
+			sut.SendLayered()
+			Eventually(sut.Delivered).Should(HaveLen(4))
+			Expect(sut.WrongOwners()).To(BeEmpty())
+		})
+	})
+
+	Context("splitting metrics", func() {
+		BeforeEach(func() { sut = forExporter("metrics", "route") })
+
+		It("splits every kind of metric by data point, and keeps each metric's type and settings", func() {
+			sut.SendEveryKindOfMetric(letters()...)
+			Eventually(sut.Delivered).Should(HaveLen(5 * len(letters())))
+			Expect(sut.WrongOwners()).To(BeEmpty())
+			Expect(sut.MetricShapes()).To(ConsistOf(
+				"gauge", "sum delta monotonic", "histogram cumulative", "exponential histogram delta", "summary",
+			))
+		})
+
+		It("still sends a metric that has a type but no data points, to one owner", func() {
+			sut.SendSumWithoutPoints()
+			Eventually(sut.MetricShapes).Should(ConsistOf("sum cumulative"))
+		})
+
+		It("sends nothing for a metric with no type, which has no data points", func() {
+			sut.SendMetricWithoutType()
+			Consistently(sut.Requests, "300ms").Should(BeZero())
+		})
+	})
+
+	Context("starting", func() {
+		It("refuses to start when a receiver address is not an http address", func() {
+			Expect(startWith(withAddresses("receiver-0:4318"))).To(MatchError(statefulloadbalancingexporter.ErrReceiverAddress))
+			Expect(startWith(withAddresses("ftp://receiver-0"))).To(MatchError(statefulloadbalancingexporter.ErrReceiverAddress))
+			Expect(startWith(withAddresses("http://"))).To(MatchError(statefulloadbalancingexporter.ErrReceiverAddress))
+			Expect(startWith(withAddresses("http://a b"))).To(MatchError(statefulloadbalancingexporter.ErrReceiverAddress))
+		})
+
+		It("refuses a receiver address with a user name or password, which would show in every error", func() {
+			Expect(startWith(withAddresses("http://user:secret@receiver-0:4318"))).To(MatchError(statefulloadbalancingexporter.ErrReceiverAddress))
+		})
+
+		It("refuses to start when a receiver is listed twice", func() {
+			Expect(startWith(withAddresses("http://a:4318", "http://a:4318"))).To(MatchError(ring.ErrDuplicateReceiver))
+		})
+
+		It("refuses to start when its TLS settings cannot be loaded", func() {
+			Expect(startWith(func(c *statefulloadbalancingexporter.Config) { c.TLS.CAFile = "/no/such/ca.pem" })).To(HaveOccurred())
+		})
+
+		It("refuses to start when the queue's storage extension is missing", func() {
+			Expect(startOn(map[component.ID]component.Component{})).To(MatchError(statefulloadbalancingexporter.ErrStorageNotFound))
+		})
+
+		It("refuses to start when the extension named in queue.storage is not a storage", func() {
+			Expect(startOn(map[component.ID]component.Component{storageID(): notAStorage{}})).To(MatchError(statefulloadbalancingexporter.ErrNotAStorage))
+		})
+
+		It("refuses to start when the storage cannot be opened, read or written", func() {
+			Expect(startOn(map[component.ID]component.Component{storageID(): brokenStorage{failOn: "open"}})).To(MatchError(errBrokenStorage))
+			Expect(startOn(map[component.ID]component.Component{storageID(): brokenStorage{failOn: "read"}})).To(MatchError(errBrokenStorage))
+			Expect(startOn(map[component.ID]component.Component{storageID(): brokenStorage{failOn: "write"}})).To(MatchError(errBrokenStorage))
+		})
+
+		It("refuses to start when the version kept on disk is not a version, rather than guess one", func() {
+			Expect(startOn(map[component.ID]component.Component{storageID(): brokenStorage{value: "seven"}})).To(MatchError(statefulloadbalancingexporter.ErrStoredVersion))
+		})
+
+		It("refuses to start when the version kept on disk is the largest, as the next would go back to 0", func() {
+			Expect(startOn(map[component.ID]component.Component{storageID(): brokenStorage{value: "18446744073709551615"}})).To(MatchError(statefulloadbalancingexporter.ErrStoredVersion))
+		})
+	})
+})
+
+var errBrokenStorage = errors.New("broken storage")
+
+// letters are 26 routing key values.
+func letters() []string { return strings.Split("abcdefghijklmnopqrstuvwxyz", "") }
+
+func storageID() component.ID { return component.MustNewID("file_storage") }
+
+// exporterSUT runs the exporter for one or more signals, under one name,
+// against fake receivers that decode what they get. Each record carries a
+// label, and the SUT records the key it must be routed by, so it can check
+// every record reached the owner the ring of its version picks.
+type exporterSUT struct {
+	signals    []string
+	routingKey []string
+	// tune changes the config before each start.
+	tune      func(*statefulloadbalancingexporter.Config)
+	factory   exporter.Factory
+	config    *statefulloadbalancingexporter.Config
+	storage   *memoryStorage
+	running   map[string]component.Component
+	receivers []*fakeReceiver
+	// starts counts the starts after a full shutdown: the version each
+	// start takes.
+	starts ring.Version
+
+	lock      sync.Mutex
+	rings     map[ring.Version][]string
+	delivered []delivery
+	shapes    []string
+	refusals  int
+	encodings map[string]bool
+	waiting   int
+	requests  int
+	redirects int
+	held      chan struct{}
+	keys      map[string][]byte
+}
+
+type delivery struct {
+	label    string
+	receiver string
+	version  ring.Version
+}
+
+type fakeReceiver struct {
+	server  *httptest.Server
+	refuses bool
+	// redirectTo, when set, answers 302 to that address: Go's client
+	// would follow it, as a GET without the body.
+	redirectTo string
+}
+
+// forExporter runs one signal's exporter with receivers 0 and 1.
+func forExporter(signal string, routingKey ...string) *exporterSUT {
+	return forTunedExporter(signal, nil, routingKey...)
+}
+
+// forTunedExporter is forExporter with settings changed by tune.
+func forTunedExporter(signal string, tune func(*statefulloadbalancingexporter.Config), routingKey ...string) *exporterSUT {
+	return forExporters([]string{signal}, tune, routingKey)
+}
+
+// forSharedExporter runs one exporter in the traces, metrics and logs
+// pipelines.
+func forSharedExporter(routingKey ...string) *exporterSUT {
+	return forExporters([]string{"traces", "metrics", "logs"}, nil, routingKey)
+}
+
+func forExporters(signals []string, tune func(*statefulloadbalancingexporter.Config), routingKey []string) *exporterSUT {
+	s := &exporterSUT{
+		signals: signals, routingKey: routingKey, tune: tune,
+		rings: map[ring.Version][]string{}, encodings: map[string]bool{}, keys: map[string][]byte{},
+	}
+	for range 4 {
+		receiver := &fakeReceiver{}
+		receiver.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			s.receive(receiver, w, r)
+		}))
+		DeferCleanup(receiver.server.Close)
+		s.receivers = append(s.receivers, receiver)
+	}
+	s.storage = newMemoryStorage()
+	s.start(0, 1)
+	DeferCleanup(func() {
+		s.Release()
+		s.shutDownAll()
+	})
+	return s
+}
+
+// start makes a new factory, as a Collector process that starts, and
+// starts the exporter in each pipeline with the given receivers.
+func (s *exporterSUT) start(receivers ...int) {
+	s.factory = statefulloadbalancingexporter.NewFactory()
+	s.startOnFactory(receivers...)
+}
+
+// ReloadWith stops every pipeline and starts them again on the same
+// factory, with the given receivers, as a Collector that reloads its config.
+func (s *exporterSUT) ReloadWith(receivers ...int) {
+	s.shutDownAll()
+	s.startOnFactory(receivers...)
+}
+
+func (s *exporterSUT) startOnFactory(receivers ...int) {
+	factory := s.factory
+	config := validConfig(factory)
+	config.RoutingKey = s.routingKey
+	config.Receivers.Static = s.addressesOf(receivers)
+	if s.tune != nil {
+		s.tune(config)
+	}
+	s.starts++
+	s.lock.Lock()
+	s.config = config
+	s.rings[s.starts] = config.Receivers.Static
+	s.lock.Unlock()
+	// One name in the config across restarts, as a Collector's YAML keeps
+	// it: the test settings would make a new random one each time.
+	settings := exportertest.NewNopSettings(factory.Type())
+	settings.ID = component.NewID(factory.Type())
+	host := hostWith(map[component.ID]component.Component{storageID(): s.storage})
+	s.running = map[string]component.Component{}
+	for _, signal := range s.signals {
+		var running component.Component
+		var err error
+		switch signal {
+		case "traces":
+			running, err = factory.CreateTraces(context.Background(), settings, config)
+		case "metrics":
+			running, err = factory.CreateMetrics(context.Background(), settings, config)
+		default:
+			running, err = factory.CreateLogs(context.Background(), settings, config)
+		}
+		Expect(err).WithOffset(2).NotTo(HaveOccurred())
+		Expect(running.Start(context.Background(), host)).WithOffset(2).To(Succeed())
+		s.running[signal] = running
+	}
+}
+
+func (s *exporterSUT) addressesOf(receivers []int) []string {
+	addresses := make([]string, 0, len(receivers))
+	for _, i := range receivers {
+		addresses = append(addresses, s.receivers[i].server.URL)
+	}
+	return addresses
+}
+
+// RestartWith stops every pipeline and starts again with the given
+// receivers, on the same storage, as a sender pod that restarts with its
+// volume and a changed list.
+func (s *exporterSUT) RestartWith(receivers ...int) {
+	s.shutDownAll()
+	s.start(receivers...)
+}
+
+// ShutDown stops the exporter of one pipeline.
+func (s *exporterSUT) ShutDown(signal string) {
+	Expect(s.running[signal].Shutdown(context.Background())).WithOffset(1).To(Succeed())
+	delete(s.running, signal)
+}
+
+func (s *exporterSUT) shutDownAll() {
+	for signal := range s.running {
+		s.ShutDown(signal)
+	}
+}
+
+func validConfig(factory exporter.Factory) *statefulloadbalancingexporter.Config {
+	config := factory.CreateDefaultConfig().(*statefulloadbalancingexporter.Config)
+	config.Protocol = "http"
+	config.Receivers.Static = []string{"http://receiver-0:4318"}
+	config.Store.InMemory = &statefulloadbalancingexporter.InMemoryConfig{}
+	config.RoutingKey = []string{"route"}
+	config.Queue.Storage = configstorage.ID(storageID())
+	return config
+}
+
+func withAddresses(addresses ...string) func(*statefulloadbalancingexporter.Config) {
+	return func(c *statefulloadbalancingexporter.Config) { c.Receivers.Static = addresses }
+}
+
+// startWith starts a traces exporter whose config tune changed, on a
+// working storage.
+func startWith(tune func(*statefulloadbalancingexporter.Config)) error {
+	return startTuned(tune, map[component.ID]component.Component{storageID(): newMemoryStorage()})
+}
+
+// startOn starts a traces exporter with these extensions.
+func startOn(extensions map[component.ID]component.Component) error {
+	return startTuned(func(*statefulloadbalancingexporter.Config) {}, extensions)
+}
+
+// startTwiceOnOneFactory starts a traces exporter tuned by first, shuts it
+// down, and starts one tuned by second on the same factory.
+func startTwiceOnOneFactory(first, second func(*statefulloadbalancingexporter.Config)) error {
+	factory := statefulloadbalancingexporter.NewFactory()
+	extensions := map[component.ID]component.Component{storageID(): newMemoryStorage()}
+	start := func(tune func(*statefulloadbalancingexporter.Config)) (component.Component, error) {
+		config := validConfig(factory)
+		tune(config)
+		settings := exportertest.NewNopSettings(factory.Type())
+		settings.ID = component.NewID(factory.Type())
+		traces, err := factory.CreateTraces(context.Background(), settings, config)
+		Expect(err).WithOffset(3).NotTo(HaveOccurred())
+		return traces, traces.Start(context.Background(), hostWith(extensions))
+	}
+	failed, err := start(first)
+	Expect(err).WithOffset(1).To(HaveOccurred())
+	Expect(failed.Shutdown(context.Background())).WithOffset(1).To(Succeed())
+	traces, err := start(second)
+	DeferCleanup(traces.Shutdown, context.Background())
+	return err
+}
+
+func startTuned(tune func(*statefulloadbalancingexporter.Config), extensions map[component.ID]component.Component) error {
+	factory := statefulloadbalancingexporter.NewFactory()
+	config := validConfig(factory)
+	tune(config)
+	traces, err := factory.CreateTraces(context.Background(), exportertest.NewNopSettings(factory.Type()), config)
+	Expect(err).WithOffset(2).NotTo(HaveOccurred())
+	err = traces.Start(context.Background(), hostWith(extensions))
+	DeferCleanup(traces.Shutdown, context.Background())
+	return err
+}
+
+// Send sends, for the first signal, one record per value of the first
+// routing name, keyed by that value.
+func (s *exporterSUT) Send(values ...string) { s.SendAs(s.signals[0], values...) }
+
+// SendAs sends one record of signal per value of the first routing name.
+func (s *exporterSUT) SendAs(signal string, values ...string) {
+	name := s.routingKey[0]
+	for _, value := range values {
+		s.expect(value, name+"="+value+"|")
+	}
+	switch signal {
+	case "traces":
+		traces := ptrace.NewTraces()
+		spans := traces.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans()
+		for _, value := range values {
+			span := spans.AppendEmpty()
+			span.Attributes().PutStr(name, value)
+			span.Attributes().PutStr("label", value)
+		}
+		s.sendTraces(traces)
+	case "metrics":
+		metrics := pmetric.NewMetrics()
+		points := metrics.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty().SetEmptyGauge().DataPoints()
+		for _, value := range values {
+			point := points.AppendEmpty()
+			point.Attributes().PutStr(name, value)
+			point.Attributes().PutStr("label", value)
+		}
+		s.sendMetrics(metrics)
+	default:
+		logs := plog.NewLogs()
+		records := logs.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords()
+		for _, value := range values {
+			record := records.AppendEmpty()
+			record.Attributes().PutStr(name, value)
+			record.Attributes().PutStr("label", value)
+		}
+		s.sendLogs(logs)
+	}
+}
+
+// SendTraceSpans sends, for each trace ID byte, that many records of the
+// trace (byte 0: no trace ID).
+func (s *exporterSUT) SendTraceSpans(counts map[byte]int) {
+	traces := ptrace.NewTraces()
+	spans := traces.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans()
+	logs := plog.NewLogs()
+	records := logs.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords()
+	for id, count := range counts {
+		traceID := pcommon.TraceID{id, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, id}
+		key := "trace_id=|"
+		if id != 0 {
+			key = "trace_id=" + traceID.String() + "|"
+		}
+		for n := range count {
+			label := strconv.Itoa(int(id)) + "-" + strconv.Itoa(n)
+			s.expect(label, key)
+			if s.signals[0] == "traces" {
+				span := spans.AppendEmpty()
+				span.SetTraceID(traceID)
+				span.Attributes().PutStr("label", label)
+				continue
+			}
+			record := records.AppendEmpty()
+			if id != 0 {
+				record.SetTraceID(traceID)
+			}
+			record.Attributes().PutStr("label", label)
+		}
+	}
+	if s.signals[0] == "traces" {
+		s.sendTraces(traces)
+		return
+	}
+	s.sendLogs(logs)
+}
+
+// SendLayered sends four records whose key names sit at different levels:
+// the resource, the scope, the record's fields and its attributes, with
+// the same name at two levels (the higher wins) and one name nowhere.
+func (s *exporterSUT) SendLayered() {
+	switch s.signals[0] {
+	case "traces":
+		traces := ptrace.NewTraces()
+		resource := traces.ResourceSpans().AppendEmpty()
+		resource.Resource().Attributes().PutStr("tenant", "acme")
+		scope := resource.ScopeSpans().AppendEmpty()
+		scope.Scope().Attributes().PutStr("route", "/cart")
+		for n, name := range []string{"get", "put", "get", "post"} {
+			span := scope.Spans().AppendEmpty()
+			span.SetName(name)
+			span.SetKind(ptrace.SpanKindServer)
+			span.Attributes().PutStr("route", "/ignored")
+			span.Attributes().PutStr("tenant", "ignored")
+			label := strconv.Itoa(n)
+			span.Attributes().PutStr("label", label)
+			s.expect(label, "tenant=acme|route=/cart|span.name="+name+"|span.kind=Server|missing=|")
+		}
+		s.sendTraces(traces)
+	case "metrics":
+		metrics := pmetric.NewMetrics()
+		scope := metrics.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty()
+		for n, name := range []string{"requests", "errors", "requests", "latency"} {
+			metric := scope.Metrics().AppendEmpty()
+			metric.SetName(name)
+			point := metric.SetEmptyGauge().DataPoints().AppendEmpty()
+			route := "/" + strconv.Itoa(n%2)
+			point.Attributes().PutStr("route", route)
+			label := strconv.Itoa(n)
+			point.Attributes().PutStr("label", label)
+			s.expect(label, "metric.name="+name+"|route="+route+"|")
+		}
+		s.sendMetrics(metrics)
+	default:
+		logs := plog.NewLogs()
+		records := logs.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords()
+		for n, severity := range []string{"INFO", "WARN", "INFO", "ERROR"} {
+			record := records.AppendEmpty()
+			record.SetSeverityText(severity)
+			record.Body().SetStr("body " + strconv.Itoa(n%2))
+			label := strconv.Itoa(n)
+			record.Attributes().PutStr("label", label)
+			s.expect(label, "log.severity="+severity+"|log.body=body "+strconv.Itoa(n%2)+"|")
+		}
+		s.sendLogs(logs)
+	}
+}
+
+// SendEveryKindOfMetric sends one metric of each kind, each with a data
+// point per value of the first routing name.
+func (s *exporterSUT) SendEveryKindOfMetric(values ...string) {
+	name := s.routingKey[0]
+	metrics := pmetric.NewMetrics()
+	all := metrics.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics()
+	gauge := all.AppendEmpty().SetEmptyGauge()
+	sum := all.AppendEmpty().SetEmptySum()
+	sum.SetAggregationTemporality(pmetric.AggregationTemporalityDelta)
+	sum.SetIsMonotonic(true)
+	histogram := all.AppendEmpty().SetEmptyHistogram()
+	histogram.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+	exponential := all.AppendEmpty().SetEmptyExponentialHistogram()
+	exponential.SetAggregationTemporality(pmetric.AggregationTemporalityDelta)
+	summary := all.AppendEmpty().SetEmptySummary()
+	for _, value := range values {
+		for kind, attributes := range map[string]pcommon.Map{
+			"gauge":       gauge.DataPoints().AppendEmpty().Attributes(),
+			"sum":         sum.DataPoints().AppendEmpty().Attributes(),
+			"histogram":   histogram.DataPoints().AppendEmpty().Attributes(),
+			"exponential": exponential.DataPoints().AppendEmpty().Attributes(),
+			"summary":     summary.DataPoints().AppendEmpty().Attributes(),
+		} {
+			label := kind + "-" + value
+			attributes.PutStr(name, value)
+			attributes.PutStr("label", label)
+			s.expect(label, name+"="+value+"|")
+		}
+	}
+	s.sendMetrics(metrics)
+}
+
+// SendSumWithoutPoints sends a cumulative sum with no data points.
+func (s *exporterSUT) SendSumWithoutPoints() {
+	metrics := pmetric.NewMetrics()
+	sum := metrics.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+	sum.SetName("idle")
+	sum.SetEmptySum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+	s.sendMetrics(metrics)
+}
+
+// SendMetricWithoutType sends a metric that has a name but no type.
+func (s *exporterSUT) SendMetricWithoutType() {
+	metrics := pmetric.NewMetrics()
+	metrics.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty().SetName("nothing")
+	s.sendMetrics(metrics)
+}
+
+func (s *exporterSUT) expect(label, key string) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	s.keys[label] = []byte(key)
+}
+
+func (s *exporterSUT) sendTraces(traces ptrace.Traces) {
+	Expect(s.running["traces"].(exporter.Traces).ConsumeTraces(context.Background(), traces)).WithOffset(2).To(Succeed())
+}
+
+func (s *exporterSUT) sendMetrics(metrics pmetric.Metrics) {
+	Expect(s.running["metrics"].(exporter.Metrics).ConsumeMetrics(context.Background(), metrics)).WithOffset(2).To(Succeed())
+}
+
+func (s *exporterSUT) sendLogs(logs plog.Logs) {
+	Expect(s.running["logs"].(exporter.Logs).ConsumeLogs(context.Background(), logs)).WithOffset(2).To(Succeed())
+}
+
+// Redirect makes receiver i answer every request with a redirect to
+// receiver to; EndRedirect stops it.
+func (s *exporterSUT) Redirect(i, to int) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	s.receivers[i].redirectTo = s.receivers[to].server.URL
+}
+
+func (s *exporterSUT) EndRedirect(i int) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	s.receivers[i].redirectTo = ""
+}
+
+func (s *exporterSUT) Redirects() int {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	return s.redirects
+}
+
+// Requests counts every request the receivers got.
+func (s *exporterSUT) Requests() int {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	return s.requests
+}
+
+// Stop shuts receiver i down: nothing answers at its address.
+func (s *exporterSUT) Stop(i int) { s.receivers[i].server.Close() }
+
+func (s *exporterSUT) Refuse(i int) { s.setRefuses(i, true) }
+func (s *exporterSUT) Accept(i int) { s.setRefuses(i, false) }
+
+func (s *exporterSUT) setRefuses(i int, refuses bool) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	s.receivers[i].refuses = refuses
+}
+
+// Hold keeps every receiver from answering until Release.
+func (s *exporterSUT) Hold() {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	s.held = make(chan struct{})
+}
+
+func (s *exporterSUT) Release() {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	if s.held != nil {
+		close(s.held)
+		s.held = nil
+	}
+}
+
+// Delivered lists the labels of the records the receivers accepted.
+func (s *exporterSUT) Delivered() []string {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	labels := make([]string, 0, len(s.delivered))
+	for _, d := range s.delivered {
+		labels = append(labels, d.label)
+	}
+	return labels
+}
+
+// WrongOwners lists every record that reached a receiver other than the
+// owner its key has in the ring of the version it came with.
+func (s *exporterSUT) WrongOwners() []string {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	var wrong []string
+	for _, d := range s.delivered {
+		key, known := s.keys[d.label]
+		receivers, ringKnown := s.rings[d.version]
+		if !known || !ringKnown {
+			wrong = append(wrong, d.label+": unknown key or ring")
+			continue
+		}
+		owners, err := ring.New(receivers)
+		Expect(err).NotTo(HaveOccurred())
+		if owners.Owner(key) != d.receiver {
+			wrong = append(wrong, d.label)
+		}
+	}
+	return wrong
+}
+
+func (s *exporterSUT) Versions() []ring.Version {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	var versions []ring.Version
+	for _, d := range s.delivered {
+		if !slices.Contains(versions, d.version) {
+			versions = append(versions, d.version)
+		}
+	}
+	return versions
+}
+
+func (s *exporterSUT) ReceiversThatGotData() []string {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	var receivers []string
+	for _, d := range s.delivered {
+		if !slices.Contains(receivers, d.receiver) {
+			receivers = append(receivers, d.receiver)
+		}
+	}
+	return receivers
+}
+
+// ClosedMoreThanOnce lists the storage clients closed more than once.
+func (s *exporterSUT) ClosedMoreThanOnce() []string { return s.storage.closedMoreThanOnce() }
+
+// MetricShapes lists each kind of metric the receivers got, with its
+// settings, once.
+func (s *exporterSUT) MetricShapes() []string {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	var shapes []string
+	for _, shape := range s.shapes {
+		if !slices.Contains(shapes, shape) {
+			shapes = append(shapes, shape)
+		}
+	}
+	return shapes
+}
+
+func (s *exporterSUT) Refusals() int {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	return s.refusals
+}
+
+func (s *exporterSUT) Waiting() int {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	return s.waiting
+}
+
+func (s *exporterSUT) Encodings() []string {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	var encodings []string
+	for encoding := range s.encodings {
+		encodings = append(encodings, encoding)
+	}
+	return encodings
+}
+
+// receive is one fake receiver: it waits while held, redirects or refuses
+// when told to, and otherwise records each record it got.
+func (s *exporterSUT) receive(receiver *fakeReceiver, w http.ResponseWriter, r *http.Request) {
+	defer GinkgoRecover()
+	s.lock.Lock()
+	held := s.held
+	s.waiting++
+	s.lock.Unlock()
+	if held != nil {
+		<-held
+	}
+	body := s.readBody(r)
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	s.waiting--
+	s.requests++
+	version, err := ring.ParseVersion(r.Header.Get(s.config.VersionHeader))
+	Expect(err).NotTo(HaveOccurred())
+	if receiver.redirectTo != "" {
+		s.redirects++
+		w.Header().Set("Location", receiver.redirectTo)
+		w.WriteHeader(http.StatusFound)
+		return
+	}
+	if receiver.refuses {
+		s.refusals++
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	for _, label := range s.labels(r.URL.Path, body) {
+		s.delivered = append(s.delivered, delivery{label: label, receiver: receiver.server.URL, version: version})
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func (s *exporterSUT) readBody(r *http.Request) []byte {
+	var reader io.Reader = r.Body
+	encoding := r.Header.Get("Content-Encoding")
+	if encoding == "gzip" {
+		unzipped, err := gzip.NewReader(r.Body)
+		Expect(err).NotTo(HaveOccurred())
+		reader = unzipped
+	}
+	s.lock.Lock()
+	s.encodings[encoding] = true
+	s.lock.Unlock()
+	body, err := io.ReadAll(reader)
+	Expect(err).NotTo(HaveOccurred())
+	return body
+}
+
+func (s *exporterSUT) labels(path string, body []byte) []string {
+	var labels []string
+	add := func(attributes pcommon.Map) {
+		label, _ := attributes.Get("label")
+		labels = append(labels, label.Str())
+	}
+	switch path {
+	case "/v1/traces":
+		traces, err := (&ptrace.ProtoUnmarshaler{}).UnmarshalTraces(body)
+		Expect(err).NotTo(HaveOccurred())
+		for _, resource := range traces.ResourceSpans().All() {
+			for _, scope := range resource.ScopeSpans().All() {
+				for _, span := range scope.Spans().All() {
+					add(span.Attributes())
+				}
+			}
+		}
+	case "/v1/metrics":
+		metrics, err := (&pmetric.ProtoUnmarshaler{}).UnmarshalMetrics(body)
+		Expect(err).NotTo(HaveOccurred())
+		for _, resource := range metrics.ResourceMetrics().All() {
+			for _, scope := range resource.ScopeMetrics().All() {
+				for _, metric := range scope.Metrics().All() {
+					s.shapes = append(s.shapes, shapeOf(metric, add))
+				}
+			}
+		}
+	case "/v1/logs":
+		logs, err := (&plog.ProtoUnmarshaler{}).UnmarshalLogs(body)
+		Expect(err).NotTo(HaveOccurred())
+		for _, resource := range logs.ResourceLogs().All() {
+			for _, scope := range resource.ScopeLogs().All() {
+				for _, record := range scope.LogRecords().All() {
+					add(record.Attributes())
+				}
+			}
+		}
+	default:
+		Fail("unexpected path " + path)
+	}
+	return labels
+}
+
+// shapeOf names a metric's kind and settings, and hands each of its data
+// points' attributes to add.
+func shapeOf(metric pmetric.Metric, add func(pcommon.Map)) string {
+	switch metric.Type() {
+	case pmetric.MetricTypeSum:
+		for _, point := range metric.Sum().DataPoints().All() {
+			add(point.Attributes())
+		}
+		shape := "sum " + strings.ToLower(metric.Sum().AggregationTemporality().String())
+		if metric.Sum().IsMonotonic() {
+			shape += " monotonic"
+		}
+		return shape
+	case pmetric.MetricTypeHistogram:
+		for _, point := range metric.Histogram().DataPoints().All() {
+			add(point.Attributes())
+		}
+		return "histogram " + strings.ToLower(metric.Histogram().AggregationTemporality().String())
+	case pmetric.MetricTypeExponentialHistogram:
+		for _, point := range metric.ExponentialHistogram().DataPoints().All() {
+			add(point.Attributes())
+		}
+		return "exponential histogram " + strings.ToLower(metric.ExponentialHistogram().AggregationTemporality().String())
+	case pmetric.MetricTypeSummary:
+		for _, point := range metric.Summary().DataPoints().All() {
+			add(point.Attributes())
+		}
+		return "summary"
+	default:
+		for _, point := range metric.Gauge().DataPoints().All() {
+			add(point.Attributes())
+		}
+		return "gauge"
+	}
+}
+
+// host is the Collector host the exporter starts in: it holds the
+// extensions.
+type host struct {
+	extensions map[component.ID]component.Component
+}
+
+func hostWith(extensions map[component.ID]component.Component) component.Host {
+	return host{extensions: extensions}
+}
+
+func (h host) GetExtensions() map[component.ID]component.Component { return h.extensions }
+
+type notAStorage struct{}
+
+func (notAStorage) Start(context.Context, component.Host) error { return nil }
+func (notAStorage) Shutdown(context.Context) error              { return nil }
+
+// brokenStorage fails to open, read or write, as failOn says, or reads
+// value for every key.
+type brokenStorage struct {
+	notAStorage
+	failOn string
+	value  string
+}
+
+func (b brokenStorage) GetClient(context.Context, component.Kind, component.ID, string) (storage.Client, error) {
+	if b.failOn == "open" {
+		return nil, errBrokenStorage
+	}
+	return b, nil
+}
+
+func (b brokenStorage) Get(context.Context, string) ([]byte, error) {
+	if b.failOn == "read" {
+		return nil, errBrokenStorage
+	}
+	return []byte(b.value), nil
+}
+
+func (b brokenStorage) Set(context.Context, string, []byte) error {
+	if b.failOn == "write" {
+		return errBrokenStorage
+	}
+	return nil
+}
+
+func (brokenStorage) Delete(context.Context, string) error               { return nil }
+func (brokenStorage) Batch(context.Context, ...*storage.Operation) error { return nil }
+func (brokenStorage) Close(context.Context) error                        { return nil }
+
+// memoryStorage stands in for file_storage: like it, it gives each name a
+// client of its own, and keeps what was written across restarts.
+type memoryStorage struct {
+	lock    sync.Mutex
+	clients map[string]*memoryClient
+}
+
+func newMemoryStorage() *memoryStorage { return &memoryStorage{clients: map[string]*memoryClient{}} }
+
+func (*memoryStorage) Start(context.Context, component.Host) error { return nil }
+func (*memoryStorage) Shutdown(context.Context) error              { return nil }
+
+func (m *memoryStorage) GetClient(_ context.Context, kind component.Kind, id component.ID, name string) (storage.Client, error) {
+	m.lock.Lock()
+	defer m.lock.Unlock()
+	key := kind.String() + "/" + id.String() + "/" + name
+	client, ok := m.clients[key]
+	if !ok {
+		client = &memoryClient{values: map[string][]byte{}}
+		m.clients[key] = client
+	}
+	return client, nil
+}
+
+type memoryClient struct {
+	lock   sync.Mutex
+	values map[string][]byte
+	closes int
+}
+
+func (m *memoryStorage) closedMoreThanOnce() []string {
+	m.lock.Lock()
+	defer m.lock.Unlock()
+	var names []string
+	for name, client := range m.clients {
+		client.lock.Lock()
+		if client.closes > 1 {
+			names = append(names, name)
+		}
+		client.lock.Unlock()
+	}
+	return names
+}
+
+func (m *memoryClient) Get(_ context.Context, key string) ([]byte, error) {
+	m.lock.Lock()
+	defer m.lock.Unlock()
+	return m.values[key], nil
+}
+
+func (m *memoryClient) Set(_ context.Context, key string, value []byte) error {
+	m.lock.Lock()
+	defer m.lock.Unlock()
+	m.values[key] = value
+	return nil
+}
+
+func (m *memoryClient) Delete(_ context.Context, key string) error {
+	m.lock.Lock()
+	defer m.lock.Unlock()
+	delete(m.values, key)
+	return nil
+}
+
+func (m *memoryClient) Batch(_ context.Context, operations ...*storage.Operation) error {
+	m.lock.Lock()
+	defer m.lock.Unlock()
+	for _, operation := range operations {
+		switch operation.Type {
+		case storage.Get:
+			operation.Value = m.values[operation.Key]
+		case storage.Set:
+			m.values[operation.Key] = operation.Value
+		case storage.Delete:
+			delete(m.values, operation.Key)
+		}
+	}
+	return nil
+}
+
+func (m *memoryClient) Close(context.Context) error {
+	m.lock.Lock()
+	defer m.lock.Unlock()
+	m.closes++
+	return nil
+}

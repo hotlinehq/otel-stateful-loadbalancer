@@ -29,7 +29,7 @@ The OpenTelemetry Collector's `loadbalancing` exporter routes by key, but when t
 2. Never two owners for one routing key.
 3. Ring changes are automatic.
 4. OTLP over HTTP on every hop. No protocol of our own on the data path, only one extra header.
-5. Generic names: nothing in the component, its config or its headers is tied to one product. The header is `ring-version` by default and its name is configurable.
+5. Generic names: nothing in the component, its config or its headers is tied to one product. The header is `x-ring-version` by default and its name is configurable.
 6. A request without the header is accepted. That is the case of a single receiver with no balancer in front. With several receivers all traffic must go through the senders; the operator documentation must say so. A receiver setting to require the header can come later.
 
 ## Picture
@@ -40,7 +40,7 @@ Clients (send OTLP, keep their own retry queue)
    ▼
 Senders (StatefulSet, each with a disk queue)
    ring N built from the stored list
-   every request carries "ring-version: N"
+   every request carries "x-ring-version: N"
    │
    │ each routing key to its one owner
    ▼
@@ -48,7 +48,7 @@ Receivers (StatefulSet), plain HTTP only
    refuse versions below their floor
    save, then answer 200
    ▲
-   │ fence calls: empty request, "ring-version: 9", answered 200
+   │ fence calls: empty request, "x-ring-version: 9", answered 200
    │
 Proposer (one sender, holds a Lease)
 
@@ -73,9 +73,9 @@ Store (Kubernetes adapter: ConfigMap + Leases)
 ## Changing the ring, for example 8 to 9
 
 1. **Propose.** The proposer sees that the wanted number of receivers changed. For a scale-up it waits until the new receivers are ready. It writes `next = 9` with the new list.
-2. **Fence.** The proposer sends every receiver in ring 8 a fence call with `ring-version: 9`. Each raises its floor to 9 and only then answers 200. A receiver that is being removed fences, finishes its work and exits. The proposer retries a fence call until it is answered.
+2. **Fence.** The proposer sends every receiver in ring 8 a fence call with `x-ring-version: 9`. Each raises its floor to 9 and only then answers 200. A receiver that is being removed fences, finishes its work and exits. The proposer retries a fence call until it is answered.
 3. **Commit.** When every receiver of ring 8 has answered, or is really gone, the proposer writes `current = 9`.
-4. **Switch.** Each sender sees `current = 9`, builds ring 9 from the stored list and sends with `ring-version: 9`. Senders need no pause and no vote: until they switch they only get 503 and retry.
+4. **Switch.** Each sender sees `current = 9`, builds ring 9 from the stored list and sends with `x-ring-version: 9`. Senders need no pause and no vote: until they switch they only get 503 and retry.
 
 One change at a time. A change is never rolled back, only followed by the next one. Every store write is a compare-and-swap (a write that fails if someone changed the value in between), so two proposers cannot both win.
 

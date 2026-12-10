@@ -27,7 +27,7 @@ _Avoid_: leader, coordinator, controller
 ## Routing
 
 **Routing key**:
-The attributes that decide the owner, for example integration, domain and route.
+The names whose values decide the owner, for example `[service.instance.id, domain, route]`: attributes of the resource, the scope or the record, or a record's own field such as `trace_id`. Set as `routing_key`; it has no default.
 _Avoid_: hash key, partition key, shard key
 
 **Ring**:
@@ -39,7 +39,7 @@ One of the places a receiver takes on the ring. A key belongs to the first point
 _Avoid_: virtual node, token, slot
 
 **Ring version**:
-A number that names one ring and only goes up, stored with the ring's list of receivers, for example `8 = [r-0, r-1, r-2]`. Senders send it in the `ring-version` header.
+A number that names one ring and only goes up, stored with the ring's list of receivers, for example `8 = [r-0, r-1, r-2]`. Senders send it in the `x-ring-version` header.
 _Avoid_: epoch, generation, term, revision (a revision is the store's own number for each write)
 
 **Current**:
@@ -97,6 +97,14 @@ _Avoid_: down, dead, unhealthy, removed
 **Store**:
 The one agreed place for the ring versions and their lists of receivers. Only the proposer writes it, senders read it, receivers never touch it. In Kubernetes: a ConfigMap and Leases.
 _Avoid_: database, registry, config
+
+**Receiver source**:
+Where the exporter learns which receivers exist: `static` (a fixed list), `kubernetes` (the pods of a service), later `dns`. Set under `receivers`.
+_Avoid_: resolver (upstream's word, kept out so it is not mistaken for DNS), discovery
+
+**In-memory store**:
+The store kept inside one sender, `store.in_memory`, for a single sender only. Its version is kept in the disk queue's storage, so a restart never goes below the receivers' floors.
+_Avoid_: none, local store
 
 **Adapter**:
 The piece that talks to one kind of store (in memory for tests, Kubernetes first). The core reaches every store only through it.

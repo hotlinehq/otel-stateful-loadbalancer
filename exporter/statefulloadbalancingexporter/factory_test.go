@@ -1,68 +1,144 @@
 package statefulloadbalancingexporter_test
 
 import (
-	"context"
-
 	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/component/componenttest"
+	"go.opentelemetry.io/collector/config/configcompression"
+	"go.opentelemetry.io/collector/config/configstorage"
+	"go.opentelemetry.io/collector/confmap"
 	"go.opentelemetry.io/collector/exporter"
-	"go.opentelemetry.io/collector/exporter/exportertest"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
 
-// Until step 3 of docs/work-plan.md the exporter only exists, so that the
-// Collector builder and the image have a real component to build. A
-// Collector configured to use it must refuse to start, never drop data.
-var _ = Describe("The exporter before it is built", func() {
-	var sut factorySUT
-	BeforeEach(func() { sut = forFactory() })
+// The exporter's settings (docs/decisions/exporter.md, decisions 6 to 12):
+// one component, a small set, with what matters stated rather than
+// defaulted.
+var _ = Describe("The exporter's settings", func() {
+	var sut configSUT
+	BeforeEach(func() { sut = forConfig() })
 
 	It("is named stateful_loadbalancing in Collector config", func() {
 		Expect(sut.TypeInConfig()).To(Equal("stateful_loadbalancing"))
 	})
 
 	It("has a default config that passes the Collector's checks", func() {
-		Expect(sut.CheckDefaultConfig()).To(Succeed())
+		Expect(componenttest.CheckConfigStruct(sut.Default())).To(Succeed())
 	})
 
-	It("refuses to start for traces", func() {
-		Expect(sut.StartForTraces()).To(MatchError(statefulloadbalancingexporter.ErrNotBuiltYet))
+	It("names the header x-ring-version, waits 5 seconds and compresses with gzip by default", func() {
+		Expect(sut.Default().VersionHeader).To(Equal("x-ring-version"))
+		Expect(sut.Default().Timeout.Seconds()).To(Equal(5.0))
+		Expect(sut.Default().Compression).To(Equal(configcompression.TypeGzip))
 	})
 
-	It("refuses to start for logs", func() {
-		Expect(sut.StartForLogs()).To(MatchError(statefulloadbalancingexporter.ErrNotBuiltYet))
+	It("reads the YAML of the README", func() {
+		config := sut.FromYAML(map[string]any{
+			"protocol":    "http",
+			"receivers":   map[string]any{"static": []any{"http://a:4318", "http://b:4318"}},
+			"store":       map[string]any{"in_memory": map[string]any{}},
+			"routing_key": []any{"service.instance.id", "domain", "route"},
+			"queue":       map[string]any{"storage": "file_storage"},
+		})
+		Expect(config.Validate()).To(Succeed())
+		Expect(config.Receivers.Static).To(Equal([]string{"http://a:4318", "http://b:4318"}))
+		Expect(config.RoutingKey).To(Equal([]string{"service.instance.id", "domain", "route"}))
+	})
+
+	It("accepts a config with every required setting", func() {
+		Expect(sut.Valid().Validate()).To(Succeed())
+	})
+
+	It("needs the protocol stated, and takes only http until grpc is built", func() {
+		config := sut.Valid()
+		config.Protocol = ""
+		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrProtocol))
+		config.Protocol = "grpc"
+		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrProtocol))
+	})
+
+	It("needs the receivers' addresses", func() {
+		config := sut.Valid()
+		config.Receivers.Static = nil
+		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrNoReceivers))
+	})
+
+	It("needs to know where the ring is kept", func() {
+		config := sut.Valid()
+		config.Store.InMemory = nil
+		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrNoStore))
+	})
+
+	It("needs a queue on disk, so a restart loses nothing", func() {
+		config := sut.Valid()
+		config.Queue.Storage = configstorage.ID{}
+		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrNoQueueStorage))
+	})
+
+	It("needs a routing key, with no default and no empty name", func() {
+		config := sut.Valid()
+		config.RoutingKey = nil
+		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrRoutingKey))
+		config.RoutingKey = []string{"route", ""}
+		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrRoutingKey))
+	})
+
+	It("refuses a version header name without x- or that HTTP does not allow", func() {
+		config := sut.Valid()
+		for _, name := range []string{"", "ring-version", "x-ring version"} {
+			config.VersionHeader = name
+			Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrVersionHeader), name)
+		}
+		config.VersionHeader = "x-ring"
+		Expect(config.Validate()).To(Succeed())
+	})
+
+	It("compresses with gzip or not at all", func() {
+		config := sut.Valid()
+		config.Compression = configcompression.Type("none")
+		Expect(config.Validate()).To(Succeed())
+		config.Compression = configcompression.TypeZstd
+		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrCompression))
+	})
+
+	It("needs a timeout above zero", func() {
+		config := sut.Valid()
+		config.Timeout = 0
+		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrTimeout))
 	})
 })
 
-type factorySUT struct {
+type configSUT struct {
 	factory exporter.Factory
 }
 
-func forFactory() factorySUT {
-	return factorySUT{factory: statefulloadbalancingexporter.NewFactory()}
+func forConfig() configSUT {
+	return configSUT{factory: statefulloadbalancingexporter.NewFactory()}
 }
 
-func (s factorySUT) TypeInConfig() string {
-	return s.factory.Type().String()
+func (s configSUT) TypeInConfig() string { return s.factory.Type().String() }
+
+func (s configSUT) Default() *statefulloadbalancingexporter.Config {
+	return s.factory.CreateDefaultConfig().(*statefulloadbalancingexporter.Config)
 }
 
-func (s factorySUT) CheckDefaultConfig() error {
-	return componenttest.CheckConfigStruct(s.factory.CreateDefaultConfig())
+// FromYAML reads settings as the Collector reads its YAML file, over the
+// defaults.
+func (s configSUT) FromYAML(settings map[string]any) *statefulloadbalancingexporter.Config {
+	config := s.Default()
+	Expect(confmap.NewFromStringMap(settings).Unmarshal(config)).WithOffset(1).To(Succeed())
+	return config
 }
 
-func (s factorySUT) StartForTraces() error {
-	_, err := s.factory.CreateTraces(context.Background(), s.settings(), s.factory.CreateDefaultConfig())
-	return err
-}
-
-func (s factorySUT) StartForLogs() error {
-	_, err := s.factory.CreateLogs(context.Background(), s.settings(), s.factory.CreateDefaultConfig())
-	return err
-}
-
-func (s factorySUT) settings() exporter.Settings {
-	return exportertest.NewNopSettings(component.MustNewType("stateful_loadbalancing"))
+// Valid is the default config plus every required setting.
+func (s configSUT) Valid() *statefulloadbalancingexporter.Config {
+	config := s.Default()
+	config.Protocol = "http"
+	config.Receivers.Static = []string{"http://a:4318"}
+	config.Store.InMemory = &statefulloadbalancingexporter.InMemoryConfig{}
+	config.RoutingKey = []string{"route"}
+	config.Queue.Storage = configstorage.ID(component.MustNewID("file_storage"))
+	return config
 }

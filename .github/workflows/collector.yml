@@ -26,18 +26,21 @@ jobs:
           cache-dependency-path: '**/go.sum'
       - name: build the outside Collector
         run: make ocb-check
-      # Until step 3 the exporter refuses to start, so a Collector that
-      # uses it must stop with that error and no other.
-      - name: a config that uses the exporter reaches it
+      # The Collector reads the exporter's settings: a full config is
+      # accepted, and one without a store is refused with the exporter's
+      # own error.
+      - name: a config that uses the exporter is checked by it
         run: |
           set -u
           printf '%s\n' 'receivers: {otlp: {protocols: {http: {}}}}' \
-            'exporters: {stateful_loadbalancing: {}}' \
+            'exporters: {stateful_loadbalancing: {protocol: http, receivers: {static: ["http://receiver-0:4318"]}, store: {in_memory: {}}, routing_key: [route], queue: {storage: file_storage}}}' \
             'service: {pipelines: {traces: {receivers: [otlp], exporters: [stateful_loadbalancing]}}}' > check.yaml
+          distro/_build/ocb-check/otelcol-ocb-check validate --config check.yaml
+          sed -i 's/store: {in_memory: {}}, //' check.yaml
           if out=$(distro/_build/ocb-check/otelcol-ocb-check validate --config check.yaml 2>&1); then
-            echo "the Collector accepted an exporter that is not built yet"; exit 1
+            echo "the Collector accepted an exporter without a store"; exit 1
           fi
-          echo "$out" | grep -q 'stateful_loadbalancing exporter is not built yet' || { echo "$out"; exit 1; }
+          echo "$out" | grep -q 'store: in_memory is required' || { echo "$out"; exit 1; }
   manifest:
     runs-on: ubuntu-24.04
     steps:

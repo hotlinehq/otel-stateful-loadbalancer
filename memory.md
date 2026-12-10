@@ -16,9 +16,10 @@ Decisions already made, so a new session does not dig through old threads and pu
 
 - Scaffold: modules, guardrails taken from Hotline, the outside build check, the image (Peter, 2026-12-09): [docs/decisions/scaffold.md](docs/decisions/scaffold.md).
 - Store: where the change rules live, compare-and-swap by versions, fences, the ring's parity with upstream: [docs/decisions/store.md](docs/decisions/store.md).
-- Protocol: OTLP over HTTP first, gRPC later: [docs/decisions/protocol.md](docs/decisions/protocol.md).
+- Protocol: `protocol` required, `grpc` or `http`; gRPC comes after the one-component rework: exporter decision 10.
+- Exporter: one component for every signal, its settings (`protocol`, `receivers`, `store`, `routing_key` list, disk queue) and how it builds keys: [docs/decisions/exporter.md](docs/decisions/exporter.md).
 
 ## Status
 
-- Built: the scaffold; step 1, the hash ring, the store's state and change rules, and the in-memory adapter. The exporter is a placeholder that refuses to start.
-- Next: work plan step 2, the receiver guard. Open: cap the version a request may raise the floor to (code review of the scaffold).
+- Built: the scaffold; step 1 (ring, store rules, in-memory store); step 2 (receiver guard, `ring_guard`); step 3 (the exporter: one component, `static` receivers, `in_memory` store; traces, metrics, logs; HTTP).
+- Next, one pull request each: gRPC; profiles; `store/storetest` and the Kubernetes store and receivers; the proposer; `dns` receivers. Open: cap the version a request may raise the floor to (code review of the scaffold).
