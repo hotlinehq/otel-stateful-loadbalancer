@@ -58,9 +58,9 @@ Broken on purpose: all must fail on `OneWriter`.
 | A live receiver is reported as gone, so the commit does not wait | `break-falseGone.cfg` | Fails after 8 steps |
 | A sender puts the newest version on a request routed with an older ring | `break-mixedHeader.cfg` | Fails after 14 steps |
 | A proposer writes the store without checking the versions it read (two proposers) | `break-blindWrite.cfg` | Running |
-| A started receiver opens on any start token, even an old one (one proposer, two restarts) | `break-closedStart.cfg` | Running |
+| A started receiver opens on any start token, even an old one (one proposer, two restarts) | `break-closedStart.cfg` | Fails after 19 steps |
 
-The two-proposer broken checks use `CONSTRAINT SmallNet` (at most one message of each kind in flight) so they finish in minutes; a found failure is real either way. The real algorithm is never checked with it.
+`break-blindWrite.cfg` uses `CONSTRAINT SmallNet` (at most one message of each kind in flight) and `break-closedStart.cfg` uses `SmallNetTwoFenceCalls` (room for two fence calls), so they finish in minutes; a found failure is real either way. The real algorithm is never checked with a limit. A limit can also hide a failure: under `SmallNet`, `break-closedStart.cfg` searched all 214 million states and found nothing, because its failure needs two fence calls on the wire at once. A broken check that finds nothing under a limit proves nothing.
 
 ## Run it
 

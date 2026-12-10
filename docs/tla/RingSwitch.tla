@@ -478,10 +478,17 @@ Fairness ==
 \* The whole model: start in Init, then take Next steps, fairly.
 Spec == Init /\ [][Next]_vars /\ Fairness
 
-\* A limit on the network, used only by the broken-on-purpose checks with two
-\* proposers, so the checker finds their failure in minutes, not hours. It
-\* hides some orders of steps, so the real algorithm is never checked with it.
+\* A limit on the network, used only by broken-on-purpose checks, so the
+\* checker finds their failure in minutes, not hours. It hides some orders of
+\* steps, so the real algorithm is never checked with it. A broken check must
+\* still leave room for the steps its failure needs: one that finds nothing
+\* under a limit proves nothing.
 SmallNet == Cardinality(msgs) <= 1 /\ Cardinality(fmsgs) <= 1 /\ Cardinality(freps) <= 1
+
+\* SmallNet with room for two fence calls at once. "closedStart" needs it: its
+\* failure has an old call that opens a receiver still on the wire while the
+\* proposer fences another receiver for the next ring.
+SmallNetTwoFenceCalls == Cardinality(msgs) <= 1 /\ Cardinality(fmsgs) <= 2 /\ Cardinality(freps) <= 1
 
 (*****************************************************************************)
 (* PART 3: THE RULES                                                         *)
