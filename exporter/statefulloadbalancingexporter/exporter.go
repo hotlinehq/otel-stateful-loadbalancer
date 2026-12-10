@@ -163,15 +163,15 @@ func (e *ringExporter) open(ctx, run context.Context, host component.Host) (ring
 		where = newKubernetesReceivers(pods, e.config, namespace)
 	}
 	if settings := e.config.Receivers.DNS; settings != nil {
-		listed := dns.New(net.DefaultResolver, settings.Hostname, settings.Port, settings.Timeout)
+		byName := dns.NewReceivers(net.DefaultResolver, settings.Hostname, settings.Port, settings.Timeout)
 		e.running.Add(1)
 		// uncaught: it only looks the name up and keeps the list, as the
 		// send path's own lookups run with no catcher.
 		go func() {
 			defer e.running.Done()
-			listed.Follow(run, settings.Interval, e.settings.Logger)
+			byName.Follow(run, settings.Interval, e.settings.Logger)
 		}()
-		where = dnsReceivers{Receivers: listed, scheme: schemeOf(e.config)}
+		where = dnsReceivers{Receivers: byName, scheme: schemeOf(e.config)}
 	}
 	if e.config.Store.Kubernetes != nil {
 		if e.config.Store.Kubernetes.Namespace != "" {
