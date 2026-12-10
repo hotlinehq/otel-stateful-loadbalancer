@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"time"
 )
 
 // addressResolver is the one call address lookups make. *net.Resolver has
@@ -14,9 +15,12 @@ type addressResolver interface {
 }
 
 // Addresses looks up the addresses hostname resolves to, each named
-// host:port with this port, as Go joins them ([::1]:4318 for IPv6).
-func Addresses(r addressResolver, hostname string, port uint16) Lookup {
+// host:port with this port, as Go joins them ([::1]:4318 for IPv6). A
+// lookup is given up after timeout.
+func Addresses(r addressResolver, hostname string, port uint16, timeout time.Duration) Lookup {
 	return func(ctx context.Context) ([]string, error) {
+		ctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
 		// IPv4 and IPv6 are looked up apart: asked for both at once, Go
 		// gives the addresses of one kind when the other's query fails,
 		// and its receivers would look gone while they run (code review).

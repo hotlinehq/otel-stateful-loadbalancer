@@ -21,28 +21,48 @@ var _ = Describe("DNS SRV service discovery", func() {
 	BeforeEach(func() { sut = forServiceName("_otlp._tcp.receivers.example") })
 
 	It("wants each target and its port, in lower case and in order, and skips a target of a single dot", func() {
-		sut.Lists("Receiver-1.Example.:4318", "receiver-0.example.:4319", ".:4318")
+		sut.Lists(record("Receiver-1.Example.", 4318), record("receiver-0.example.", 4319), record(".", 4318))
 		sut.Follow()
 		Eventually(sut.Wanted).Should(Equal([]string{"receiver-0.example:4319", "receiver-1.example:4318"}))
 		Expect(sut.AskedFor()).To(Equal("_otlp._tcp.receivers.example"))
 	})
 
 	It("calls a target gone once the records no longer list it", func() {
-		sut.Lists("receiver-0.example.:4318", "receiver-1.example.:4318")
+		sut.Lists(record("receiver-0.example.", 4318), record("receiver-1.example.", 4318))
 		sut.Follow()
 		Eventually(sut.Wanted).Should(HaveLen(2))
-		sut.Lists("receiver-0.example.:4318")
+		sut.Lists(record("receiver-0.example.", 4318))
 		Eventually(func() []string { return sut.Gone("receiver-0.example:4318", "receiver-1.example:4318") }).Should(Equal([]string{"receiver-1.example:4318"}))
 	})
 
 	It("keeps the last good list when a lookup fails, or lists no usable target", func() {
-		sut.Lists("receiver-0.example.:4318")
+		sut.Lists(record("receiver-0.example.", 4318))
 		sut.Follow()
 		Eventually(sut.Wanted).Should(HaveLen(1))
 		sut.FailsWith(errDNSDown)
 		Eventually(sut.Failures).Should(ContainElement(errDNSDown.Error()))
-		sut.Lists(".:4318")
+		sut.Lists(record(".", 4318))
 		Eventually(sut.Failures).Should(ContainElement("the lookup found no receiver"))
+		Expect(sut.Wanted()).To(Equal([]string{"receiver-0.example:4318"}))
+	})
+
+	It("keeps the last good list when the records list a target the sender would refuse, as the ring would wait for it forever", func() {
+		sut.Lists(record("receiver-0.example.", 4318))
+		sut.Follow()
+		Eventually(sut.Wanted).Should(HaveLen(1))
+		sut.Lists(record("receiver-0.example.", 4318), record("receiver_1.example.", 4318))
+		Eventually(sut.Failures).Should(ContainElement(ContainSubstring(`"receiver_1.example:4318"`)))
+		sut.Lists(record("receiver-0.example.", 4318), record("receiver-1.example.", 0))
+		Eventually(sut.Failures).Should(ContainElement(ContainSubstring(`"receiver-1.example:0"`)))
+		Expect(sut.Wanted()).To(Equal([]string{"receiver-0.example:4318"}))
+	})
+
+	It("gives up a lookup that takes longer than the timeout, keeping the last good list", func() {
+		sut.Lists(record("receiver-0.example.", 4318))
+		sut.Follow()
+		Eventually(sut.Wanted).Should(HaveLen(1))
+		sut.NeverAnswers()
+		Eventually(sut.Failures).Should(ContainElement(context.DeadlineExceeded.Error()))
 		Expect(sut.Wanted()).To(Equal([]string{"receiver-0.example:4318"}))
 	})
 })
@@ -76,24 +96,20 @@ type srvSUT struct {
 
 func forServiceName(name string) *srvSUT {
 	resolver := &fakeServiceResolver{}
-	return &srvSUT{followedSUT: forLookup(discovery.ServiceRecords(resolver, name)), resolver: resolver}
+	return &srvSUT{followedSUT: forLookup(discovery.ServiceRecords(resolver, name, lookupTimeout)), resolver: resolver}
 }
 
-// Lists makes the name's records list these targets, each written
-// target:port as a DNS answer writes them, with the dot at the end.
-func (s *srvSUT) Lists(targets ...string) {
-	records := make([]*net.SRV, 0, len(targets))
-	for _, target := range targets {
-		host, port, err := net.SplitHostPort(target)
-		Expect(err).WithOffset(1).NotTo(HaveOccurred())
-		number, err := net.LookupPort("tcp", port)
-		Expect(err).WithOffset(1).NotTo(HaveOccurred())
-		records = append(records, &net.SRV{Target: host, Port: uint16(number)})
-	}
-	s.resolver.set(records, nil)
-}
+// record is one SRV record, its target written as a DNS answer writes
+// it, with the dot at the end.
+func record(target string, port uint16) *net.SRV { return &net.SRV{Target: target, Port: port} }
 
-func (s *srvSUT) FailsWith(err error) { s.resolver.set(nil, err) }
+// Lists makes the name's lookups answer with these records.
+func (s *srvSUT) Lists(records ...*net.SRV) { s.resolver.set(records, nil, false) }
+
+func (s *srvSUT) FailsWith(err error) { s.resolver.set(nil, err, false) }
+
+// NeverAnswers makes each lookup wait until it is given up.
+func (s *srvSUT) NeverAnswers() { s.resolver.set(nil, nil, true) }
 
 func (s *srvSUT) AskedFor() string { return s.resolver.asked() }
 
@@ -102,13 +118,14 @@ type fakeServiceResolver struct {
 	lock    sync.Mutex
 	records []*net.SRV
 	err     error
+	hangs   bool
 	name    string
 }
 
-func (f *fakeServiceResolver) set(records []*net.SRV, err error) {
+func (f *fakeServiceResolver) set(records []*net.SRV, err error, hangs bool) {
 	f.lock.Lock()
 	defer f.lock.Unlock()
-	f.records, f.err = records, err
+	f.records, f.err, f.hangs = records, err, hangs
 }
 
 func (f *fakeServiceResolver) asked() string {
@@ -117,11 +134,16 @@ func (f *fakeServiceResolver) asked() string {
 	return f.name
 }
 
-func (f *fakeServiceResolver) LookupSRV(_ context.Context, service, proto, name string) (string, []*net.SRV, error) {
+func (f *fakeServiceResolver) LookupSRV(ctx context.Context, service, proto, name string) (string, []*net.SRV, error) {
 	Expect(service).To(BeEmpty())
 	Expect(proto).To(BeEmpty())
 	f.lock.Lock()
-	defer f.lock.Unlock()
 	f.name = name
-	return name, f.records, f.err
+	records, err, hangs := f.records, f.err, f.hangs
+	f.lock.Unlock()
+	if hangs {
+		<-ctx.Done()
+		return "", nil, ctx.Err()
+	}
+	return name, records, err
 }

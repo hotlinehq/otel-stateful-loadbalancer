@@ -12,8 +12,12 @@ import (
 	. "github.com/onsi/gomega"
 )
 
+// lookupTimeout gives up each DNS lookup of these tests after 20
+// milliseconds.
+const lookupTimeout = 20 * time.Millisecond
+
 // followedSUT is the part every kind of discovery shares: one lookup,
-// followed every 5 milliseconds, each given up after 20 milliseconds.
+// followed every 5 milliseconds.
 // Each kind's SUT embeds it and adds the fake its lookup reads.
 type followedSUT struct {
 	receivers *discovery.Receivers
@@ -25,7 +29,7 @@ type followedSUT struct {
 
 func forLookup(lookup discovery.Lookup) *followedSUT {
 	core, logs := observer.New(zap.InfoLevel)
-	return &followedSUT{receivers: discovery.New(lookup, 20*time.Millisecond), logs: logs, logger: zap.New(core)}
+	return &followedSUT{receivers: discovery.New(lookup, 5*time.Millisecond), logs: logs, logger: zap.New(core)}
 }
 
 func (s *followedSUT) Wanted() []string { return s.receivers.Wanted() }
@@ -43,7 +47,7 @@ func (s *followedSUT) Follow() {
 	s.stop, s.done = stop, make(chan struct{})
 	go func() {
 		defer close(s.done)
-		s.receivers.Follow(run, 5*time.Millisecond, s.logger)
+		s.receivers.Follow(run, s.logger)
 	}()
 	DeferCleanup(s.StopFollowing)
 }

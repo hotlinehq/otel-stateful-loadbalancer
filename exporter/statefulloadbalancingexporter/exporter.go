@@ -8,7 +8,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter/internal/discovery"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/proposer"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store"
@@ -161,16 +160,15 @@ func (e *ringExporter) open(ctx, run context.Context, host component.Host) (ring
 		}
 		where = newKubernetesReceivers(pods, e.config, namespace)
 	}
-	if lookup, ok := lookupOf(e.config); ok {
-		found := discovery.New(lookup.find, lookup.timeout)
+	if found, ok := foundReceiversOf(e.config); ok {
 		e.running.Add(1)
 		// uncaught: it only looks the receivers up and keeps the list, as
 		// the send path's own lookups run with no catcher.
 		go func() {
 			defer e.running.Done()
-			found.Follow(run, lookup.interval, e.settings.Logger)
+			found.Follow(run, e.settings.Logger)
 		}()
-		where = foundReceivers{Receivers: found, addressOf: lookup.addressOf}
+		where = found
 	}
 	if e.config.Store.Kubernetes != nil {
 		if e.config.Store.Kubernetes.Namespace != "" {

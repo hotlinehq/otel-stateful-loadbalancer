@@ -2,10 +2,18 @@ package discovery
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"strconv"
 	"strings"
+	"time"
 )
+
+// errUnlistableTarget refuses records that list a target the sender
+// would refuse to reach, such as a name with an underscore or port 0: the
+// ring would wait for it forever (code review).
+var errUnlistableTarget = errors.New("the records list a target that is not a host name and a port above zero")
 
 // serviceResolver is the one call SRV lookups make. *net.Resolver has it.
 type serviceResolver interface {
@@ -15,9 +23,13 @@ type serviceResolver interface {
 // ServiceRecords looks up the SRV records of name, such as
 // _otlp._tcp.receivers.internal. Each target is named by its host name and
 // port, so a receiver that restarts at a new IP keeps its keys (Peter,
-// 2026-12-10, Q10).
-func ServiceRecords(r serviceResolver, name string) Lookup {
+// 2026-12-10, Q10). A lookup is given up after timeout; one that lists a
+// target IsServiceTarget refuses fails whole, and the last good list
+// stays.
+func ServiceRecords(r serviceResolver, name string, timeout time.Duration) Lookup {
 	return func(ctx context.Context) ([]string, error) {
+		ctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
 		_, records, err := r.LookupSRV(ctx, "", "", name)
 		if err != nil {
 			return nil, err
@@ -29,7 +41,11 @@ func ServiceRecords(r serviceResolver, name string) Lookup {
 			if host == "" {
 				continue
 			}
-			listed = append(listed, net.JoinHostPort(host, strconv.Itoa(int(record.Port))))
+			target := net.JoinHostPort(host, strconv.Itoa(int(record.Port)))
+			if !IsServiceTarget(target) {
+				return nil, fmt.Errorf("%w: %q", errUnlistableTarget, target)
+			}
+			listed = append(listed, target)
 		}
 		return listed, nil
 	}

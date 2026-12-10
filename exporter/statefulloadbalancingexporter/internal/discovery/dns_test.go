@@ -139,7 +139,7 @@ type dnsSUT struct {
 func forName(hostname string) *dnsSUT {
 	resolver := &fakeResolver{}
 	return &dnsSUT{
-		followedSUT: forLookup(discovery.Addresses(resolver, hostname, 4318)),
+		followedSUT: forLookup(discovery.Addresses(resolver, hostname, 4318, lookupTimeout)),
 		resolver:    resolver,
 	}
 }

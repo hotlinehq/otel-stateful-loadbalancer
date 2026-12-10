@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -26,7 +27,7 @@ var (
 // address; one it cannot refuses the whole file.
 func File(path string, usable func(address string) bool) Lookup {
 	return func(context.Context) ([]string, error) {
-		content, err := os.ReadFile(path)
+		content, err := os.ReadFile(filepath.Clean(path))
 		if err != nil {
 			return nil, err
 		}

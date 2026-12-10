@@ -27,25 +27,23 @@ type Lookup func(ctx context.Context) ([]string, error)
 
 // Receivers are the names of the last good lookup.
 type Receivers struct {
-	lookup  Lookup
-	timeout time.Duration
+	lookup   Lookup
+	interval time.Duration
 
 	lock sync.RWMutex
 	// listed is the last good lookup, in order; empty before the first.
 	listed []string
 }
 
-// New gives the receivers lookup finds. Each lookup is given up after
-// timeout. Nothing is listed until the first good lookup.
-func New(lookup Lookup, timeout time.Duration) *Receivers {
-	return &Receivers{lookup: lookup, timeout: timeout}
+// New gives the receivers lookup finds, looked up every interval once
+// Follow runs. Nothing is listed until the first good lookup.
+func New(lookup Lookup, interval time.Duration) *Receivers {
+	return &Receivers{lookup: lookup, interval: interval}
 }
 
 // lookUp runs the lookup once. A good lookup becomes the list; on an
 // error, or no receiver, the last good list stays.
 func (r *Receivers) lookUp(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, r.timeout)
-	defer cancel()
 	listed, err := r.lookup(ctx)
 	if err != nil {
 		return err
@@ -63,8 +61,8 @@ func (r *Receivers) lookUp(ctx context.Context) error {
 
 // Follow looks up now and then every interval, until ctx ends. A failed
 // lookup is logged; the next one tries again.
-func (r *Receivers) Follow(ctx context.Context, interval time.Duration, logger *zap.Logger) {
-	ticker := time.NewTicker(interval)
+func (r *Receivers) Follow(ctx context.Context, logger *zap.Logger) {
+	ticker := time.NewTicker(r.interval)
 	defer ticker.Stop()
 	for {
 		if err := r.lookUp(ctx); err != nil && ctx.Err() == nil {
