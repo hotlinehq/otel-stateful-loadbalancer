@@ -21,5 +21,5 @@ Decisions already made, so a new session does not dig through old threads and pu
 
 ## Status
 
-- Built: the scaffold; step 1 (ring, store rules, in-memory store); step 2 (receiver guard, `ring_guard`); step 3 (the exporter: one component, `static` receivers, `in_memory` store; traces, metrics, logs; HTTP).
-- Next, one pull request each: gRPC; profiles; `store/storetest` and the Kubernetes store and receivers; the proposer; `dns` receivers. Open: cap the version a request may raise the floor to (code review of the scaffold).
+- Built: the scaffold; step 1 (ring, store rules, in-memory store); step 2 (receiver guard, `ring_guard`); step 3 (the exporter: one component, `static` receivers, `in_memory` store; traces, metrics, logs; HTTP and gRPC, `ring_guard` on both).
+- Next, one pull request each: profiles; `store/storetest` and the Kubernetes store and receivers; the proposer; `dns` receivers. Open: cap the version a request may raise the floor to (code review of the scaffold).

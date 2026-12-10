@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -22,8 +23,16 @@ import (
 	"go.opentelemetry.io/collector/extension/xextension/storage"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
+	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
 	"go.opentelemetry.io/collector/pdata/pmetric"
+	"go.opentelemetry.io/collector/pdata/pmetric/pmetricotlp"
 	"go.opentelemetry.io/collector/pdata/ptrace"
+	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/stats"
+	"google.golang.org/grpc/status"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -36,83 +45,114 @@ import (
 var _ = Describe("The exporter", func() {
 	var sut *exporterSUT
 
-	for _, signal := range []string{"traces", "metrics", "logs"} {
-		Context("for "+signal+", routing by route, with two static receivers", func() {
-			BeforeEach(func() { sut = forExporter(signal, "route") })
+	for _, protocol := range []string{"http", "grpc"} {
+		for _, signal := range []string{"traces", "metrics", "logs"} {
+			Context("for "+signal+" over "+protocol+", routing by route, with two static receivers", func() {
+				BeforeEach(func() { sut = forExporterOver(protocol, signal, "route") })
 
-			It("sends each key to its one owner, with version 1 on its first start", func() {
-				// Enough keys that both receivers own some, whatever their ports.
-				sut.Send(letters()...)
-				Eventually(sut.Delivered).Should(ConsistOf(letters()))
-				Expect(sut.WrongOwners()).To(BeEmpty())
-				Expect(sut.Versions()).To(ConsistOf(ring.Version(1)))
-				Expect(sut.ReceiversThatGotData()).To(HaveLen(2))
+				It("sends each key to its one owner, with version 1 on its first start", func() {
+					// Enough keys that both receivers own some, whatever their ports.
+					sut.Send(letters()...)
+					Eventually(sut.Delivered).Should(ConsistOf(letters()))
+					Expect(sut.WrongOwners()).To(BeEmpty())
+					Expect(sut.Versions()).To(ConsistOf(ring.Version(1)))
+					Expect(sut.ReceiversThatGotData()).To(HaveLen(2))
+				})
+
+				It("keeps data a receiver refuses with 503, retries only that part, and sends it once the receiver accepts", func() {
+					sut.Refuse(0)
+					sut.Send(letters()...)
+					Eventually(sut.Refusals).Should(BeNumerically(">", 2))
+					sut.Accept(0)
+					// Each label once: the healthy receiver never got its part twice.
+					Eventually(sut.Delivered).Should(ConsistOf(letters()))
+					Expect(sut.WrongOwners()).To(BeEmpty())
+				})
+
+				It("keeps its queue on disk across a restart, and sends it with the next version to the new owners", func() {
+					sut.Stop(0)
+					sut.Send(letters()...)
+					Consistently(sut.Delivered, "300ms").ShouldNot(ContainElements(letters()))
+					sut.RestartWith(1, 2)
+					// The Collector's queue keeps the whole batch, not the failed
+					// part, so after a restart some records come twice.
+					Eventually(sut.Delivered).Should(ContainElements(letters()))
+					Expect(sut.WrongOwners()).To(BeEmpty())
+					Expect(sut.Versions()).To(ContainElement(ring.Version(2)))
+				})
+
+				if protocol != "http" {
+					return
+				}
+
+				It("never follows a redirect, which would put a key on another receiver", func() {
+					sut.Redirect(0, 1)
+					sut.Send(letters()...)
+					Eventually(sut.Redirects).Should(BeNumerically(">", 1))
+					Expect(sut.WrongOwners()).To(BeEmpty())
+					sut.EndRedirect(0)
+					Eventually(sut.Delivered).Should(ConsistOf(letters()))
+					Expect(sut.WrongOwners()).To(BeEmpty())
+				})
 			})
+		}
+	}
 
-			It("keeps data a receiver refuses with 503, retries only that part, and sends it once the receiver accepts", func() {
-				sut.Refuse(0)
-				sut.Send(letters()...)
-				Eventually(sut.Refusals).Should(BeNumerically(">", 2))
-				sut.Accept(0)
-				// Each label once: the healthy receiver never got its part twice.
-				Eventually(sut.Delivered).Should(ConsistOf(letters()))
-				Expect(sut.WrongOwners()).To(BeEmpty())
-			})
+	Context("over grpc", func() {
+		It("refuses to start when a receiver address is not host and port", func() {
+			Expect(startWith(overGRPC("http://receiver-0:4317"))).To(MatchError(statefulloadbalancingexporter.ErrReceiverAddress))
+			Expect(startWith(overGRPC("receiver-0"))).To(MatchError(statefulloadbalancingexporter.ErrReceiverAddress))
+			Expect(startWith(overGRPC(":4317"))).To(MatchError(statefulloadbalancingexporter.ErrReceiverAddress))
+			Expect(startWith(overGRPC("https://receiver-0"))).To(MatchError(statefulloadbalancingexporter.ErrReceiverAddress))
+			Expect(startWith(overGRPC("receiver-0:4318/"))).To(MatchError(statefulloadbalancingexporter.ErrReceiverAddress))
+			Expect(startWith(overGRPC("receiver-0:0"))).To(MatchError(statefulloadbalancingexporter.ErrReceiverAddress))
+			Expect(startWith(overGRPC("receiver-0:65536"))).To(MatchError(statefulloadbalancingexporter.ErrReceiverAddress))
+		})
 
-			It("keeps its queue on disk across a restart, and sends it with the next version to the new owners", func() {
-				sut.Stop(0)
-				sut.Send(letters()...)
-				Consistently(sut.Delivered, "300ms").ShouldNot(ContainElements(letters()))
-				sut.RestartWith(1, 2)
-				// The Collector's queue keeps the whole batch, not the failed
-				// part, so after a restart some records come twice.
-				Eventually(sut.Delivered).Should(ContainElements(letters()))
-				Expect(sut.WrongOwners()).To(BeEmpty())
-				Expect(sut.Versions()).To(ContainElement(ring.Version(2)))
-			})
+		It("refuses to start when its TLS settings cannot be loaded", func() {
+			Expect(startWith(func(c *statefulloadbalancingexporter.Config) {
+				overGRPC("receiver-0:4317")(c)
+				c.TLS.Insecure = false
+				c.TLS.CAFile = "/no/such/ca.pem"
+			})).To(HaveOccurred())
+		})
+	})
 
-			It("never follows a redirect, which would put a key on another receiver", func() {
-				sut.Redirect(0, 1)
-				sut.Send(letters()...)
-				Eventually(sut.Redirects).Should(BeNumerically(">", 1))
-				Expect(sut.WrongOwners()).To(BeEmpty())
-				sut.EndRedirect(0)
-				Eventually(sut.Delivered).Should(ConsistOf(letters()))
-				Expect(sut.WrongOwners()).To(BeEmpty())
-			})
-
+	for _, protocol := range []string{"http", "grpc"} {
+		Context("over "+protocol+" with its settings changed", func() {
 			It("sends compressed with gzip by default", func() {
+				sut = forTunedExporterOver(protocol, "traces", nil, "route")
 				sut.Send("a")
 				Eventually(sut.Delivered).Should(ConsistOf("a"))
 				Expect(sut.Encodings()).To(ConsistOf("gzip"))
 			})
+
+			It("sends the version in the header it is told to use", func() {
+				sut = forTunedExporterOver(protocol, "traces", func(c *statefulloadbalancingexporter.Config) { c.VersionHeader = "x-ring" }, "route")
+				sut.Send("a", "b")
+				Eventually(sut.Delivered).Should(ConsistOf("a", "b"))
+				Expect(sut.Versions()).To(ConsistOf(ring.Version(1)))
+			})
+
+			It("sends without compression when told to", func() {
+				sut = forTunedExporterOver(protocol, "traces", func(c *statefulloadbalancingexporter.Config) { c.Compression = "none" }, "route")
+				sut.Send("a")
+				Eventually(sut.Delivered).Should(ConsistOf("a"))
+				Expect(sut.Encodings()).To(ConsistOf(""))
+			})
+
+			It("gives up on a request after its timeout and sends it again", func() {
+				sut = forTunedExporterOver(protocol, "traces", func(c *statefulloadbalancingexporter.Config) { c.Timeout = 100 * time.Millisecond }, "route")
+				sut.Hold()
+				sut.Send("a")
+				Eventually(sut.Waiting).Should(BeNumerically(">", 1))
+				sut.Release()
+				Eventually(sut.Delivered).Should(ContainElement("a"))
+			})
 		})
 	}
 
-	Context("with its settings changed", func() {
-		It("sends the version in the header it is told to use", func() {
-			sut = forTunedExporter("traces", func(c *statefulloadbalancingexporter.Config) { c.VersionHeader = "x-ring" }, "route")
-			sut.Send("a", "b")
-			Eventually(sut.Delivered).Should(ConsistOf("a", "b"))
-			Expect(sut.Versions()).To(ConsistOf(ring.Version(1)))
-		})
-
-		It("sends without compression when told to", func() {
-			sut = forTunedExporter("traces", func(c *statefulloadbalancingexporter.Config) { c.Compression = "none" }, "route")
-			sut.Send("a")
-			Eventually(sut.Delivered).Should(ConsistOf("a"))
-			Expect(sut.Encodings()).To(ConsistOf(""))
-		})
-
-		It("gives up on a request after its timeout and sends it again", func() {
-			sut = forTunedExporter("traces", func(c *statefulloadbalancingexporter.Config) { c.Timeout = 100 * time.Millisecond }, "route")
-			sut.Hold()
-			sut.Send("a")
-			Eventually(sut.Waiting).Should(BeNumerically(">", 1))
-			sut.Release()
-			Eventually(sut.Delivered).Should(ContainElement("a"))
-		})
-
+	Context("over http with its settings changed", func() {
 		It("sends to an address that ends in a slash", func() {
 			sut = forTunedExporter("traces", func(c *statefulloadbalancingexporter.Config) {
 				c.Receivers.Static = []string{c.Receivers.Static[0] + "/"}
@@ -284,6 +324,7 @@ func storageID() component.ID { return component.MustNewID("file_storage") }
 // label, and the SUT records the key it must be routed by, so it can check
 // every record reached the owner the ring of its version picks.
 type exporterSUT struct {
+	protocol   string
 	signals    []string
 	routingKey []string
 	// tune changes the config before each start.
@@ -317,41 +358,49 @@ type delivery struct {
 }
 
 type fakeReceiver struct {
-	server  *httptest.Server
+	// address is where the exporter reaches it: its HTTP server's URL, or
+	// its gRPC server's host and port.
+	address string
+	// stop shuts its servers down.
+	stop    func()
 	refuses bool
 	// redirectTo, when set, answers 302 to that address: Go's client
 	// would follow it, as a GET without the body.
 	redirectTo string
 }
 
-// forExporter runs one signal's exporter with receivers 0 and 1.
+// forExporter runs one signal's exporter over http with receivers 0 and 1.
 func forExporter(signal string, routingKey ...string) *exporterSUT {
 	return forTunedExporter(signal, nil, routingKey...)
 }
 
+// forExporterOver is forExporter over protocol, http or grpc.
+func forExporterOver(protocol, signal string, routingKey ...string) *exporterSUT {
+	return forTunedExporterOver(protocol, signal, nil, routingKey...)
+}
+
 // forTunedExporter is forExporter with settings changed by tune.
 func forTunedExporter(signal string, tune func(*statefulloadbalancingexporter.Config), routingKey ...string) *exporterSUT {
-	return forExporters([]string{signal}, tune, routingKey)
+	return forTunedExporterOver("http", signal, tune, routingKey...)
+}
+
+func forTunedExporterOver(protocol, signal string, tune func(*statefulloadbalancingexporter.Config), routingKey ...string) *exporterSUT {
+	return forExporters(protocol, []string{signal}, tune, routingKey)
 }
 
 // forSharedExporter runs one exporter in the traces, metrics and logs
 // pipelines.
 func forSharedExporter(routingKey ...string) *exporterSUT {
-	return forExporters([]string{"traces", "metrics", "logs"}, nil, routingKey)
+	return forExporters("http", []string{"traces", "metrics", "logs"}, nil, routingKey)
 }
 
-func forExporters(signals []string, tune func(*statefulloadbalancingexporter.Config), routingKey []string) *exporterSUT {
+func forExporters(protocol string, signals []string, tune func(*statefulloadbalancingexporter.Config), routingKey []string) *exporterSUT {
 	s := &exporterSUT{
-		signals: signals, routingKey: routingKey, tune: tune,
+		protocol: protocol, signals: signals, routingKey: routingKey, tune: tune,
 		rings: map[ring.Version][]string{}, encodings: map[string]bool{}, keys: map[string][]byte{},
 	}
 	for range 4 {
-		receiver := &fakeReceiver{}
-		receiver.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			s.receive(receiver, w, r)
-		}))
-		DeferCleanup(receiver.server.Close)
-		s.receivers = append(s.receivers, receiver)
+		s.receivers = append(s.receivers, s.startReceiver())
 	}
 	s.storage = newMemoryStorage()
 	s.start(0, 1)
@@ -379,6 +428,9 @@ func (s *exporterSUT) ReloadWith(receivers ...int) {
 func (s *exporterSUT) startOnFactory(receivers ...int) {
 	factory := s.factory
 	config := validConfig(factory)
+	if s.protocol == "grpc" {
+		overGRPC()(config)
+	}
 	config.RoutingKey = s.routingKey
 	config.Receivers.Static = s.addressesOf(receivers)
 	if s.tune != nil {
@@ -415,7 +467,7 @@ func (s *exporterSUT) startOnFactory(receivers ...int) {
 func (s *exporterSUT) addressesOf(receivers []int) []string {
 	addresses := make([]string, 0, len(receivers))
 	for _, i := range receivers {
-		addresses = append(addresses, s.receivers[i].server.URL)
+		addresses = append(addresses, s.receivers[i].address)
 	}
 	return addresses
 }
@@ -448,6 +500,17 @@ func validConfig(factory exporter.Factory) *statefulloadbalancingexporter.Config
 	config.RoutingKey = []string{"route"}
 	config.Queue.Storage = configstorage.ID(storageID())
 	return config
+}
+
+// overGRPC sends over grpc, without TLS, to addresses when given.
+func overGRPC(addresses ...string) func(*statefulloadbalancingexporter.Config) {
+	return func(c *statefulloadbalancingexporter.Config) {
+		c.Protocol = "grpc"
+		c.TLS.Insecure = true
+		if len(addresses) > 0 {
+			c.Receivers.Static = addresses
+		}
+	}
 }
 
 func withAddresses(addresses ...string) func(*statefulloadbalancingexporter.Config) {
@@ -697,7 +760,7 @@ func (s *exporterSUT) sendLogs(logs plog.Logs) {
 func (s *exporterSUT) Redirect(i, to int) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
-	s.receivers[i].redirectTo = s.receivers[to].server.URL
+	s.receivers[i].redirectTo = s.receivers[to].address
 }
 
 func (s *exporterSUT) EndRedirect(i int) {
@@ -720,7 +783,7 @@ func (s *exporterSUT) Requests() int {
 }
 
 // Stop shuts receiver i down: nothing answers at its address.
-func (s *exporterSUT) Stop(i int) { s.receivers[i].server.Close() }
+func (s *exporterSUT) Stop(i int) { s.receivers[i].stop() }
 
 func (s *exporterSUT) Refuse(i int) { s.setRefuses(i, true) }
 func (s *exporterSUT) Accept(i int) { s.setRefuses(i, false) }
@@ -843,10 +906,45 @@ func (s *exporterSUT) Encodings() []string {
 	return encodings
 }
 
-// receive is one fake receiver: it waits while held, redirects or refuses
-// when told to, and otherwise records each record it got.
-func (s *exporterSUT) receive(receiver *fakeReceiver, w http.ResponseWriter, r *http.Request) {
-	defer GinkgoRecover()
+// startReceiver starts one fake receiver, with an HTTP or a gRPC server
+// as the protocol says.
+func (s *exporterSUT) startReceiver() *fakeReceiver {
+	receiver := &fakeReceiver{}
+	if s.protocol == "http" {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			s.receiveHTTP(receiver, w, r)
+		}))
+		receiver.address, receiver.stop = server.URL, server.Close
+		DeferCleanup(server.Close)
+		return receiver
+	}
+	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	Expect(err).WithOffset(2).NotTo(HaveOccurred())
+	server := grpc.NewServer(grpc.StatsHandler(encodingRecorder{s}))
+	fake := &grpcReceiver{s: s, receiver: receiver}
+	ptraceotlp.RegisterGRPCServer(server, fake)
+	pmetricotlp.RegisterGRPCServer(server, &grpcMetrics{grpcReceiver: fake})
+	plogotlp.RegisterGRPCServer(server, &grpcLogs{grpcReceiver: fake})
+	go func() { _ = server.Serve(listener) }()
+	receiver.address, receiver.stop = listener.Addr().String(), server.Stop
+	DeferCleanup(server.Stop)
+	return receiver
+}
+
+// outcome is how a fake receiver answers.
+type outcome int
+
+const (
+	accepted outcome = iota
+	refused
+	redirected
+)
+
+// receive is one fake receiver's answer to one request, either protocol:
+// it waits while held, redirects or refuses when told to, and otherwise
+// records each record it got.
+// A redirect gives the address to redirect to.
+func (s *exporterSUT) receive(receiver *fakeReceiver, versionText, path string, readBody func() []byte) (outcome, string) {
 	s.lock.Lock()
 	held := s.held
 	s.waiting++
@@ -854,29 +952,115 @@ func (s *exporterSUT) receive(receiver *fakeReceiver, w http.ResponseWriter, r *
 	if held != nil {
 		<-held
 	}
-	body := s.readBody(r)
+	body := readBody()
 	s.lock.Lock()
 	defer s.lock.Unlock()
 	s.waiting--
 	s.requests++
-	version, err := ring.ParseVersion(r.Header.Get(s.config.VersionHeader))
+	version, err := ring.ParseVersion(versionText)
 	Expect(err).NotTo(HaveOccurred())
 	if receiver.redirectTo != "" {
 		s.redirects++
-		w.Header().Set("Location", receiver.redirectTo)
-		w.WriteHeader(http.StatusFound)
-		return
+		return redirected, receiver.redirectTo
 	}
 	if receiver.refuses {
 		s.refusals++
-		w.WriteHeader(http.StatusServiceUnavailable)
-		return
+		return refused, ""
 	}
-	for _, label := range s.labels(r.URL.Path, body) {
-		s.delivered = append(s.delivered, delivery{label: label, receiver: receiver.server.URL, version: version})
+	for _, label := range s.labels(path, body) {
+		s.delivered = append(s.delivered, delivery{label: label, receiver: receiver.address, version: version})
 	}
-	w.WriteHeader(http.StatusOK)
+	return accepted, ""
 }
+
+func (s *exporterSUT) receiveHTTP(receiver *fakeReceiver, w http.ResponseWriter, r *http.Request) {
+	defer GinkgoRecover()
+	answer, redirectTo := s.receive(receiver, r.Header.Get(s.versionHeader()), r.URL.Path, func() []byte { return s.readBody(r) })
+	switch answer {
+	case redirected:
+		w.Header().Set("Location", redirectTo)
+		w.WriteHeader(http.StatusFound)
+	case refused:
+		w.WriteHeader(http.StatusServiceUnavailable)
+	default:
+		w.WriteHeader(http.StatusOK)
+	}
+}
+
+func (s *exporterSUT) versionHeader() string {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	return s.config.VersionHeader
+}
+
+// grpcReceiver is a fake receiver's OTLP gRPC services. It hands each
+// export to receive as the same bytes an HTTP export would carry.
+type grpcReceiver struct {
+	ptraceotlp.UnimplementedGRPCServer
+	s        *exporterSUT
+	receiver *fakeReceiver
+}
+
+func (g *grpcReceiver) answer(ctx context.Context, path string, body []byte) error {
+	defer GinkgoRecover()
+	incoming, _ := metadata.FromIncomingContext(ctx)
+	versions := incoming.Get(g.s.versionHeader())
+	Expect(versions).To(HaveLen(1))
+	if answer, _ := g.s.receive(g.receiver, versions[0], path, func() []byte { return body }); answer == refused {
+		return status.Error(codes.Unavailable, "refused")
+	}
+	return nil
+}
+
+func (g *grpcReceiver) Export(ctx context.Context, request ptraceotlp.ExportRequest) (ptraceotlp.ExportResponse, error) {
+	body, err := request.MarshalProto()
+	Expect(err).NotTo(HaveOccurred())
+	return ptraceotlp.NewExportResponse(), g.answer(ctx, "/v1/traces", body)
+}
+
+// grpcMetrics and grpcLogs give grpcReceiver the metrics and logs
+// services, whose Export methods share the name.
+type grpcMetrics struct {
+	pmetricotlp.UnimplementedGRPCServer
+	*grpcReceiver
+}
+
+type grpcLogs struct {
+	plogotlp.UnimplementedGRPCServer
+	*grpcReceiver
+}
+
+func (g grpcMetrics) Export(ctx context.Context, request pmetricotlp.ExportRequest) (pmetricotlp.ExportResponse, error) {
+	body, err := request.MarshalProto()
+	Expect(err).NotTo(HaveOccurred())
+	return pmetricotlp.NewExportResponse(), g.answer(ctx, "/v1/metrics", body)
+}
+
+func (g grpcLogs) Export(ctx context.Context, request plogotlp.ExportRequest) (plogotlp.ExportResponse, error) {
+	body, err := request.MarshalProto()
+	Expect(err).NotTo(HaveOccurred())
+	return plogotlp.NewExportResponse(), g.answer(ctx, "/v1/logs", body)
+}
+
+// encodingRecorder notes the compression of each gRPC export, as
+// readBody does for HTTP. An export without compression is "".
+type encodingRecorder struct{ s *exporterSUT }
+
+func (e encodingRecorder) HandleRPC(_ context.Context, event stats.RPCStats) {
+	if header, ok := event.(*stats.InHeader); ok {
+		e.s.lock.Lock()
+		e.s.encodings[header.Compression] = true
+		e.s.lock.Unlock()
+	}
+}
+
+func (encodingRecorder) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context { return ctx }
+
+func (encodingRecorder) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
+	return ctx
+}
+
+func (encodingRecorder) HandleConn(context.Context, stats.ConnStats) {}
 
 func (s *exporterSUT) readBody(r *http.Request) []byte {
 	var reader io.Reader = r.Body

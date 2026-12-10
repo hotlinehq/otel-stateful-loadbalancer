@@ -6,7 +6,7 @@ OpenTelemetry Collector load balancing with one owner per routing key, safe acro
 
 Some receivers of telemetry keep state per key, such as latency percentiles per route and minute. They give right answers only when all data for one key reaches one instance, and never two at once. The Collector's `loadbalancing` exporter routes by key, but while the set of receivers changes, two receivers can get the same key. This project closes that gap. How and why: [docs/spec.md](docs/spec.md), checked with a model checker ([docs/tla/](docs/tla/README.md)).
 
-Status: the design is agreed; the code is being built step by step ([docs/work-plan.md](docs/work-plan.md)). Built: the receiver guard and its `ring_guard` extension, and the exporter for traces, metrics and logs, with `static` receivers and the `in_memory` store. Next: gRPC, profiles, the Kubernetes store and receivers, then the proposer. Until the proposer is built, nothing opens a receiver behind `ring_guard`, so the exporter runs only against receivers without it.
+Status: the design is agreed; the code is being built step by step ([docs/work-plan.md](docs/work-plan.md)). Built: the receiver guard and its `ring_guard` extension, for HTTP and gRPC servers, and the exporter for traces, metrics and logs over HTTP or gRPC, with `static` receivers and the `in_memory` store. Next: profiles, the Kubernetes store and receivers, then the proposer. Until the proposer is built, nothing opens a receiver behind `ring_guard`, so the exporter runs only against receivers without it.
 
 ## What is here
 
@@ -28,7 +28,7 @@ extensions:
   - gomod: github.com/hotlinehq/otel-stateful-loadbalancer/extension/ringguardextension v0.0.0-<commit>
 ```
 
-Each receiving Collector turns the guard on in front of its OTLP receiver:
+Each receiving Collector turns the guard on in front of its OTLP receiver, for HTTP, gRPC or both; one guard serves both, as they are one receiver:
 
 ```yaml
 extensions:
@@ -37,6 +37,9 @@ receivers:
   otlp:
     protocols:
       http:
+        middlewares:
+          - id: ring_guard
+      grpc:
         middlewares:
           - id: ring_guard
 service:
@@ -69,6 +72,16 @@ service:
     traces:  {receivers: [otlp], exporters: [stateful_loadbalancing]}
     metrics: {receivers: [otlp], exporters: [stateful_loadbalancing]}
     logs:    {receivers: [otlp], exporters: [stateful_loadbalancing]}
+```
+
+Over gRPC, the receivers are `host:port`, and `tls` is the Collector's usual client TLS settings (`insecure: true` for none), as upstream's OTLP exporter:
+
+```yaml
+    protocol: grpc
+    receivers:
+      static: [receiver-0:4317, receiver-1:4317]
+    tls:
+      insecure: true
 ```
 
 Each name of `routing_key` is looked up on the resource, then the scope, then the record; `trace_id`, `span.name`, `span.kind`, `log.severity`, `log.body` and `metric.name` are the record's own fields. `routing_key: [trace_id]` keeps each trace whole. Optional: `version_header` (default `x-ring-version`), `timeout` (5s), `compression` (`gzip` or `none`), `tls`.

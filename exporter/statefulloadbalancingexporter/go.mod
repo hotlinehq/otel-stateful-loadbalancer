@@ -9,6 +9,7 @@ require (
 	go.opentelemetry.io/collector/component v1.72.0
 	go.opentelemetry.io/collector/component/componenttest v0.166.0
 	go.opentelemetry.io/collector/config/configcompression v1.72.0
+	go.opentelemetry.io/collector/config/configgrpc v1.72.0
 	go.opentelemetry.io/collector/config/confighttp v1.72.0
 	go.opentelemetry.io/collector/config/configoptional v1.72.0
 	go.opentelemetry.io/collector/config/configretry v1.72.0
@@ -22,6 +23,7 @@ require (
 	go.opentelemetry.io/collector/exporter/exportertest v0.166.0
 	go.opentelemetry.io/collector/extension/xextension v0.166.0
 	go.opentelemetry.io/collector/pdata v1.72.0
+	google.golang.org/grpc v1.85.0
 )
 
 require (
@@ -77,6 +79,7 @@ require (
 	go.opentelemetry.io/collector/receiver v1.72.0 // indirect
 	go.opentelemetry.io/collector/receiver/receivertest v0.166.0 // indirect
 	go.opentelemetry.io/collector/receiver/xreceiver v0.166.0 // indirect
+	go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc v0.72.0 // indirect
 	go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.72.0 // indirect
 	go.opentelemetry.io/otel v1.47.0 // indirect
 	go.opentelemetry.io/otel/log v1.47.0 // indirect
@@ -94,8 +97,7 @@ require (
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
 	golang.org/x/tools v0.53.0 // indirect
-	google.golang.org/genproto/googleapis/rpc v0.0.0-20260817212433-ac3dfec99bb1 // indirect
-	google.golang.org/grpc v1.85.0 // indirect
+	google.golang.org/genproto/googleapis/rpc v0.0.0-20260928230214-8a89bd6388cc // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 )
 

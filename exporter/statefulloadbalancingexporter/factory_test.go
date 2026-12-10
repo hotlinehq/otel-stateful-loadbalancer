@@ -51,12 +51,14 @@ var _ = Describe("The exporter's settings", func() {
 		Expect(sut.Valid().Validate()).To(Succeed())
 	})
 
-	It("needs the protocol stated, and takes only http until grpc is built", func() {
+	It("needs the protocol stated: grpc or http", func() {
 		config := sut.Valid()
 		config.Protocol = ""
 		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrProtocol))
-		config.Protocol = "grpc"
+		config.Protocol = "udp"
 		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrProtocol))
+		config.Protocol = "grpc"
+		Expect(config.Validate()).To(Succeed())
 	})
 
 	It("needs the receivers' addresses", func() {
@@ -85,9 +87,9 @@ var _ = Describe("The exporter's settings", func() {
 		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrRoutingKey))
 	})
 
-	It("refuses a version header name without x- or that HTTP does not allow", func() {
+	It("refuses a version header name without x-, or with letters gRPC metadata does not allow", func() {
 		config := sut.Valid()
-		for _, name := range []string{"", "ring-version", "x-ring version"} {
+		for _, name := range []string{"", "ring-version", "x-ring version", "x-ring+version"} {
 			config.VersionHeader = name
 			Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrVersionHeader), name)
 		}

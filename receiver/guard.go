@@ -27,33 +27,32 @@ const (
 
 // ErrHeaderNames refuses a header name ValidHeaderName refuses, or the
 // same name twice.
-var ErrHeaderNames = errors.New("the version and start token headers need two different names, each starting with x-")
+var ErrHeaderNames = errors.New("the version and start token headers need two different names, each starting with x- and having only letters, digits, dashes, underscores and dots")
 
 // headerPrefix starts every header name this project sends.
 const headerPrefix = "x-"
 
 // ValidHeaderName says whether name can name one of this project's
 // headers: it starts with x- in any case, has more after it, and has only
-// the letters HTTP allows in a header name (RFC 9110, "token").
+// letters, digits, -, _ and . (Peter, 2026-12-10). These are the letters
+// both an HTTP header and gRPC metadata allow, so one name works over both.
+// A name ending in -bin is refused too: gRPC sends its values encoded,
+// where HTTP sends them as they are.
 func ValidHeaderName(name string) bool {
-	if len(name) <= len(headerPrefix) || !strings.EqualFold(name[:len(headerPrefix)], headerPrefix) {
+	lower := strings.ToLower(name)
+	if len(lower) <= len(headerPrefix) || !strings.HasPrefix(lower, headerPrefix) || strings.HasSuffix(lower, "-bin") {
 		return false
 	}
-	for _, letter := range name {
-		if !isTokenLetter(letter) {
+	for _, letter := range lower {
+		if !isNameLetter(letter) {
 			return false
 		}
 	}
 	return true
 }
 
-func isTokenLetter(letter rune) bool {
-	switch {
-	case 'a' <= letter && letter <= 'z', 'A' <= letter && letter <= 'Z', '0' <= letter && letter <= '9':
-		return true
-	default:
-		return strings.ContainsRune("!#$%&'*+-.^_`|~", letter)
-	}
+func isNameLetter(letter rune) bool {
+	return 'a' <= letter && letter <= 'z' || '0' <= letter && letter <= '9' || strings.ContainsRune("-_.", letter)
 }
 
 // Guard holds one receiver's floor and start token. One Guard serves every
@@ -94,6 +93,39 @@ func NewGuard(versionHeader, tokenHeader string) (*Guard, error) {
 	}, nil
 }
 
+// Fence answers a fence call at v, carrying token or "": it waits until the
+// requests already let through have finished, then raises the floor to v.
+// While closed, the start token also opens the guard; another token is
+// refused and changes nothing. False means refused.
+func (g *Guard) Fence(v ring.Version, token string) bool {
+	g.passing.Lock()
+	defer g.passing.Unlock()
+	return g.fence(v, token) == http.StatusOK
+}
+
+// Admit lets a data request at v through, or refuses it while closed or
+// below the floor. A request let through raises the floor to v, and holds
+// back fence calls until it calls done, after the service has answered it.
+func (g *Guard) Admit(v ring.Version) (done func(), ok bool) {
+	g.passing.RLock()
+	if g.admit(v) != http.StatusOK {
+		g.passing.RUnlock()
+		return nil, false
+	}
+	return g.passing.RUnlock, true
+}
+
+// ClosedToken gives the start token while the guard is closed, so every
+// answer can name it to the proposer, and "" once it is open.
+func (g *Guard) ClosedToken() string {
+	g.lock.Lock()
+	defer g.lock.Unlock()
+	if g.closed {
+		return g.token
+	}
+	return ""
+}
+
 // Wrap puts the guard in front of next. A request without the version
 // header passes (spec rule 6). A request with an empty body is a fence
 // call: the guard answers it, once the requests already let through have
@@ -121,18 +153,15 @@ func (g *Guard) Wrap(next http.Handler) http.Handler {
 			return
 		}
 		if empty {
-			g.passing.Lock()
-			status := g.fence(v, r.Header.Get(g.tokenHeader))
-			g.passing.Unlock()
-			g.answer(w, status)
+			g.answer(w, g.Fence(v, r.Header.Get(g.tokenHeader)))
 			return
 		}
-		g.passing.RLock()
-		defer g.passing.RUnlock()
-		if status := g.admit(v); status != http.StatusOK {
-			g.answer(w, status)
+		done, ok := g.Admit(v)
+		if !ok {
+			g.answer(w, false)
 			return
 		}
+		defer done()
 		next.ServeHTTP(w, r)
 	})
 }
@@ -188,14 +217,15 @@ func (g *Guard) admit(v ring.Version) int {
 	return http.StatusOK
 }
 
-// answer writes the guard's own reply. While closed it names the start
-// token, so the proposer can open the guard.
-func (g *Guard) answer(w http.ResponseWriter, status int) {
-	g.lock.Lock()
-	closed := g.closed
-	g.lock.Unlock()
-	if closed {
-		w.Header().Set(g.tokenHeader, g.token)
+// answer writes the guard's own reply: 200, or 503 when refused. While
+// closed it names the start token, so the proposer can open the guard.
+func (g *Guard) answer(w http.ResponseWriter, ok bool) {
+	if token := g.ClosedToken(); token != "" {
+		w.Header().Set(g.tokenHeader, token)
 	}
-	w.WriteHeader(status)
+	if !ok {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
 }

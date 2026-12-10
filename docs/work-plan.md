@@ -70,7 +70,9 @@ Tests: each key reaches its one owner; 503 keeps the data and retries only that 
 
 ## Step 3a: gRPC
 
-Build: `protocol: grpc` in the exporter, and `ring_guard` for gRPC servers too, sharing the guard's rules (decision 10).
+Build: `protocol: grpc` in the exporter (receivers as `host:port`, one connection each, the version in the call's metadata), and `ring_guard` for gRPC servers too: a unary interceptor sharing the guard's rules (`receiver.Guard`'s `Fence`, `Admit` and `ClosedToken`). A fence call is an export with nothing in it; a refusal is `Unavailable` (decision 10).
+
+Tests: the guard over gRPC (closed until opened with the start token, floor, fence calls never reach the service, no version passes, a bad version is `InvalidArgument`); the exporter's delivery, retry and restart tests run over both protocols.
 
 ## Step 3b: profiles
 

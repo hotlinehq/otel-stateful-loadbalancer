@@ -15,13 +15,13 @@ import (
 // compressNone sends without compression.
 const compressNone = configcompression.Type("none")
 
-// protocolHTTP is OTLP over HTTP, the one protocol built so far; grpc
-// comes next (docs/decisions/exporter.md, decision 10).
+// protocolHTTP is OTLP over HTTP (docs/decisions/exporter.md, decision
+// 10).
 const protocolHTTP = "http"
 
 var (
-	// ErrProtocol refuses a protocol other than http.
-	ErrProtocol = errors.New("protocol: must be http (grpc is not built yet)")
+	// ErrProtocol refuses a protocol other than grpc and http.
+	ErrProtocol = errors.New("protocol: must be grpc or http")
 	// ErrNoReceivers refuses a config that does not say where the
 	// receivers are.
 	ErrNoReceivers = errors.New("receivers: static must list the receivers' addresses")
@@ -33,9 +33,9 @@ var (
 	// ErrRoutingKey refuses a routing key that names nothing, or has an
 	// empty name.
 	ErrRoutingKey = errors.New("routing_key: list one or more names, none empty")
-	// ErrVersionHeader refuses a version header name that does not start
-	// with x- or that HTTP does not allow.
-	ErrVersionHeader = errors.New("version_header: must start with x- and be a valid HTTP header name")
+	// ErrVersionHeader refuses a version header name receiver.ValidHeaderName
+	// refuses.
+	ErrVersionHeader = errors.New("version_header: must start with x- and have only letters, digits, dashes, underscores and dots")
 	// ErrCompression refuses a compression other than gzip and none.
 	ErrCompression = errors.New("compression: must be gzip or none")
 	// ErrTimeout refuses a timeout of zero or less.
@@ -45,7 +45,7 @@ var (
 // Config is the exporter's settings (docs/decisions/exporter.md, decisions
 // 6 to 12). Retries are not a setting: they go on forever.
 type Config struct {
-	// Protocol is how data reaches the receivers: http.
+	// Protocol is how data reaches the receivers: grpc or http.
 	Protocol string `mapstructure:"protocol"`
 	// Receivers says where the receivers are.
 	Receivers ReceiversConfig `mapstructure:"receivers"`
@@ -68,8 +68,8 @@ type Config struct {
 // ReceiversConfig says where the receivers are; kubernetes and dns come
 // later.
 type ReceiversConfig struct {
-	// Static is a fixed list of receiver addresses, such as
-	// http://receiver-0:4318.
+	// Static is a fixed list of receiver addresses: such as
+	// http://receiver-0:4318 for http, receiver-0:4317 for grpc.
 	Static []string `mapstructure:"static"`
 }
 
@@ -101,7 +101,7 @@ func defaultConfig() component.Config {
 // Validate refuses settings the exporter cannot work with.
 func (c *Config) Validate() error {
 	var errs []error
-	if c.Protocol != protocolHTTP {
+	if c.Protocol != protocolHTTP && c.Protocol != protocolGRPC {
 		errs = append(errs, ErrProtocol)
 	}
 	if len(c.Receivers.Static) == 0 {
