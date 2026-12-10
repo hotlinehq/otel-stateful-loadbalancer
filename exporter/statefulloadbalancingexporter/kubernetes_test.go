@@ -8,7 +8,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -20,6 +19,7 @@ import (
 	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/receiver"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
+	"github.com/hotlinehq/otel-stateful-loadbalancer/store/kube/kubetest"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/confmap"
 	"go.opentelemetry.io/collector/exporter"
@@ -36,15 +36,14 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
-	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
 
 // The exporter with Kubernetes receivers and the Kubernetes store, against
-// a real Kubernetes API server (docs/decisions/exporter.md, decisions 11,
-// 12, 16 and 17): the ring holds pod names, the sender reaches each pod by
+// our fake Kubernetes API server, store/kube/kubetest
+// (docs/decisions/exporter.md, decisions 11, 12, 16 and 17): the ring holds pod names, the sender reaches each pod by
 // its IP or its DNS name, and the ring lives in a ConfigMap. No kubelet
 // runs, so the test gives each pod its IP, on this machine's loopback.
 var _ = Describe("The exporter in Kubernetes", Ordered, func() {
@@ -216,7 +215,7 @@ var _ = Describe("The exporter in Kubernetes", Ordered, func() {
 	})
 })
 
-// apiServer is a real Kubernetes API server, run by envtest, and a
+// apiServer is a fake Kubernetes API server (store/kube/kubetest), and a
 // kubeconfig file the exporter reads through KUBECONFIG, as it would
 // outside a cluster.
 type apiServer struct {
@@ -226,20 +225,21 @@ type apiServer struct {
 }
 
 func startAPIServer() *apiServer {
-	Expect(os.Getenv("KUBEBUILDER_ASSETS")).WithOffset(1).NotTo(BeEmpty(), "run make test, which downloads the Kubernetes API server for tests")
-	environment := &envtest.Environment{}
-	config, err := environment.Start()
-	Expect(err).WithOffset(1).NotTo(HaveOccurred())
-	DeferCleanup(environment.Stop)
-	return &apiServer{config: config, folder: GinkgoT().TempDir()}
+	server := kubetest.Start()
+	DeferCleanup(server.Close)
+	return &apiServer{config: server.Config(), folder: GinkgoT().TempDir()}
 }
 
-// useKubeconfig points KUBECONFIG at a file reaching host as the test's
-// user, in namespace, until the test ends.
+// useKubeconfig points KUBECONFIG at a file reaching host in namespace,
+// with a client certificate when one is given, until the test ends.
 func (a *apiServer) useKubeconfig(host, namespace string, certificate []byte) {
 	file := clientcmdapi.NewConfig()
 	file.Clusters["test"] = &clientcmdapi.Cluster{Server: host, CertificateAuthorityData: a.config.CAData}
-	file.AuthInfos["test"] = &clientcmdapi.AuthInfo{ClientCertificateData: certificate, ClientKeyData: a.config.KeyData}
+	user := &clientcmdapi.AuthInfo{}
+	if certificate != nil {
+		user.ClientCertificateData, user.ClientKeyData = certificate, []byte("not a key")
+	}
+	file.AuthInfos["test"] = user
 	file.Contexts["test"] = &clientcmdapi.Context{Cluster: "test", AuthInfo: "test", Namespace: namespace}
 	file.CurrentContext = "test"
 	path := filepath.Join(a.folder, fmt.Sprintf("kubeconfig-%d", a.namespaces))
@@ -248,19 +248,17 @@ func (a *apiServer) useKubeconfig(host, namespace string, certificate []byte) {
 }
 
 func (a *apiServer) useNamespace(namespace string) {
-	a.useKubeconfig(a.config.Host, namespace, a.config.CertData)
+	a.useKubeconfig(a.config.Host, namespace, nil)
 }
 
 func (a *apiServer) useUnreachableServer() {
-	a.useKubeconfig("http://127.0.0.1:1", "default", a.config.CertData)
+	a.useKubeconfig("http://127.0.0.1:1", "default", nil)
 }
 
 func (a *apiServer) useBrokenCertificate() {
 	a.useKubeconfig(a.config.Host, "default", []byte("not a certificate"))
 }
 
-// useNoKubeconfig leaves the exporter nothing to connect with: no file,
-// and no pod service account.
 func (a *apiServer) useNoKubeconfig() {
 	GinkgoT().Setenv("KUBECONFIG", filepath.Join(a.folder, "none"))
 	GinkgoT().Setenv("HOME", a.folder)
