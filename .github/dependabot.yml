@@ -18,6 +18,8 @@ updates:
       - /
       - /exporter/statefulloadbalancingexporter
       - /extension/ringguardextension
+      - /store/storetest
+      - /store/kube
     schedule:
       interval: weekly
     ignore:

@@ -9,6 +9,7 @@ An OpenTelemetry Collector load balancer that keeps one owner per routing key, s
 - **Plain words.** Short replies, simple sentences, no abbreviations or arrow chains. Define every term of jargon (fence, floor, ring version, proposer) when you use it. The project's words are in [GLOSSARY.md](GLOSSARY.md); keep it up to date.
 - **Generic names only.** Nothing in code, config, headers or the image is tied to one product (spec rule 5). Decomplect decides every new or changed name before it is shown to Peter.
 - **Question every type** before adding or keeping it: a wrapper that only carries values another type holds goes, and a name says what it is.
+- **Interfaces belong to their caller** (Peter, 2026-12-10): a package that needs something declares its own small interface with only the methods it calls, and the implementation satisfies it without naming it. A package that provides something exports concrete types, not interfaces.
 - **Ask before changing a contract**: the exported functions and types a module offers, a config key, a header.
 - Metrics always go out over OTLP. Build on OpenTelemetry Collector Contrib; no vendor lock-in.
 - Keep quota low: one thread at a time; do not watch CI unless Peter asks.

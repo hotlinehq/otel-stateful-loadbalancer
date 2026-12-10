@@ -3,8 +3,10 @@ package statefulloadbalancingexporter_test
 import (
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter"
+	"github.com/hotlinehq/otel-stateful-loadbalancer/receiver"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/config/configstorage"
@@ -75,16 +78,26 @@ var _ = Describe("The exporter", func() {
 					Expect(sut.WrongOwners()).To(BeEmpty())
 				})
 
-				It("keeps its queue on disk across a restart, and sends it with the next version to the new owners", func() {
-					sut.Stop(0)
+				It("keeps its queue and its ring on disk across a restart", func() {
+					sut.Refuse(0)
 					sut.Send(letters()...)
-					Consistently(sut.Delivered, "300ms").ShouldNot(ContainElements(letters()))
-					sut.RestartWith(1, 2)
+					Eventually(sut.Refusals).Should(BeNumerically(">", 0))
+					sut.RestartWith(0, 1)
+					sut.Accept(0)
 					// The Collector's queue keeps the whole batch, not the failed
 					// part, so after a restart some records come twice.
 					Eventually(sut.Delivered).Should(ContainElements(letters()))
 					Expect(sut.WrongOwners()).To(BeEmpty())
-					Expect(sut.Versions()).To(ContainElement(ring.Version(2)))
+					Expect(sut.Versions()).To(ConsistOf(ring.Version(1)))
+				})
+
+				It("changes the ring when the list of receivers changes, and the old receivers refuse the old version", func() {
+					sut.RestartWith(1, 2)
+					sut.Send(letters()...)
+					Eventually(sut.Delivered).Should(ConsistOf(letters()))
+					Expect(sut.WrongOwners()).To(BeEmpty())
+					Expect(sut.Versions()).To(ConsistOf(ring.Version(2)))
+					Expect(sut.Admits(0, 1)).To(BeFalse())
 				})
 
 				if protocol != "http" {
@@ -108,6 +121,7 @@ var _ = Describe("The exporter", func() {
 		It("refuses to start when a receiver address is not host and port", func() {
 			Expect(startWith(overGRPC("http://receiver-0:4317"))).To(MatchError(statefulloadbalancingexporter.ErrReceiverAddress))
 			Expect(startWith(overGRPC("receiver-0"))).To(MatchError(statefulloadbalancingexporter.ErrReceiverAddress))
+			Expect(startWith(overGRPC("%zz:4317"))).To(MatchError(statefulloadbalancingexporter.ErrReceiverAddress))
 			Expect(startWith(overGRPC(":4317"))).To(MatchError(statefulloadbalancingexporter.ErrReceiverAddress))
 			Expect(startWith(overGRPC("https://receiver-0"))).To(MatchError(statefulloadbalancingexporter.ErrReceiverAddress))
 			Expect(startWith(overGRPC("receiver-0:4318/"))).To(MatchError(statefulloadbalancingexporter.ErrReceiverAddress))
@@ -259,14 +273,23 @@ var _ = Describe("The exporter", func() {
 			Expect(sut.WrongOwners()).To(BeEmpty())
 		})
 
-		It("keeps sending for the other pipelines while one shuts down, and starts anew with the next version", func() {
+		It("keeps sending for the other pipelines while one shuts down, and keeps its ring across a restart", func() {
 			sut.ShutDown("traces")
 			sut.SendAs("metrics", "b")
 			Eventually(sut.Delivered).Should(ConsistOf("b"))
 			sut.RestartWith(0, 1)
 			sut.SendAs("logs", "c")
 			Eventually(sut.Delivered).Should(ConsistOf("b", "c"))
-			Expect(sut.Versions()).To(ConsistOf(ring.Version(1), ring.Version(2)))
+			Expect(sut.Versions()).To(ConsistOf(ring.Version(1)))
+		})
+	})
+
+	Context("with static receivers", func() {
+		It("waits for an old receiver that does not answer, as a static receiver is never known to be gone", func() {
+			sut = forExporter("traces", "route")
+			sut.Stop(0)
+			sut.RestartWithStuckChange(1, 2)
+			Consistently(sut.RingInUse, "300ms").Should(Equal(ring.Version(1)))
 		})
 	})
 
@@ -382,18 +405,37 @@ var _ = Describe("The exporter", func() {
 			Expect(startOn(map[component.ID]component.Component{storageID(): notAStorage{}})).To(MatchError(statefulloadbalancingexporter.ErrNotAStorage))
 		})
 
-		It("refuses to start when the storage cannot be opened, read or written", func() {
+		It("refuses to start when the storage cannot be opened or read", func() {
 			Expect(startOn(map[component.ID]component.Component{storageID(): brokenStorage{failOn: "open"}})).To(MatchError(errBrokenStorage))
 			Expect(startOn(map[component.ID]component.Component{storageID(): brokenStorage{failOn: "read"}})).To(MatchError(errBrokenStorage))
-			Expect(startOn(map[component.ID]component.Component{storageID(): brokenStorage{failOn: "write"}})).To(MatchError(errBrokenStorage))
 		})
 
-		It("refuses to start when the version kept on disk is not a version, rather than guess one", func() {
-			Expect(startOn(map[component.ID]component.Component{storageID(): brokenStorage{value: "seven"}})).To(MatchError(statefulloadbalancingexporter.ErrStoredVersion))
+		It("refuses to start when the ring kept on disk cannot be read, rather than guess one", func() {
+			Expect(startOn(storedOnDisk("state", "seven"))).To(MatchError(statefulloadbalancingexporter.ErrStoredVersion))
+			Expect(startOn(storedOnDisk("version", "seven"))).To(MatchError(statefulloadbalancingexporter.ErrStoredVersion))
 		})
 
 		It("refuses to start when the version kept on disk is the largest, as the next would go back to 0", func() {
-			Expect(startOn(map[component.ID]component.Component{storageID(): brokenStorage{value: "18446744073709551615"}})).To(MatchError(statefulloadbalancingexporter.ErrStoredVersion))
+			Expect(startOn(storedOnDisk("state", `{"current": 18446744073709551615}`))).To(MatchError(statefulloadbalancingexporter.ErrStoredVersion))
+		})
+	})
+
+	Context("with its ring on disk", func() {
+		It("starts above the version an older build kept on disk alone, and every floor it set", func() {
+			sut = forExporterOnDisk("version", "7")
+			sut.Send(letters()...)
+			Eventually(sut.Delivered).Should(ConsistOf(letters()))
+			Expect(sut.Versions()).To(ConsistOf(ring.Version(8)))
+		})
+
+		It("keeps every signal's data while it cannot keep a ring on disk, and says why", func() {
+			sut = forExporterOnBrokenDisk()
+			sut.SendAs("traces", "a")
+			sut.SendAs("metrics", "b")
+			sut.SendAs("logs", "c")
+			sut.SendAs("profiles", "d")
+			Consistently(sut.Delivered, "300ms").Should(BeEmpty())
+			Expect(sut.Logged()).To(ContainElement(ContainSubstring("ring change round failed")))
 		})
 	})
 })
@@ -401,6 +443,13 @@ var _ = Describe("The exporter", func() {
 var errBrokenStorage = errors.New("broken storage")
 
 // letters are 26 routing key values.
+// storedOnDisk is a storage holding value under key.
+func storedOnDisk(key, value string) map[component.ID]component.Component {
+	storage := newMemoryStorage()
+	storage.set(key, value)
+	return map[component.ID]component.Component{storageID(): storage}
+}
+
 func letters() []string { return strings.Split("abcdefghijklmnopqrstuvwxyz", "") }
 
 func storageID() component.ID { return component.MustNewID("file_storage") }
@@ -420,9 +469,14 @@ type exporterSUT struct {
 	storage   *memoryStorage
 	running   map[string]component.Component
 	receivers []*fakeReceiver
-	// starts counts the starts after a full shutdown: the version each
-	// start takes.
-	starts ring.Version
+	// versionHeader and tokenHeader are the header names the receivers'
+	// guards read, as the config sets them.
+	versionHeader, tokenHeader string
+	// last is the version of the last ring the SUT expects: each start
+	// with another list of receivers changes the ring once.
+	last ring.Version
+	// changeWaits says a start's ring change cannot finish.
+	changeWaits bool
 
 	lock      sync.Mutex
 	rings     map[ring.Version][]string
@@ -456,6 +510,9 @@ type fakeReceiver struct {
 	// address is where the exporter reaches it: its HTTP server's URL, or
 	// its gRPC server's host and port.
 	address string
+	// guard is the real receiver guard in front of it: it answers fence
+	// calls, and refuses data while closed or below its floor.
+	guard *receiver.Guard
 	// stop shuts its servers down.
 	stop    func()
 	refuses bool
@@ -494,16 +551,44 @@ func forSharedExporterWith(tune func(*statefulloadbalancingexporter.Config), rou
 	return forExporters("http", []string{"traces", "metrics", "logs", "profiles"}, tune, routingKey)
 }
 
+// forExporterOnDisk runs a traces exporter whose storage holds value
+// under key, as an older build left it: version alone holds the version
+// it last used, which the first ring must go above.
+func forExporterOnDisk(key, value string) *exporterSUT {
+	storage := newMemoryStorage()
+	storage.set(key, value)
+	last, err := strconv.ParseUint(value, 10, 64)
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	return forExportersOn(storage, ring.Version(last), "http", []string{"traces"}, nil, []string{"route"})
+}
+
+// forExporterOnBrokenDisk runs an exporter for every signal whose storage
+// refuses every write.
+func forExporterOnBrokenDisk() *exporterSUT {
+	storage := newMemoryStorage()
+	storage.failWrites = true
+	return forExportersOn(storage, 0, "http", []string{"traces", "metrics", "logs", "profiles"}, nil, []string{"route"})
+}
+
 func forExporters(protocol string, signals []string, tune func(*statefulloadbalancingexporter.Config), routingKey []string) *exporterSUT {
+	return forExportersOn(newMemoryStorage(), 0, protocol, signals, tune, routingKey)
+}
+
+func forExportersOn(storage *memoryStorage, last ring.Version, protocol string, signals []string, tune func(*statefulloadbalancingexporter.Config), routingKey []string) *exporterSUT {
 	s := &exporterSUT{
+		storage: storage, last: last,
 		protocol: protocol, signals: signals, routingKey: routingKey, tune: tune,
 		rings: map[ring.Version][]string{}, encodings: map[string]bool{}, keys: map[string][]byte{},
 	}
 	s.logCore, s.logs = observer.New(zap.InfoLevel)
+	headers := validConfig(statefulloadbalancingexporter.NewFactory())
+	if tune != nil {
+		tune(headers)
+	}
+	s.versionHeader, s.tokenHeader = headers.VersionHeader, headers.StartTokenHeader
 	for range 4 {
 		s.receivers = append(s.receivers, s.startReceiver())
 	}
-	s.storage = newMemoryStorage()
 	s.start(0, 1)
 	DeferCleanup(func() {
 		s.Release()
@@ -537,10 +622,12 @@ func (s *exporterSUT) startOnFactory(receivers ...int) {
 	if s.tune != nil {
 		s.tune(config)
 	}
-	s.starts++
 	s.lock.Lock()
 	s.config = config
-	s.rings[s.starts] = config.Receivers.Static
+	if !sameMembers(config.Receivers.Static, s.rings[s.last]) {
+		s.last++
+		s.rings[s.last] = config.Receivers.Static
+	}
 	s.lock.Unlock()
 	// One name in the config across restarts, as a Collector's YAML keeps
 	// it: the test settings would make a new random one each time.
@@ -566,6 +653,11 @@ func (s *exporterSUT) startOnFactory(receivers ...int) {
 		Expect(running.Start(context.Background(), host)).WithOffset(2).To(Succeed())
 		s.running[signal] = running
 	}
+	// The proposer writes the ring the list asks for, unless the disk
+	// takes no writes or the change waits on purpose.
+	if !s.storage.failWrites && !s.changeWaits {
+		Eventually(s.RingInUse).WithOffset(2).Should(Equal(s.last))
+	}
 }
 
 func (s *exporterSUT) addressesOf(receivers []int) []string {
@@ -582,6 +674,13 @@ func (s *exporterSUT) addressesOf(receivers []int) []string {
 func (s *exporterSUT) RestartWith(receivers ...int) {
 	s.shutDownAll()
 	s.start(receivers...)
+}
+
+// RestartWithStuckChange restarts with the given receivers, where a
+// change cannot finish, and does not wait for it.
+func (s *exporterSUT) RestartWithStuckChange(receivers ...int) {
+	s.changeWaits = true
+	s.RestartWith(receivers...)
 }
 
 // ShutDown stops the exporter of one pipeline.
@@ -927,6 +1026,35 @@ func (s *exporterSUT) SendProfilesKeyedOnResource(values ...string) {
 }
 
 // DroppedBatches counts the batches the Collector logged as dropped.
+// Logged lists what the Collector logged.
+func (s *exporterSUT) Logged() []string {
+	var messages []string
+	for _, entry := range s.logs.All() {
+		messages = append(messages, entry.Message)
+	}
+	return messages
+}
+
+// RingInUse is the version of the ring the in_memory store keeps on disk.
+func (s *exporterSUT) RingInUse() ring.Version {
+	var state struct {
+		Current ring.Version `json:"current"`
+	}
+	if value := s.storage.ring(); len(value) > 0 {
+		Expect(json.Unmarshal(value, &state)).To(Succeed())
+	}
+	return state.Current
+}
+
+// Admits says whether receiver i lets data at version v through.
+func (s *exporterSUT) Admits(i int, v ring.Version) bool {
+	done, ok := s.receivers[i].guard.Admit(v)
+	if ok {
+		done()
+	}
+	return ok
+}
+
 func (s *exporterSUT) DroppedBatches() int {
 	return s.logs.FilterMessageSnippet("Dropping data").Len()
 }
@@ -1242,18 +1370,21 @@ func (s *exporterSUT) Encodings() []string {
 // startReceiver starts one fake receiver, with an HTTP or a gRPC server
 // as the protocol says.
 func (s *exporterSUT) startReceiver() *fakeReceiver {
-	receiver := &fakeReceiver{}
+	guard, err := receiver.NewGuard(s.versionHeader, s.tokenHeader)
+	Expect(err).WithOffset(2).NotTo(HaveOccurred())
+	receiver := &fakeReceiver{guard: guard}
 	if s.protocol == "http" {
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		server := httptest.NewServer(guard.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			s.receiveHTTP(receiver, w, r)
-		}))
+		})))
 		receiver.address, receiver.stop = server.URL, server.Close
 		DeferCleanup(server.Close)
 		return receiver
 	}
 	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	Expect(err).WithOffset(2).NotTo(HaveOccurred())
-	server := grpc.NewServer(grpc.StatsHandler(encodingRecorder{s}))
+	server := grpc.NewServer(grpc.StatsHandler(encodingRecorder{s}),
+		grpc.UnaryInterceptor(guardInterceptor(guard, s.versionHeader, s.tokenHeader)))
 	fake := &grpcReceiver{s: s, receiver: receiver}
 	ptraceotlp.RegisterGRPCServer(server, fake)
 	pmetricotlp.RegisterGRPCServer(server, &grpcMetrics{grpcReceiver: fake})
@@ -1309,7 +1440,7 @@ func (s *exporterSUT) receive(receiver *fakeReceiver, versionText, path string, 
 
 func (s *exporterSUT) receiveHTTP(receiver *fakeReceiver, w http.ResponseWriter, r *http.Request) {
 	defer GinkgoRecover()
-	answer, redirectTo := s.receive(receiver, r.Header.Get(s.versionHeader()), r.URL.Path, func() []byte { return s.readBody(r) })
+	answer, redirectTo := s.receive(receiver, r.Header.Get(s.versionHeader), r.URL.Path, func() []byte { return s.readBody(r) })
 	switch answer {
 	case redirected:
 		w.Header().Set("Location", redirectTo)
@@ -1321,10 +1452,8 @@ func (s *exporterSUT) receiveHTTP(receiver *fakeReceiver, w http.ResponseWriter,
 	}
 }
 
-func (s *exporterSUT) versionHeader() string {
-	s.lock.Lock()
-	defer s.lock.Unlock()
-	return s.config.VersionHeader
+func sameMembers(a, b []string) bool {
+	return slices.Equal(slices.Sorted(slices.Values(a)), slices.Sorted(slices.Values(b)))
 }
 
 // grpcReceiver is a fake receiver's OTLP gRPC services. It hands each
@@ -1335,10 +1464,16 @@ type grpcReceiver struct {
 	receiver *fakeReceiver
 }
 
+// fenceCall marks a fence call the guard has answered.
+type fenceCall struct{}
+
 func (g *grpcReceiver) answer(ctx context.Context, path string, body []byte) error {
 	defer GinkgoRecover()
+	if ctx.Value(fenceCall{}) != nil {
+		return nil
+	}
 	incoming, _ := metadata.FromIncomingContext(ctx)
-	versions := incoming.Get(g.s.versionHeader())
+	versions := incoming.Get(strings.ToLower(g.s.versionHeader))
 	Expect(versions).To(HaveLen(1))
 	if answer, _ := g.s.receive(g.receiver, versions[0], path, func() []byte { return body }); answer == refused {
 		return status.Error(codes.Unavailable, "refused")
@@ -1406,6 +1541,44 @@ func (encodingRecorder) TagConn(ctx context.Context, _ *stats.ConnTagInfo) conte
 }
 
 func (encodingRecorder) HandleConn(context.Context, stats.ConnStats) {}
+
+// guardInterceptor puts the real guard in front of a fake gRPC receiver,
+// as the ring_guard extension does: an empty export is a fence call, any
+// other passes only at or above the floor, and a closed guard names its
+// start token.
+func guardInterceptor(guard *receiver.Guard, versionHeader, tokenHeader string) grpc.UnaryServerInterceptor {
+	versionHeader, tokenHeader = strings.ToLower(versionHeader), strings.ToLower(tokenHeader)
+	return func(ctx context.Context, request any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		incoming, _ := metadata.FromIncomingContext(ctx)
+		v, err := ring.ParseVersion(strings.Join(incoming.Get(versionHeader), ","))
+		if err != nil {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+		answer := func(ok bool) error {
+			if token := guard.ClosedToken(); token != "" {
+				Expect(grpc.SetHeader(ctx, metadata.Pairs(tokenHeader, token))).To(Succeed())
+			}
+			if !ok {
+				return status.Error(codes.Unavailable, "refused by the guard")
+			}
+			return nil
+		}
+		if request.(interface{ SizeProto() int }).SizeProto() == 0 {
+			if err := answer(guard.Fence(v, strings.Join(incoming.Get(tokenHeader), ","))); err != nil {
+				return nil, err
+			}
+			// The service writes the empty reply in its own encoding; it
+			// sees the call is a fence call and records nothing.
+			return handler(context.WithValue(ctx, fenceCall{}, true), request)
+		}
+		done, ok := guard.Admit(v)
+		if !ok {
+			return nil, answer(false)
+		}
+		defer done()
+		return handler(ctx, request)
+	}
+}
 
 func (s *exporterSUT) readBody(r *http.Request) []byte {
 	var reader io.Reader = r.Body
@@ -1600,9 +1773,35 @@ func (brokenStorage) Close(context.Context) error                        { retur
 type memoryStorage struct {
 	lock    sync.Mutex
 	clients map[string]*memoryClient
+	// seed is what every new client starts with.
+	seed map[string][]byte
+	// failWrites makes every write fail.
+	failWrites bool
 }
 
-func newMemoryStorage() *memoryStorage { return &memoryStorage{clients: map[string]*memoryClient{}} }
+func newMemoryStorage() *memoryStorage {
+	return &memoryStorage{clients: map[string]*memoryClient{}, seed: map[string][]byte{}}
+}
+
+// set puts value under key in every client opened from now on.
+func (m *memoryStorage) set(key, value string) {
+	m.lock.Lock()
+	defer m.lock.Unlock()
+	m.seed[key] = []byte(value)
+}
+
+// ring is the state the exporter's ring client keeps.
+func (m *memoryStorage) ring() []byte {
+	m.lock.Lock()
+	defer m.lock.Unlock()
+	for name, client := range m.clients {
+		if strings.HasSuffix(name, "/ring") {
+			value, _ := client.Get(context.Background(), "state")
+			return value
+		}
+	}
+	return nil
+}
 
 func (*memoryStorage) Start(context.Context, component.Host) error { return nil }
 func (*memoryStorage) Shutdown(context.Context) error              { return nil }
@@ -1613,16 +1812,17 @@ func (m *memoryStorage) GetClient(_ context.Context, kind component.Kind, id com
 	key := kind.String() + "/" + id.String() + "/" + name
 	client, ok := m.clients[key]
 	if !ok {
-		client = &memoryClient{values: map[string][]byte{}}
+		client = &memoryClient{values: maps.Clone(m.seed), failWrites: m.failWrites}
 		m.clients[key] = client
 	}
 	return client, nil
 }
 
 type memoryClient struct {
-	lock   sync.Mutex
-	values map[string][]byte
-	closes int
+	lock       sync.Mutex
+	values     map[string][]byte
+	closes     int
+	failWrites bool
 }
 
 func (m *memoryStorage) closedMoreThanOnce() []string {
@@ -1648,6 +1848,9 @@ func (m *memoryClient) Get(_ context.Context, key string) ([]byte, error) {
 func (m *memoryClient) Set(_ context.Context, key string, value []byte) error {
 	m.lock.Lock()
 	defer m.lock.Unlock()
+	if m.failWrites {
+		return errBrokenStorage
+	}
 	m.values[key] = value
 	return nil
 }

@@ -3,7 +3,14 @@ include .github/scripts/collector.env
 
 # Every Go module here. The core has the standard library only; each
 # Collector component is a module of its own (docs/decisions/scaffold.md).
-MODULES = . exporter/statefulloadbalancingexporter extension/ringguardextension
+MODULES = . exporter/statefulloadbalancingexporter extension/ringguardextension store/storetest store/kube
+# The store tests run in their own module, so the in-memory store they
+# test is counted there (store decision 14).
+CORE = github.com/hotlinehq/otel-stateful-loadbalancer
+# The Kubernetes store's tests run a real Kubernetes API server, of the
+# release contrib's Kubernetes client is built for (store decision 15).
+SETUP_ENVTEST = sigs.k8s.io/controller-runtime/tools/setup-envtest@v0.25.4-0.20261123171039-055e78270477
+ENVTEST_KUBERNETES = 1.37.x
 BUILDER = $(shell go env GOPATH)/bin/builder
 
 .PHONY: test cover lint ocb-check contrib image upstream builder manifest-check tla-break tla-safety tla-check
@@ -12,8 +19,11 @@ BUILDER = $(shell go env GOPATH)/bin/builder
 # request (Peter, 2026-12-09, Q2), and gathers coverage in cover.out.
 test:
 	echo "mode: atomic" > cover.out
+	export KUBEBUILDER_ASSETS=$$(go run $(SETUP_ENVTEST) use $(ENVTEST_KUBERNETES) -p path); \
 	for m in $(MODULES); do \
-		(cd $$m && go test -race -count=1 -covermode=atomic -coverprofile=cover.part ./...) || exit 1; \
+		cover=""; \
+		if [ $$m = store/storetest ]; then cover=-coverpkg=./...,$(CORE)/store; fi; \
+		(cd $$m && go test -race -count=1 -covermode=atomic -coverprofile=cover.part $$cover ./...) || exit 1; \
 		tail -n +2 $$m/cover.part >> cover.out; \
 	done
 

@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
-	"strconv"
+	"slices"
 	"sync"
+	"time"
 
+	"github.com/hotlinehq/otel-stateful-loadbalancer/proposer"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
+	"github.com/hotlinehq/otel-stateful-loadbalancer/store"
+	"github.com/hotlinehq/otel-stateful-loadbalancer/store/kube"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/consumer/consumererror"
 	"go.opentelemetry.io/collector/consumer/consumererror/xconsumererror"
@@ -18,6 +21,8 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/pprofile"
 	"go.opentelemetry.io/collector/pdata/ptrace"
+	"go.uber.org/zap"
+	"k8s.io/client-go/kubernetes"
 )
 
 var (
@@ -30,20 +35,21 @@ var (
 	// ErrNotAStorage refuses to start when the extension named in
 	// queue.storage cannot store anything.
 	ErrNotAStorage = errors.New("queue.storage: the extension is not a storage extension")
-	// ErrStoredVersion refuses to start when the ring version kept on disk
-	// is not a version: guessing could go below what the receivers hold.
-	ErrStoredVersion = errors.New("the ring version kept on disk is not a version")
+	// ErrStoredVersion refuses to start when the ring kept on disk cannot
+	// be read: guessing could go below what the receivers hold.
+	ErrStoredVersion = errors.New("the ring kept on disk cannot be read")
 )
 
-// versionKey is where the in_memory store keeps its version, in the
-// queue's storage (docs/decisions/exporter.md, decision 12).
-const versionKey = "version"
+// errNoRing keeps a batch that comes before the first ring: the queue
+// sends it again once the proposer has written one.
+var errNoRing = errors.New("no ring yet")
 
 // ringExporter sends each part of a batch to its owner in the ring. One
 // serves every pipeline that names it (decision 6): each pipeline starts
 // and shuts it down, and only the first start and the last shutdown do
 // the work. The Collector's queue and retry wrap it: a part not answered
-// 200 comes back and is routed again.
+// 200 comes back and is routed again. It follows the store's ring, and
+// runs the proposer while it holds the role (decision 18).
 type ringExporter struct {
 	config   *Config
 	settings exporter.Settings
@@ -56,9 +62,15 @@ type ringExporter struct {
 	lock      sync.Mutex
 	users     int
 	transport transport
-	stored    storage.Client
-	owners    ring.Ring
-	version   ring.Version
+	// disk is the in_memory store's storage, closed at shutdown.
+	disk storage.Client
+	// stop ends the ring watch and the proposer; running waits for them.
+	stop    context.CancelFunc
+	running sync.WaitGroup
+
+	ringLock sync.RWMutex
+	owners   ring.Ring
+	version  ring.Version
 }
 
 func newRingExporter(config *Config, settings exporter.Settings, forget func()) *ringExporter {
@@ -72,9 +84,9 @@ func newRingExporter(config *Config, settings exporter.Settings, forget func()) 
 	}
 }
 
-// start, the first time, builds the ring from the static receivers, makes
-// the client of the protocol, and takes the next version after the one
-// kept on disk.
+// start, the first time, opens the store and the receivers, makes the
+// client of the protocol, then follows the store's ring and bids for the
+// proposer role.
 func (e *ringExporter) start(ctx context.Context, host component.Host) error {
 	e.lock.Lock()
 	defer e.lock.Unlock()
@@ -93,75 +105,167 @@ func (e *ringExporter) start(ctx context.Context, host component.Host) error {
 }
 
 func (e *ringExporter) begin(ctx context.Context, host component.Host) error {
-	owners, err := ring.New(e.config.Receivers.Static)
+	if static := e.config.Receivers.Static; len(static) > 0 {
+		if _, err := ring.New(static); err != nil {
+			return fmt.Errorf("receivers: %w", err)
+		}
+	}
+	run, stop := context.WithCancel(context.Background())
+	ringStore, where, err := e.open(ctx, run, host)
 	if err != nil {
-		return fmt.Errorf("receivers: %w", err)
+		stop()
+		return err
 	}
 	var sender transport
 	if e.config.Protocol == protocolGRPC {
-		sender, err = newGRPCTransport(ctx, host, e.settings.TelemetrySettings, e.config)
+		sender, err = newGRPCTransport(ctx, host, e.settings.TelemetrySettings, e.config, where.address)
 	} else {
-		sender, err = newHTTPTransport(ctx, host, e.settings.TelemetrySettings, e.config)
+		sender, err = newHTTPTransport(ctx, host, e.settings.TelemetrySettings, e.config, where.address)
 	}
-	if err != nil {
-		return err
+	if err == nil {
+		var watch <-chan store.State
+		if watch, err = ringStore.Watch(run); err == nil {
+			e.transport, e.stop = sender, stop
+			e.running.Add(2)
+			// uncaught: it only reads the store's states and swaps the ring.
+			go e.follow(watch, sender, where)
+			// uncaught: Round only reads and writes the store and sends fence
+			// calls, as the send path does with no catcher.
+			go e.propose(run, ringStore, fencing{receivers: where, transport: sender})
+			return nil
+		}
+		err = errors.Join(err, sender.close())
 	}
-	stored, version, err := e.nextVersion(ctx, host)
-	if err != nil {
-		return errors.Join(err, sender.close())
-	}
-	e.transport, e.owners, e.stored, e.version = sender, owners, stored, version
-	return nil
+	stop()
+	return errors.Join(err, e.closeDisk(ctx))
 }
 
-// nextVersion reads the version kept on disk and keeps the next one, so a
-// restarted sender never sends below what the receivers already hold.
-func (e *ringExporter) nextVersion(ctx context.Context, host component.Host) (storage.Client, ring.Version, error) {
+// open gives the store and the receivers the config names. Kubernetes
+// receivers are followed until run ends.
+func (e *ringExporter) open(ctx, run context.Context, host component.Host) (ringStore, receivers, error) {
+	var client kubernetes.Interface
+	var namespace string
+	if e.config.Store.Kubernetes != nil || e.config.Receivers.Kubernetes != nil {
+		var err error
+		if client, namespace, err = kubernetesClient(); err != nil {
+			return nil, nil, err
+		}
+	}
+	var where receivers = staticReceivers(e.config.Receivers.Static)
+	if e.config.Receivers.Kubernetes != nil {
+		service, inNamespace := serviceAndNamespace(e.config.Receivers.Kubernetes.Service, namespace)
+		pods := kube.NewPods(client, inNamespace, service)
+		if err := pods.Watch(run); err != nil {
+			return nil, nil, err
+		}
+		where = newKubernetesReceivers(pods, e.config, namespace)
+	}
+	if e.config.Store.Kubernetes != nil {
+		if e.config.Store.Kubernetes.Namespace != "" {
+			namespace = e.config.Store.Kubernetes.Namespace
+		}
+		kept, err := kubernetesStore(client, e.settings.ID, namespace)
+		return kept, where, err
+	}
+	disk, err := e.openDisk(ctx, host)
+	if err != nil {
+		return nil, nil, err
+	}
+	kept, err := openDiskStore(ctx, disk)
+	if err != nil {
+		return nil, nil, errors.Join(err, disk.Close(ctx))
+	}
+	e.disk = disk
+	return kept, where, nil
+}
+
+// openDisk opens the in_memory store's storage: the queue's.
+func (e *ringExporter) openDisk(ctx context.Context, host component.Host) (storage.Client, error) {
 	id := component.ID(e.config.Queue.Storage)
 	extension, ok := host.GetExtensions()[id]
 	if !ok {
-		return nil, 0, fmt.Errorf("%w: %s", ErrStorageNotFound, id)
+		return nil, fmt.Errorf("%w: %s", ErrStorageNotFound, id)
 	}
 	storageExtension, ok := extension.(storage.Extension)
 	if !ok {
-		return nil, 0, fmt.Errorf("%w: %s", ErrNotAStorage, id)
+		return nil, fmt.Errorf("%w: %s", ErrNotAStorage, id)
 	}
-	stored, err := storageExtension.GetClient(ctx, component.KindExporter, e.settings.ID, "ring")
-	if err != nil {
-		return nil, 0, err
-	}
-	version, err := e.keepNextVersion(ctx, stored)
-	if err != nil {
-		return nil, 0, errors.Join(err, stored.Close(ctx))
-	}
-	return stored, version, nil
+	return storageExtension.GetClient(ctx, component.KindExporter, e.settings.ID, "ring")
 }
 
-func (*ringExporter) keepNextVersion(ctx context.Context, stored storage.Client) (ring.Version, error) {
-	value, err := stored.Get(ctx, versionKey)
-	if err != nil {
-		return 0, err
+func (e *ringExporter) closeDisk(ctx context.Context) error {
+	if e.disk == nil {
+		return nil
 	}
-	var last ring.Version
-	if len(value) > 0 {
-		last, err = ring.ParseVersion(string(value))
+	err := e.disk.Close(ctx)
+	e.disk = nil
+	return err
+}
+
+// follow uses each ring the store holds, until the watch closes. At each,
+// the transport closes what it holds for receivers in neither ring and no
+// longer wanted, which the proposer calls before they join.
+func (e *ringExporter) follow(watch <-chan store.State, sender transport, where receivers) {
+	defer e.running.Done()
+	for state := range watch {
+		sender.keepOnly(slices.Concat(state.Receivers, state.NextReceivers, where.Wanted()))
+		// A version kept alone by an older build has no receivers: no ring
+		// until the proposer writes one.
+		owners, err := ring.New(state.Receivers)
 		if err != nil {
-			return 0, fmt.Errorf("%w: %w", ErrStoredVersion, err)
+			continue
+		}
+		e.ringLock.Lock()
+		e.owners, e.version = owners, state.Current
+		e.ringLock.Unlock()
+	}
+}
+
+// ring gives the ring in use and its version, or errNoRing before the
+// first.
+func (e *ringExporter) ring() (ring.Ring, ring.Version, error) {
+	e.ringLock.RLock()
+	defer e.ringLock.RUnlock()
+	if e.version == 0 {
+		return ring.Ring{}, 0, errNoRing
+	}
+	return e.owners, e.version, nil
+}
+
+// propose bids for the proposer role, and while it holds it runs a round
+// every 2 seconds, or at once after a round that wrote the store. A new
+// role starts a new proposer, which learns the receivers afresh.
+func (e *ringExporter) propose(run context.Context, s ringStore, fenced fencing) {
+	defer e.running.Done()
+	ticker := time.NewTicker(proposer.Interval)
+	defer ticker.Stop()
+	for {
+		// It fails when run ends; a Kubernetes store also refuses a sender
+		// without a host name, which then leaves the role to the others.
+		role, err := s.BecomeProposer(run)
+		if err != nil {
+			return
+		}
+		rounds := proposer.New(s, fenced)
+		for role.Err() == nil {
+			wrote, err := rounds.Round(role, time.Now())
+			if err != nil && role.Err() == nil {
+				e.settings.Logger.Warn("a ring change round failed; the next round tries again", zap.Error(err))
+			}
+			if wrote {
+				continue
+			}
+			select {
+			case <-role.Done():
+			case <-ticker.C:
+			}
 		}
 	}
-	if last == math.MaxUint64 {
-		// The next would go back to 0, which every receiver refuses.
-		return 0, fmt.Errorf("%w: %d is the largest", ErrStoredVersion, last)
-	}
-	next := last + 1
-	if err := stored.Set(ctx, versionKey, []byte(strconv.FormatUint(uint64(next), 10))); err != nil {
-		return 0, err
-	}
-	return next, nil
 }
 
-// shutdown, the last time, closes the client and the version's storage,
-// and lets the factory forget this exporter.
+// shutdown, the last time, stops following the ring and proposing, closes
+// the client and the in_memory store's storage, and lets the factory
+// forget this exporter.
 func (e *ringExporter) shutdown(ctx context.Context) error {
 	e.lock.Lock()
 	defer e.lock.Unlock()
@@ -173,14 +277,20 @@ func (e *ringExporter) shutdown(ctx context.Context) error {
 		return nil
 	}
 	e.forget()
-	return errors.Join(e.transport.close(), e.stored.Close(ctx))
+	e.stop()
+	e.running.Wait()
+	return errors.Join(e.transport.close(), e.closeDisk(ctx))
 }
 
 func (e *ringExporter) pushTraces(ctx context.Context, traces ptrace.Traces) error {
 	failed := ptrace.NewTraces()
 	var errs []error
-	for owner, part := range splitTraces(traces, e.traceKeys, e.owners) {
-		if err := e.transport.sendTraces(ctx, owner, e.version, part); err != nil {
+	owners, version, err := e.ring()
+	if err != nil {
+		return err
+	}
+	for owner, part := range splitTraces(traces, e.traceKeys, owners) {
+		if err := e.transport.sendTraces(ctx, owner, version, part); err != nil {
 			errs = append(errs, err)
 			part.ResourceSpans().MoveAndAppendTo(failed.ResourceSpans())
 		}
@@ -195,8 +305,12 @@ func (e *ringExporter) pushTraces(ctx context.Context, traces ptrace.Traces) err
 func (e *ringExporter) pushMetrics(ctx context.Context, metrics pmetric.Metrics) error {
 	failed := pmetric.NewMetrics()
 	var errs []error
-	for owner, part := range splitMetrics(metrics, e.metricKeys, e.owners) {
-		if err := e.transport.sendMetrics(ctx, owner, e.version, part); err != nil {
+	owners, version, err := e.ring()
+	if err != nil {
+		return err
+	}
+	for owner, part := range splitMetrics(metrics, e.metricKeys, owners) {
+		if err := e.transport.sendMetrics(ctx, owner, version, part); err != nil {
 			errs = append(errs, err)
 			part.ResourceMetrics().MoveAndAppendTo(failed.ResourceMetrics())
 		}
@@ -210,8 +324,12 @@ func (e *ringExporter) pushMetrics(ctx context.Context, metrics pmetric.Metrics)
 func (e *ringExporter) pushLogs(ctx context.Context, logs plog.Logs) error {
 	failed := plog.NewLogs()
 	var errs []error
-	for owner, part := range splitLogs(logs, e.logKeys, e.owners) {
-		if err := e.transport.sendLogs(ctx, owner, e.version, part); err != nil {
+	owners, version, err := e.ring()
+	if err != nil {
+		return err
+	}
+	for owner, part := range splitLogs(logs, e.logKeys, owners) {
+		if err := e.transport.sendLogs(ctx, owner, version, part); err != nil {
 			errs = append(errs, err)
 			part.ResourceLogs().MoveAndAppendTo(failed.ResourceLogs())
 		}
@@ -225,14 +343,18 @@ func (e *ringExporter) pushLogs(ctx context.Context, logs plog.Logs) error {
 // pushProfiles sends each profile to its owner. A batch that cannot be
 // read is dropped: sending it again would fail again, forever.
 func (e *ringExporter) pushProfiles(ctx context.Context, profiles pprofile.Profiles) error {
-	parts, err := splitProfiles(profiles, e.profileKeys, e.owners)
+	owners, version, err := e.ring()
+	if err != nil {
+		return err
+	}
+	parts, err := splitProfiles(profiles, e.profileKeys, owners)
 	if err != nil {
 		return consumererror.NewPermanent(err)
 	}
 	failed := newProfilesTable()
 	var errs []error
 	for owner, part := range parts {
-		if err := e.transport.sendProfiles(ctx, owner, e.version, part); err != nil {
+		if err := e.transport.sendProfiles(ctx, owner, version, part); err != nil {
 			errs = append(errs, err)
 			// The failed parts share one table again. Merging cannot fail:
 			// splitProfiles built part with a table that holds all it

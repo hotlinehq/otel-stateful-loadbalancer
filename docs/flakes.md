@@ -9,4 +9,4 @@ Rules that keep tests steady:
 
 ## Log
 
-None yet.
+- **2026-12-10, `keeps a restarted pod's keys, and reaches it at its new IP`** (exporter, Kubernetes, over http). Failed once in CI: 10 of 26 spans delivered after 1 second. A restarted receiver starts closed, and the proposer opens it at its next round, up to 2 seconds later, so the default 1-second wait was too short. Fixed: every wait for delivery in `kubernetes_test.go` waits as long as a ring change (`ringChange`).

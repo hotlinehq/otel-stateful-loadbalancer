@@ -3,6 +3,7 @@ package statefulloadbalancingexporter
 import (
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/receiver"
@@ -23,10 +24,14 @@ var (
 	// ErrProtocol refuses a protocol other than grpc and http.
 	ErrProtocol = errors.New("protocol: must be grpc or http")
 	// ErrNoReceivers refuses a config that does not say where the
-	// receivers are.
-	ErrNoReceivers = errors.New("receivers: static must list the receivers' addresses")
-	// ErrNoStore refuses a config that does not say where the ring is kept.
-	ErrNoStore = errors.New("store: in_memory is required")
+	// receivers are, or says it twice.
+	ErrNoReceivers = errors.New("receivers: one of static, a list of the receivers' addresses, or kubernetes is required")
+	// ErrKubernetesReceivers refuses Kubernetes receivers without a
+	// service or a port, or with an address other than ip or dns.
+	ErrKubernetesReceivers = errors.New("receivers.kubernetes: service and port are required, and address must be ip or dns")
+	// ErrNoStore refuses a config that does not say where the ring is
+	// kept, or says it twice.
+	ErrNoStore = errors.New("store: one of in_memory or kubernetes is required")
 	// ErrNoQueueStorage refuses a config whose queue is not on disk: a
 	// restart would lose what is queued.
 	ErrNoQueueStorage = errors.New("queue.storage: the name of a storage extension, such as file_storage, is required")
@@ -36,6 +41,9 @@ var (
 	// ErrVersionHeader refuses a version header name receiver.ValidHeaderName
 	// refuses.
 	ErrVersionHeader = errors.New("version_header: must start with x- and have only letters, digits, dashes, underscores and dots")
+	// ErrStartTokenHeader refuses a start token header name
+	// receiver.ValidHeaderName refuses, or the version header's name.
+	ErrStartTokenHeader = errors.New("start_token_header: must start with x-, have only letters, digits, dashes, underscores and dots, and differ from version_header")
 	// ErrCompression refuses a compression other than gzip and none.
 	ErrCompression = errors.New("compression: must be gzip or none")
 	// ErrTimeout refuses a timeout of zero or less.
@@ -55,6 +63,9 @@ type Config struct {
 	RoutingKey RoutingKeyConfig `mapstructure:"routing_key"`
 	// VersionHeader names the header that carries the ring's version.
 	VersionHeader string `mapstructure:"version_header"`
+	// StartTokenHeader names the header that carries a receiver's start
+	// token, as the receivers' ring_guard names it.
+	StartTokenHeader string `mapstructure:"start_token_header"`
 	// Timeout is how long one request to a receiver may take.
 	Timeout time.Duration `mapstructure:"timeout"`
 	// Compression is gzip or none.
@@ -65,12 +76,42 @@ type Config struct {
 	Queue QueueConfig `mapstructure:"queue"`
 }
 
-// ReceiversConfig says where the receivers are; kubernetes and dns come
-// later.
+// ReceiversConfig says where the receivers are: one of Static or
+// Kubernetes (docs/decisions/exporter.md, decision 11); dns comes later.
 type ReceiversConfig struct {
 	// Static is a fixed list of receiver addresses: such as
-	// http://receiver-0:4318 for http, receiver-0:4317 for grpc.
+	// http://receiver-0:4318 for http, receiver-0:4317 for grpc. A static
+	// receiver is never known to be gone, so a ring change waits until
+	// each old receiver answers.
 	Static []string `mapstructure:"static"`
+	// Kubernetes is the pods a service selects.
+	Kubernetes *KubernetesReceiversConfig `mapstructure:"kubernetes"`
+}
+
+// The ways to reach a Kubernetes receiver (decisions 16 and 17).
+const (
+	// addressIP reaches a pod by its IP, from the pod watch.
+	addressIP = "ip"
+	// addressDNS reaches a pod by pod.service.namespace, which needs a
+	// headless service.
+	addressDNS = "dns"
+)
+
+// KubernetesReceiversConfig is the pods a service selects. The ring holds
+// each pod's name, so a restarted pod keeps its keys; a pod is gone once
+// its pod object is deleted (decision 16).
+type KubernetesReceiversConfig struct {
+	// Service is the service's name, or name.namespace for a service in
+	// another namespace than the sender's.
+	Service string `mapstructure:"service"`
+	// Port is the receivers' OTLP port.
+	Port uint16 `mapstructure:"port"`
+	// Address is ip, the default, or dns (decision 17).
+	Address string `mapstructure:"address"`
+}
+
+func (k *KubernetesReceiversConfig) valid() bool {
+	return k.Service != "" && k.Port != 0 && (k.Address == "" || k.Address == addressIP || k.Address == addressDNS)
 }
 
 // RoutingKeyConfig is the routing key of every signal: Default, unless
@@ -97,16 +138,26 @@ func (r RoutingKeyConfig) valid() bool {
 	return true
 }
 
-// StoreConfig says where the ring is kept; kubernetes comes later.
+// StoreConfig says where the ring is kept: one of InMemory or Kubernetes
+// (docs/decisions/exporter.md, decision 12).
 type StoreConfig struct {
-	// InMemory keeps the ring in this sender, for one sender only. Its
-	// version is kept on disk, in the queue's storage, so a restart never
-	// starts below the version the receivers hold.
+	// InMemory keeps the ring in this sender, for one sender only. The
+	// whole state is kept on disk, in the queue's storage, so a restart
+	// knows the ring its queue was routed with (decision 18).
 	InMemory *InMemoryConfig `mapstructure:"in_memory"`
+	// Kubernetes keeps the ring in a ConfigMap and the proposer role in a
+	// Lease, both named after the exporter, for any number of senders.
+	Kubernetes *KubernetesStoreConfig `mapstructure:"kubernetes"`
 }
 
 // InMemoryConfig has no settings: `in_memory: {}` turns it on.
 type InMemoryConfig struct{}
+
+// KubernetesStoreConfig is where the ConfigMap and the Lease live.
+type KubernetesStoreConfig struct {
+	// Namespace defaults to the sender pod's own.
+	Namespace string `mapstructure:"namespace"`
+}
 
 // QueueConfig is the queue's one setting.
 type QueueConfig struct {
@@ -116,9 +167,10 @@ type QueueConfig struct {
 
 func defaultConfig() component.Config {
 	return &Config{
-		VersionHeader: receiver.DefaultVersionHeader,
-		Timeout:       5 * time.Second,
-		Compression:   configcompression.TypeGzip,
+		VersionHeader:    receiver.DefaultVersionHeader,
+		StartTokenHeader: receiver.DefaultStartTokenHeader,
+		Timeout:          5 * time.Second,
+		Compression:      configcompression.TypeGzip,
 	}
 }
 
@@ -128,10 +180,13 @@ func (c *Config) Validate() error {
 	if c.Protocol != protocolHTTP && c.Protocol != protocolGRPC {
 		errs = append(errs, ErrProtocol)
 	}
-	if len(c.Receivers.Static) == 0 {
+	if (len(c.Receivers.Static) == 0) == (c.Receivers.Kubernetes == nil) {
 		errs = append(errs, ErrNoReceivers)
 	}
-	if c.Store.InMemory == nil {
+	if c.Receivers.Kubernetes != nil && !c.Receivers.Kubernetes.valid() {
+		errs = append(errs, ErrKubernetesReceivers)
+	}
+	if (c.Store.InMemory == nil) == (c.Store.Kubernetes == nil) {
 		errs = append(errs, ErrNoStore)
 	}
 	if c.Queue.Storage == (configstorage.ID{}) {
@@ -142,6 +197,9 @@ func (c *Config) Validate() error {
 	}
 	if !receiver.ValidHeaderName(c.VersionHeader) {
 		errs = append(errs, ErrVersionHeader)
+	}
+	if !receiver.ValidHeaderName(c.StartTokenHeader) || strings.EqualFold(c.StartTokenHeader, c.VersionHeader) {
+		errs = append(errs, ErrStartTokenHeader)
 	}
 	if c.Compression != configcompression.TypeGzip && c.Compression != compressNone {
 		errs = append(errs, ErrCompression)

@@ -13,6 +13,9 @@
     <marker id="arrowBlue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0,0 L10,5 L0,10 z" fill="#2563EB"/>
     </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#059669"/>
+    </marker>
     <filter id="shadow" x="-10%" y="-10%" width="120%" height="130%">
       <feDropShadow dx="0" dy="2" stdDeviation="4" flood-color="#0F172A" flood-opacity="0.08"/>
     </filter>
@@ -35,6 +38,8 @@
     <text x="1598" y="55">Ring change</text>
     <rect x="1250" y="76" width="18" height="18" rx="4" fill="#EEF4FF" stroke="#2563EB" stroke-width="2"/>
     <text x="1278" y="91">Store</text>
+    <rect x="1420" y="76" width="18" height="18" rx="4" fill="#ECFDF5" stroke="#059669" stroke-width="2"/>
+    <text x="1448" y="91">Service discovery</text>
   </g>
 
   <!-- Telemetry sources -->
@@ -79,7 +84,7 @@
     <text x="330" y="544" fill="#164E63">sends with the ring's version</text>
     <text x="330" y="566" fill="#164E63">anything but 200: keep and retry</text>
     <text x="330" y="658" fill="#4C1D95">one sender at a time</text>
-    <text x="330" y="680" fill="#4C1D95">sees the wanted receivers change,</text>
+    <text x="330" y="680" fill="#4C1D95">checks every receiver every 2 seconds,</text>
     <text x="330" y="702" fill="#4C1D95">proposes and commits the new ring</text>
   </g>
   <!-- The hash ring -->
@@ -141,13 +146,26 @@
   <!-- Store -->
   <rect x="900" y="625" width="520" height="180" rx="20" fill="#EEF4FF" stroke="#2563EB" stroke-width="2" filter="url(#shadow)"/>
   <text x="924" y="662" font-size="20" font-weight="700" fill="#1E3A8A">Store</text>
-  <text x="992" y="662" font-size="14" fill="#1E40AF">Kubernetes: a ConfigMap and a Lease</text>
+  <text x="992" y="662" font-size="14" fill="#1E40AF">in_memory, or Kubernetes: a ConfigMap and a Lease</text>
   <g style="white-space: pre" font-size="15" fill="#1E3A8A" font-family="'SF Mono', Menlo, Consolas, monospace">
     <text x="924" y="696">current = 8   [r-0, r-1, r-2]</text>
     <text x="924" y="722">next    = 9   [r-0, r-1, r-2, r-3]</text>
     <text x="924" y="748">proposer:     sender-1 (Lease)</text>
   </g>
-  <text x="924" y="784" font-size="14" fill="#1E40AF">Every write is a compare-and-swap on the versions.</text>
+  <text x="924" y="784" font-size="14" fill="#1E40AF">Holds only the ring; every write is a compare-and-swap.</text>
+  <!-- Service discovery -->
+  <rect x="1490" y="625" width="250" height="180" rx="20" fill="#ECFDF5" stroke="#059669" stroke-width="2" filter="url(#shadow)"/>
+  <text x="1514" y="662" font-size="20" font-weight="700" fill="#065F46">Service discovery</text>
+  <g font-size="14" fill="#047857">
+    <text x="1514" y="692"><tspan font-weight="700">static</tspan>: a fixed list, or</text>
+    <text x="1514" y="714"><tspan font-weight="700">kubernetes</tspan>: a service's pods</text>
+    <text x="1514" y="744">which receivers exist,</text>
+    <text x="1514" y="764">how to reach them,</text>
+    <text x="1514" y="784">which are gone for good</text>
+  </g>
+  <!-- Proposer asks service discovery -->
+  <path d="M560,722 L560,820 L1615,820 L1615,809" fill="none" stroke="#059669" stroke-width="2.5" marker-end="url(#arrowGreen)"/>
+  <text x="1160" y="838" font-size="13" font-weight="700" fill="#047857" text-anchor="middle">wanted? gone?</text>
   <!-- Proposer writes the store -->
   <path d="M790,690 L896,700" fill="none" stroke="#7C3AED" stroke-width="2.5" marker-end="url(#arrowPurple)"/>
   <text x="800" y="728" font-size="13" font-weight="700" fill="#5B21B6">propose,</text>
@@ -165,8 +183,8 @@
     <text x="1534" y="321">for one routing key</text>
     <circle cx="1520" cy="356" r="5" fill="#22C55E"/><text x="1534" y="361">Ring changes are</text>
     <text x="1534" y="381">automatic</text>
-    <circle cx="1520" cy="416" r="5" fill="#22C55E"/><text x="1534" y="421">OTLP over HTTP,</text>
-    <text x="1534" y="441">one extra header</text>
+    <circle cx="1520" cy="416" r="5" fill="#22C55E"/><text x="1534" y="421">OTLP over HTTP or</text>
+    <text x="1534" y="441">gRPC, one extra header</text>
     <circle cx="1520" cy="476" r="5" fill="#22C55E"/><text x="1534" y="481">Same ring as the</text>
     <text x="1534" y="501">upstream exporter</text>
   </g>
@@ -192,8 +210,8 @@
     <text x="80" y="942">with the new list of receivers.</text>
     <text x="510" y="920">The proposer calls each receiver of ring 8:</text>
     <text x="510" y="942">it raises its floor to 9, then answers 200.</text>
-    <text x="940" y="920">When all have answered, or are</text>
-    <text x="940" y="942">really gone, it writes current = 9.</text>
+    <text x="940" y="920">When all have answered, or service</text>
+    <text x="940" y="942">discovery says gone, it writes current = 9.</text>
     <text x="1370" y="920">Each sender builds ring 9 and sends</text>
     <text x="1370" y="942">with version 9. Until then: 503, retry.</text>
   </g>
