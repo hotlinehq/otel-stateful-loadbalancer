@@ -27,9 +27,6 @@ type Store interface {
 	// (store.ErrConflict), and only a proposal or a commit
 	// (store.ErrNotAStep).
 	Swap(ctx context.Context, from, to store.State) error
-	// Gone returns those of receivers that can never accept a request
-	// again.
-	Gone(ctx context.Context, receivers []string) ([]string, error)
 	// BecomeProposer waits until this process holds the proposer role; the
 	// context it returns ends when the role is lost or ctx ends.
 	BecomeProposer(ctx context.Context) (context.Context, error)
@@ -40,10 +37,6 @@ type Subject struct {
 	// Store and SecondProcess are two processes on the same stored state.
 	Store         Store
 	SecondProcess Store
-	// DeleteReceiver makes a receiver gone, as deleting its pod does;
-	// CreateReceiver makes one of that name present again.
-	DeleteReceiver func(name string)
-	CreateReceiver func(name string)
 }
 
 // ItKeepsTheStorePromises adds the promises as tests to the Describe or
@@ -123,18 +116,6 @@ func ItKeepsTheStorePromises(start func() Subject) {
 		watch := sut.WatchUntilStopped()
 		sut.StopWatching()
 		Eventually(watch).Should(BeClosed())
-	})
-
-	It("says which receivers are really gone", func() {
-		sut.DeleteReceiver("r-1")
-		Eventually(sut.Gone).WithArguments("r-0", "r-1", "r-2").Should(Equal([]string{"r-1"}))
-	})
-
-	It("no longer counts a receiver as gone once one of its name is created again", func() {
-		sut.DeleteReceiver("r-1")
-		Eventually(sut.Gone).WithArguments("r-1").Should(Equal([]string{"r-1"}))
-		sut.CreateReceiver("r-1")
-		Eventually(sut.Gone).WithArguments("r-0", "r-1", "r-2").Should(BeEmpty())
 	})
 
 	It("gives the proposer role to one process at a time", func() {
@@ -275,16 +256,6 @@ func (s *storeSUT) WatchUntilStopped() <-chan store.State {
 }
 
 func (s *storeSUT) StopWatching() { s.stopWatch() }
-
-func (s *storeSUT) DeleteReceiver(name string) { s.subject.DeleteReceiver(name) }
-
-func (s *storeSUT) CreateReceiver(name string) { s.subject.CreateReceiver(name) }
-
-func (s *storeSUT) Gone(receivers ...string) []string {
-	gone, err := s.subject.Store.Gone(context.Background(), receivers)
-	Expect(err).WithOffset(1).NotTo(HaveOccurred())
-	return gone
-}
 
 // BecomeProposer waits until name, in the first process, holds the role.
 func (s *storeSUT) BecomeProposer(name string) context.Context {

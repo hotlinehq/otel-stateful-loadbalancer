@@ -8,12 +8,10 @@ import (
 
 // Memory is the store that keeps the state in this process, for one
 // sender alone and for tests of the other parts. It keeps every store's
-// promises (store/storetest). Delete stands for a receiver's pod being deleted, and
-// Create for a new one of the same name.
+// promises (store/storetest).
 type Memory struct {
 	lock     sync.Mutex
 	state    State
-	gone     map[string]bool
 	watchers map[chan State]bool
 	// proposer holds one token while the role is held.
 	proposer chan struct{}
@@ -23,7 +21,6 @@ type Memory struct {
 func NewMemory(start State) *Memory {
 	return &Memory{
 		state:    start.clone(),
-		gone:     map[string]bool{},
 		watchers: map[chan State]bool{},
 		proposer: make(chan struct{}, 1),
 	}
@@ -66,34 +63,6 @@ func (m *Memory) Swap(_ context.Context, from, to State) error {
 	m.state.Next, m.state.NextReceivers = to.Next, slices.Clone(to.NextReceivers)
 	m.changed()
 	return nil
-}
-
-// Delete marks a receiver as gone for good.
-func (m *Memory) Delete(receiver string) {
-	m.lock.Lock()
-	defer m.lock.Unlock()
-	m.gone[receiver] = true
-}
-
-// Create marks a receiver of that name as present again, as a new pod
-// with the same name is.
-func (m *Memory) Create(receiver string) {
-	m.lock.Lock()
-	defer m.lock.Unlock()
-	delete(m.gone, receiver)
-}
-
-// Gone returns those of receivers that were deleted.
-func (m *Memory) Gone(_ context.Context, receivers []string) ([]string, error) {
-	m.lock.Lock()
-	defer m.lock.Unlock()
-	var gone []string
-	for _, receiver := range receivers {
-		if m.gone[receiver] {
-			gone = append(gone, receiver)
-		}
-	}
-	return gone, nil
 }
 
 // BecomeProposer waits for the role; it is given up when ctx ends.

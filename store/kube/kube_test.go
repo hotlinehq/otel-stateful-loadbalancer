@@ -20,9 +20,8 @@ import (
 )
 
 // The Kubernetes store, against a real Kubernetes API server: the state in
-// one ConfigMap, the proposer role in one Lease, and a receiver gone only
-// when its pod object is deleted (docs/decisions/store.md, decisions 14
-// and 15).
+// one ConfigMap and the proposer role in one Lease (docs/decisions/store.md,
+// decisions 14 and 15).
 var _ = Describe("The Kubernetes store", Ordered, func() {
 	// One API server for every test, as starting one takes seconds; each
 	// test has a namespace of its own.
@@ -30,17 +29,14 @@ var _ = Describe("The Kubernetes store", Ordered, func() {
 	BeforeAll(func() { server = startAPIServer() })
 
 	storetest.ItKeepsTheStorePromises(func() storetest.Subject {
-		sut := server.forNamespaceWithPods("r-0", "r-1", "r-2")
+		sut := server.forNamespace()
 		sut.StartAtRing(8, "r-0", "r-1", "r-2")
-		return storetest.Subject{
-			Store: sut.Process("first"), SecondProcess: sut.Process("second"),
-			DeleteReceiver: sut.DeletePod, CreateReceiver: sut.CreatePod,
-		}
+		return storetest.Subject{Store: sut.Process("first"), SecondProcess: sut.Process("second")}
 	})
 
 	Context("with no ring written yet", func() {
 		var sut *kubeSUT
-		BeforeEach(func() { sut = server.forNamespaceWithPods() })
+		BeforeEach(func() { sut = server.forNamespace() })
 
 		It("reads an empty state, and writes the first ring", func() {
 			Expect(sut.Read()).To(Equal(store.State{}))
@@ -59,28 +55,26 @@ var _ = Describe("The Kubernetes store", Ordered, func() {
 
 	Context("when it cannot reach the Kubernetes API server", func() {
 		It("gives the API server's error, never a state or a guess", func() {
-			sut := server.forNamespaceWithPods()
+			sut := server.forNamespace()
 			process := sut.UnreachableProcess()
 			_, err := process.Read(context.Background())
 			Expect(err).To(HaveOccurred())
 			Expect(process.Swap(context.Background(), store.State{}, store.State{Next: 1})).NotTo(Succeed())
 			_, err = process.Watch(context.Background())
 			Expect(err).To(HaveOccurred())
-			_, err = process.Gone(context.Background(), []string{"r-0"})
-			Expect(err).To(HaveOccurred())
 		})
 	})
 
 	Context("without a name for this process", func() {
 		It("refuses to bid for the proposer role, as the Lease could not say who holds it", func() {
-			_, err := server.forNamespaceWithPods().Process("").BecomeProposer(context.Background())
+			_, err := server.forNamespace().Process("").BecomeProposer(context.Background())
 			Expect(err).To(HaveOccurred())
 		})
 	})
 
 	Context("with a state it cannot read", func() {
 		It("refuses to read it, rather than guess a ring", func() {
-			sut := server.forNamespaceWithPods()
+			sut := server.forNamespace()
 			sut.WriteConfigMap(map[string]string{"state": "not a state"})
 			Expect(sut.TryRead()).To(MatchError(kube.ErrUnreadable))
 		})
@@ -93,6 +87,18 @@ type apiServer struct {
 	config     *rest.Config
 	namespaces int
 }
+
+// newNamespace makes a namespace no other test uses, and gives a client.
+func (a *apiServer) newNamespace() kubernetes.Interface {
+	a.namespaces++
+	client := kubernetes.NewForConfigOrDie(a.config)
+	_, err := client.CoreV1().Namespaces().Create(context.Background(),
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: a.lastNamespace()}}, metav1.CreateOptions{})
+	Expect(err).WithOffset(2).NotTo(HaveOccurred())
+	return client
+}
+
+func (a *apiServer) lastNamespace() string { return fmt.Sprintf("ring-%d", a.namespaces) }
 
 func startAPIServer() *apiServer {
 	Expect(os.Getenv("KUBEBUILDER_ASSETS")).WithOffset(1).NotTo(BeEmpty(), "run make test, which downloads the Kubernetes API server for tests")
@@ -109,17 +115,10 @@ type kubeSUT struct {
 	namespace string
 }
 
-// forNamespaceWithPods makes a namespace of its own, with a pod for each
-// receiver name.
-func (a *apiServer) forNamespaceWithPods(pods ...string) *kubeSUT {
-	a.namespaces++
-	s := &kubeSUT{config: a.config, client: kubernetes.NewForConfigOrDie(a.config), namespace: fmt.Sprintf("ring-%d", a.namespaces)}
-	_, err := s.client.CoreV1().Namespaces().Create(context.Background(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: s.namespace}}, metav1.CreateOptions{})
-	Expect(err).WithOffset(1).NotTo(HaveOccurred())
-	for _, pod := range pods {
-		s.CreatePod(pod)
-	}
-	return s
+// forNamespace makes a namespace of its own.
+func (a *apiServer) forNamespace() *kubeSUT {
+	client := a.newNamespace()
+	return &kubeSUT{config: a.config, client: client, namespace: a.lastNamespace()}
 }
 
 // Process is one sender's view of the store, with its own client.
@@ -175,21 +174,5 @@ func (s *kubeSUT) Read() store.State {
 func (s *kubeSUT) WriteConfigMap(data map[string]string) {
 	_, err := s.client.CoreV1().ConfigMaps(s.namespace).Create(context.Background(),
 		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "latency"}, Data: data}, metav1.CreateOptions{})
-	Expect(err).WithOffset(1).NotTo(HaveOccurred())
-}
-
-func (s *kubeSUT) CreatePod(name string) {
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: name},
-		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "receiver", Image: "receiver"}}},
-	}
-	_, err := s.client.CoreV1().Pods(s.namespace).Create(context.Background(), pod, metav1.CreateOptions{})
-	Expect(err).WithOffset(1).NotTo(HaveOccurred())
-}
-
-// DeletePod deletes a pod at once, as the kubelet does once it stopped.
-func (s *kubeSUT) DeletePod(name string) {
-	now := int64(0)
-	err := s.client.CoreV1().Pods(s.namespace).Delete(context.Background(), name, metav1.DeleteOptions{GracePeriodSeconds: &now})
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 }

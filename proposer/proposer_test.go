@@ -162,15 +162,15 @@ var _ = Describe("The proposer", func() {
 			Expect(sut.Accepts("r-0", 8)).To(BeFalse())
 		})
 
-		It("does not commit when the store cannot say which receivers are gone", func() {
+		It("does not commit when it cannot learn which receivers are gone", func() {
 			sut.Wait(4 * time.Second)
 			sut.Stop("r-2")
 			sut.Want("r-0", "r-1")
 			sut.WaitUntilPending(9)
-			sut.BreakGone()
+			sut.BreakGoneCheck()
 			sut.Delete("r-2")
 			sut.Wait(2 * time.Second)
-			Expect(sut.LastError()).To(MatchError(errStoreDown))
+			Expect(sut.LastError()).To(MatchError(errGoneUnknown))
 			Expect(sut.Stored().Current).To(Equal(ring.Version(8)))
 		})
 	})
@@ -207,7 +207,7 @@ func forState(start store.State, wanted []string) *proposerSUT {
 	s := &proposerSUT{
 		memory:    memory,
 		store:     &breakableStore{Memory: memory, readsLeft: -1},
-		receivers: &fakeReceivers{guards: map[string]*receiver.Guard{}, stopped: map[string]bool{}, calls: map[string]int{}},
+		receivers: &fakeReceivers{guards: map[string]*receiver.Guard{}, stopped: map[string]bool{}, calls: map[string]int{}, deleted: map[string]bool{}},
 		now:       time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC),
 		seen:      start,
 	}
@@ -239,10 +239,7 @@ func (s *proposerSUT) Start(name string) { s.receivers.setStopped(name, false) }
 func (s *proposerSUT) Restart(name string) { s.receivers.start(name) }
 
 // Delete deletes a receiver's pod: it is gone for good.
-func (s *proposerSUT) Delete(name string) {
-	s.Stop(name)
-	s.memory.Delete(name)
-}
+func (s *proposerSUT) Delete(name string) { s.receivers.delete(name) }
 
 // ReplaceProposer starts a new proposer that knows nothing, as when the
 // role moves to another sender.
@@ -314,21 +311,18 @@ func (s *proposerSUT) ForgetCalls()            { s.receivers.forgetCalls() }
 
 // BreakStoreAfterReads lets n reads through, then fails every read.
 func (s *proposerSUT) BreakStoreAfterReads(n int) { s.store.setReadsLeft(n) }
-func (s *proposerSUT) BreakGone()                 { s.store.setGoneBroken(true) }
-func (s *proposerSUT) RepairStore() {
-	s.store.setReadsLeft(-1)
-	s.store.setGoneBroken(false)
-}
+func (s *proposerSUT) RepairStore()               { s.store.setReadsLeft(-1) }
 
-// breakableStore is the in-memory store with reads or the gone question
-// failing on demand.
+// BreakGoneCheck makes asking which receivers are gone fail.
+func (s *proposerSUT) BreakGoneCheck() { s.receivers.breakGone() }
+
+// breakableStore is the in-memory store with reads failing on demand.
 type breakableStore struct {
 	*store.Memory
 
 	lock sync.Mutex
 	// readsLeft is how many reads still work; -1 for all of them.
-	readsLeft  int
-	goneBroken bool
+	readsLeft int
 }
 
 func (b *breakableStore) Read(ctx context.Context) (store.State, error) {
@@ -344,26 +338,10 @@ func (b *breakableStore) Read(ctx context.Context) (store.State, error) {
 	return b.Memory.Read(ctx)
 }
 
-func (b *breakableStore) Gone(ctx context.Context, receivers []string) ([]string, error) {
-	b.lock.Lock()
-	broken := b.goneBroken
-	b.lock.Unlock()
-	if broken {
-		return nil, errStoreDown
-	}
-	return b.Memory.Gone(ctx, receivers)
-}
-
 func (b *breakableStore) setReadsLeft(n int) {
 	b.lock.Lock()
 	defer b.lock.Unlock()
 	b.readsLeft = n
-}
-
-func (b *breakableStore) setGoneBroken(broken bool) {
-	b.lock.Lock()
-	defer b.lock.Unlock()
-	b.goneBroken = broken
 }
 
 // fakeReceivers answers fence calls as receivers do over the wire: through
@@ -374,9 +352,15 @@ type fakeReceivers struct {
 	guards  map[string]*receiver.Guard
 	stopped map[string]bool
 	calls   map[string]int
+	// deleted are the receivers whose pod is deleted.
+	deleted    map[string]bool
+	goneBroken bool
 }
 
-var errNoAnswer = errors.New("no answer")
+var (
+	errNoAnswer    = errors.New("no answer")
+	errGoneUnknown = errors.New("cannot tell which receivers are gone")
+)
 
 func (f *fakeReceivers) Wanted() []string {
 	f.lock.Lock()
@@ -397,6 +381,35 @@ func (f *fakeReceivers) Fence(_ context.Context, name string, v ring.Version, to
 	}
 	fenced := guard.Fence(v, token)
 	return fenced, guard.ClosedToken(), nil
+}
+
+func (f *fakeReceivers) Gone(_ context.Context, names []string) ([]string, error) {
+	f.lock.Lock()
+	defer f.lock.Unlock()
+	if f.goneBroken {
+		return nil, errGoneUnknown
+	}
+	var gone []string
+	for _, name := range names {
+		if f.deleted[name] {
+			gone = append(gone, name)
+		}
+	}
+	return gone, nil
+}
+
+// delete stops a receiver for good, as deleting its pod does.
+func (f *fakeReceivers) delete(name string) {
+	f.lock.Lock()
+	defer f.lock.Unlock()
+	f.stopped[name] = true
+	f.deleted[name] = true
+}
+
+func (f *fakeReceivers) breakGone() {
+	f.lock.Lock()
+	defer f.lock.Unlock()
+	f.goneBroken = true
 }
 
 func (f *fakeReceivers) start(name string) {

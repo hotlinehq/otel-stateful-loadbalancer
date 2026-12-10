@@ -35,7 +35,6 @@ const (
 type Store interface {
 	Read(ctx context.Context) (store.State, error)
 	Swap(ctx context.Context, from, to store.State) error
-	Gone(ctx context.Context, receivers []string) ([]string, error)
 }
 
 // Receivers is what the proposer needs to know of the receivers and to
@@ -47,6 +46,10 @@ type Receivers interface {
 	// token or "". fenced is true when it answered 200; startToken is the
 	// token it names while it is closed. An error means it did not answer.
 	Fence(ctx context.Context, receiver string, v ring.Version, token string) (fenced bool, startToken string, err error)
+	// Gone returns those of receivers that can never accept a request
+	// again, such as a deleted pod. Where that cannot be known, none is
+	// gone, and the proposer waits until each answers.
+	Gone(ctx context.Context, receivers []string) ([]string, error)
 }
 
 // Proposer keeps what it learnt from its fence calls. Make a new one each
@@ -159,7 +162,7 @@ func (p *Proposer) commit(ctx context.Context, state store.State) error {
 	var gone []string
 	if len(waiting) > 0 {
 		var err error
-		if gone, err = p.store.Gone(ctx, waiting); err != nil {
+		if gone, err = p.receivers.Gone(ctx, waiting); err != nil {
 			return err
 		}
 	}

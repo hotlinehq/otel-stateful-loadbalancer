@@ -1,8 +1,8 @@
 // Package kube is the Kubernetes store (docs/decisions/store.md, decision
 // 15; exporter decision 12): the state in one ConfigMap, written with
 // compare-and-swap on the versions and the ConfigMap's resourceVersion,
-// and the proposer role in one Lease, both named after the exporter. A
-// receiver is gone only when its pod object is deleted.
+// and the proposer role in one Lease, both named after the exporter. Pods
+// are the receivers a service selects.
 package kube
 
 import (
@@ -188,23 +188,6 @@ func (s *Store) Watch(ctx context.Context) (<-chan store.State, error) {
 func equal(a, b store.State) bool {
 	return a.Current == b.Current && a.Next == b.Next &&
 		slices.Equal(a.Receivers, b.Receivers) && slices.Equal(a.NextReceivers, b.NextReceivers)
-}
-
-// Gone returns those of receivers whose pod object is deleted. A pod that
-// is only not ready is not gone: it may still accept a request.
-func (s *Store) Gone(ctx context.Context, receivers []string) ([]string, error) {
-	var gone []string
-	for _, receiver := range receivers {
-		_, err := s.client.CoreV1().Pods(s.namespace).Get(ctx, receiver, metav1.GetOptions{})
-		if apierrors.IsNotFound(err) {
-			gone = append(gone, receiver)
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-	}
-	return gone, nil
 }
 
 // BecomeProposer waits until this process holds the Lease. The context it
