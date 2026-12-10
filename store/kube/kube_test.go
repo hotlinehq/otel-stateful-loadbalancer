@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -15,18 +14,18 @@ import (
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store/kube"
+	"github.com/hotlinehq/otel-stateful-loadbalancer/store/kube/kubetest"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store/storetest"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
-	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
 
-// The Kubernetes store, against a real Kubernetes API server: the state in
+// The Kubernetes store, against a fake Kubernetes API server: the state in
 // one ConfigMap and the proposer role in one Lease (docs/decisions/store.md,
 // decisions 14 and 15).
 var _ = Describe("The Kubernetes store", Ordered, func() {
@@ -98,8 +97,9 @@ var _ = Describe("The Kubernetes store", Ordered, func() {
 	})
 })
 
-// apiServer is a real Kubernetes API server, run by envtest. make test
-// downloads it and names its folder in KUBEBUILDER_ASSETS.
+// apiServer is a fake Kubernetes API server (package kubetest): it
+// answers the calls the store makes, and refuses an update made from an
+// old copy, as the real one does.
 type apiServer struct {
 	config     *rest.Config
 	namespaces int
@@ -118,12 +118,9 @@ func (a *apiServer) newNamespace() kubernetes.Interface {
 func (a *apiServer) lastNamespace() string { return fmt.Sprintf("ring-%d", a.namespaces) }
 
 func startAPIServer() *apiServer {
-	Expect(os.Getenv("KUBEBUILDER_ASSETS")).WithOffset(1).NotTo(BeEmpty(), "run make test, which downloads the Kubernetes API server for tests")
-	environment := &envtest.Environment{}
-	config, err := environment.Start()
-	Expect(err).WithOffset(1).NotTo(HaveOccurred())
-	DeferCleanup(environment.Stop)
-	return &apiServer{config: config}
+	server := kubetest.Start()
+	DeferCleanup(server.Close)
+	return &apiServer{config: server.Config()}
 }
 
 type kubeSUT struct {
