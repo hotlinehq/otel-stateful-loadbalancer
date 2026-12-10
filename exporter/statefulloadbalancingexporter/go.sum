@@ -139,6 +139,8 @@ go.opentelemetry.io/collector/consumer v1.72.0 h1:ZveAZqLNQmX31dupyvHDbU2l39yL+W
 go.opentelemetry.io/collector/consumer v1.72.0/go.mod h1:s3rqgdlCzp1C/R6kdIhYkbHQFrhLJzlnnewfaPQVEN8=
 go.opentelemetry.io/collector/consumer/consumererror v0.166.0 h1:ER2+dFmTHXNrbS6uCOfqOmRvjxUfcwtx1AR1y/m1O0g=
 go.opentelemetry.io/collector/consumer/consumererror v0.166.0/go.mod h1:RutqhI8LMUuU1VhTXHJtl1iFxAUlOoSqm7SvbZgKoUU=
+go.opentelemetry.io/collector/consumer/consumererror/xconsumererror v0.166.0 h1:dZ6HT6CXwnMCm/0rSFpMQv5628/Yvl/WMgGgasecCFs=
+go.opentelemetry.io/collector/consumer/consumererror/xconsumererror v0.166.0/go.mod h1:rL+dMi7R+fzphW9mjkf0C19fruT0m3iU7GvI2eQH4vE=
 go.opentelemetry.io/collector/consumer/consumertest v0.166.0 h1:7aRtxQ0zEo3ER6pPxWE7616lvf4nNh8uJ+l9mARNKbk=
 go.opentelemetry.io/collector/consumer/consumertest v0.166.0/go.mod h1:C8Ljt8ZYoQe5JIKpTKS8iOjKswTcHBWUjVlP0FFu62s=
 go.opentelemetry.io/collector/consumer/xconsumer v0.166.0 h1:0YPpL99WAp1vwkcSHF4VAlIEf0PZ0mmBNwQqsLxYuZo=
@@ -147,6 +149,8 @@ go.opentelemetry.io/collector/exporter v1.72.0 h1:dKPFGc9VlpkxajcEpJa9MittffVEYW
 go.opentelemetry.io/collector/exporter v1.72.0/go.mod h1:KVLB3vh3AekQKVWZA56ivzauH+Vm2O6E9QfHEsCGctE=
 go.opentelemetry.io/collector/exporter/exporterhelper v0.166.0 h1:E0EWSexPOCa0r5WpdwyOdiy9Q84izwAIW1ORiWZ37cs=
 go.opentelemetry.io/collector/exporter/exporterhelper v0.166.0/go.mod h1:Iz8c/5Y2BCCudnZk07GMJswHDEPr9v7gbaT5tqlHQWA=
+go.opentelemetry.io/collector/exporter/exporterhelper/xexporterhelper v0.166.0 h1:VIgXmZp08no+v8mzGqNMnV9z70MhR17TpuCzfIsKBY4=
+go.opentelemetry.io/collector/exporter/exporterhelper/xexporterhelper v0.166.0/go.mod h1:sQunE9qITIdPS2jqEMROeybK7PUEMSidkn//XFR+JVA=
 go.opentelemetry.io/collector/exporter/exportertest v0.166.0 h1:7SfrDX0D6m+nuNSgIE54uYFYKpek6eYpBcudD7qJu2E=
 go.opentelemetry.io/collector/exporter/exportertest v0.166.0/go.mod h1:2yqXr+yOV+ASlUhU9epUGx//99QVsVx78YDLKr0OyOo=
 go.opentelemetry.io/collector/exporter/xexporter v0.166.0 h1:mkPqD3YfhuFndmi7dPgmptS1TbYK5aNsy73b4K+ySJg=

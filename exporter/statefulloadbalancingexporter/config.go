@@ -30,9 +30,9 @@ var (
 	// ErrNoQueueStorage refuses a config whose queue is not on disk: a
 	// restart would lose what is queued.
 	ErrNoQueueStorage = errors.New("queue.storage: the name of a storage extension, such as file_storage, is required")
-	// ErrRoutingKey refuses a routing key that names nothing, or has an
-	// empty name.
-	ErrRoutingKey = errors.New("routing_key: list one or more names, none empty")
+	// ErrRoutingKey refuses a routing key without a default, or a list
+	// that names nothing or has an empty name.
+	ErrRoutingKey = errors.New("routing_key: default and each signal's list need one or more names, none empty")
 	// ErrVersionHeader refuses a version header name receiver.ValidHeaderName
 	// refuses.
 	ErrVersionHeader = errors.New("version_header: must start with x- and have only letters, digits, dashes, underscores and dots")
@@ -52,7 +52,7 @@ type Config struct {
 	// Store says where the ring and its version are kept.
 	Store StoreConfig `mapstructure:"store"`
 	// RoutingKey is the names whose values make a record's key, in order.
-	RoutingKey []string `mapstructure:"routing_key"`
+	RoutingKey RoutingKeyConfig `mapstructure:"routing_key"`
 	// VersionHeader names the header that carries the ring's version.
 	VersionHeader string `mapstructure:"version_header"`
 	// Timeout is how long one request to a receiver may take.
@@ -71,6 +71,30 @@ type ReceiversConfig struct {
 	// Static is a fixed list of receiver addresses: such as
 	// http://receiver-0:4318 for http, receiver-0:4317 for grpc.
 	Static []string `mapstructure:"static"`
+}
+
+// RoutingKeyConfig is the routing key of every signal: Default, unless
+// the signal has its own list (docs/decisions/exporter.md, decision 15).
+type RoutingKeyConfig struct {
+	Default  []string `mapstructure:"default"`
+	Traces   []string `mapstructure:"traces"`
+	Metrics  []string `mapstructure:"metrics"`
+	Logs     []string `mapstructure:"logs"`
+	Profiles []string `mapstructure:"profiles"`
+}
+
+// valid says whether Default names something, and each list a signal
+// has names something too; no name is empty.
+func (r RoutingKeyConfig) valid() bool {
+	if r.Default == nil {
+		return false
+	}
+	for _, names := range [][]string{r.Default, r.Traces, r.Metrics, r.Logs, r.Profiles} {
+		if names != nil && (len(names) == 0 || slices.Contains(names, "")) {
+			return false
+		}
+	}
+	return true
 }
 
 // StoreConfig says where the ring is kept; kubernetes comes later.
@@ -113,7 +137,7 @@ func (c *Config) Validate() error {
 	if c.Queue.Storage == (configstorage.ID{}) {
 		errs = append(errs, ErrNoQueueStorage)
 	}
-	if len(c.RoutingKey) == 0 || slices.Contains(c.RoutingKey, "") {
+	if !c.RoutingKey.valid() {
 		errs = append(errs, ErrRoutingKey)
 	}
 	if !receiver.ValidHeaderName(c.VersionHeader) {

@@ -27,7 +27,7 @@ _Avoid_: leader, coordinator, controller
 ## Routing
 
 **Routing key**:
-The names whose values decide the owner, for example `[service.instance.id, domain, route]`: attributes of the resource, the scope or the record, or a record's own field such as `trace_id`. Set as `routing_key`; it has no default.
+The names whose values decide the owner, for example `[service.instance.id, domain, route]`: attributes of the resource, the scope or the record, or a record's own field such as `trace_id`. Set as `routing_key.default`, with an optional list of its own for each signal; it has no default value.
 _Avoid_: hash key, partition key, shard key
 
 **Ring**:

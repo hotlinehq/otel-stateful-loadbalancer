@@ -39,12 +39,14 @@ var _ = Describe("The exporter's settings", func() {
 			"protocol":    "http",
 			"receivers":   map[string]any{"static": []any{"http://a:4318", "http://b:4318"}},
 			"store":       map[string]any{"in_memory": map[string]any{}},
-			"routing_key": []any{"service.instance.id", "domain", "route"},
+			"routing_key": map[string]any{"default": []any{"service.instance.id", "domain", "route"}, "traces": []any{"trace_id"}},
 			"queue":       map[string]any{"storage": "file_storage"},
 		})
 		Expect(config.Validate()).To(Succeed())
 		Expect(config.Receivers.Static).To(Equal([]string{"http://a:4318", "http://b:4318"}))
-		Expect(config.RoutingKey).To(Equal([]string{"service.instance.id", "domain", "route"}))
+		Expect(config.RoutingKey.Default).To(Equal([]string{"service.instance.id", "domain", "route"}))
+		Expect(config.RoutingKey.Traces).To(Equal([]string{"trace_id"}))
+		Expect(config.RoutingKey.Metrics).To(BeNil())
 	})
 
 	It("accepts a config with every required setting", func() {
@@ -79,12 +81,25 @@ var _ = Describe("The exporter's settings", func() {
 		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrNoQueueStorage))
 	})
 
-	It("needs a routing key, with no default and no empty name", func() {
+	It("needs a default routing key, with no empty name", func() {
 		config := sut.Valid()
-		config.RoutingKey = nil
+		config.RoutingKey.Default = nil
 		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrRoutingKey))
-		config.RoutingKey = []string{"route", ""}
+		config.RoutingKey.Default = []string{"route", ""}
 		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrRoutingKey))
+	})
+
+	It("refuses a signal's routing key that is an empty list or has an empty name (Peter, 2026-12-10, Q25)", func() {
+		config := sut.FromYAML(map[string]any{"routing_key": map[string]any{"default": []any{"route"}, "profiles": []any{}}})
+		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrRoutingKey))
+		for _, signal := range []string{"traces", "metrics", "logs", "profiles"} {
+			config = sut.FromYAML(map[string]any{"routing_key": map[string]any{"default": []any{"route"}, signal: []any{"route", ""}}})
+			Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrRoutingKey), signal)
+		}
+	})
+
+	It("refuses a routing key for a signal it does not know", func() {
+		Expect(sut.ReadYAML(map[string]any{"routing_key": map[string]any{"default": []any{"route"}, "spans": []any{"route"}}})).NotTo(Succeed())
 	})
 
 	It("refuses a version header name without x-, or with letters gRPC metadata does not allow", func() {
@@ -128,10 +143,18 @@ func (s configSUT) Default() *statefulloadbalancingexporter.Config {
 
 // FromYAML reads settings as the Collector reads its YAML file, over the
 // defaults.
+// The routing key and the protocol come over the required settings of
+// Valid, so a test can change one setting alone.
 func (s configSUT) FromYAML(settings map[string]any) *statefulloadbalancingexporter.Config {
-	config := s.Default()
+	config := s.Valid()
+	config.RoutingKey = statefulloadbalancingexporter.RoutingKeyConfig{}
 	Expect(confmap.NewFromStringMap(settings).Unmarshal(config)).WithOffset(1).To(Succeed())
 	return config
+}
+
+// ReadYAML reads settings as the Collector does, and gives its error.
+func (s configSUT) ReadYAML(settings map[string]any) error {
+	return confmap.NewFromStringMap(settings).Unmarshal(s.Default())
 }
 
 // Valid is the default config plus every required setting.
@@ -140,7 +163,7 @@ func (s configSUT) Valid() *statefulloadbalancingexporter.Config {
 	config.Protocol = "http"
 	config.Receivers.Static = []string{"http://a:4318"}
 	config.Store.InMemory = &statefulloadbalancingexporter.InMemoryConfig{}
-	config.RoutingKey = []string{"route"}
+	config.RoutingKey.Default = []string{"route"}
 	config.Queue.Storage = configstorage.ID(component.MustNewID("file_storage"))
 	return config
 }

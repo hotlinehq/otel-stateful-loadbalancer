@@ -17,6 +17,8 @@ import (
 	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/pmetric/pmetricotlp"
+	"go.opentelemetry.io/collector/pdata/pprofile"
+	"go.opentelemetry.io/collector/pdata/pprofile/pprofileotlp"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
 	"google.golang.org/grpc"
@@ -99,6 +101,13 @@ func (t *grpcTransport) sendLogs(ctx context.Context, owner string, version ring
 	ctx, cancel := t.call(ctx, version)
 	defer cancel()
 	_, err := plogotlp.NewGRPCClient(t.connections[owner]).Export(ctx, plogotlp.NewExportRequestFromLogs(part))
+	return err
+}
+
+func (t *grpcTransport) sendProfiles(ctx context.Context, owner string, version ring.Version, part pprofile.Profiles) error {
+	ctx, cancel := t.call(ctx, version)
+	defer cancel()
+	_, err := pprofileotlp.NewGRPCClient(t.connections[owner]).Export(ctx, pprofileotlp.NewExportRequestFromProfiles(part))
 	return err
 }
 
