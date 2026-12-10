@@ -7,3 +7,4 @@ cover.part
 /docs/tla/states/
 /docs/tla/*.jar
 /docs/tla/*_TTrace_*
+/docs/tla/*.log

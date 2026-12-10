@@ -78,12 +78,15 @@ manifest-check:
 	git diff --exit-code distro/manifest.yaml distro/config.yaml
 
 # tla-break runs the model checks that break one rule on purpose; each must
-# find two writers (docs/tla/README.md). Seconds each, blindWrite about 8 minutes.
+# find two writers (docs/tla/README.md). Most take seconds; blindWrite and
+# closedStart can take hours. The model checker's progress shows as it runs,
+# and is kept in docs/tla/<config>.log to look for two writers afterwards.
 tla-break: docs/tla/tla2tools.jar
 	cd docs/tla && for c in vote.cfg break-*.cfg; do \
+		echo "$$c: checking"; \
 		flags=-deadlock; [ $$c = vote.cfg ] && flags=; \
-		out=$$(java -cp tla2tools.jar tlc2.TLC $$flags -noGenerateSpecTE -workers auto -config $$c RingSwitch.tla 2>&1); \
-		echo "$$out" | grep -q 'Invariant OneWriter is violated' || { echo "$$c: did not find two writers"; echo "$$out" | tail -20; exit 1; }; \
+		java -cp tla2tools.jar tlc2.TLC $$flags -noGenerateSpecTE -workers auto -config $$c RingSwitch.tla 2>&1 | tee $$c.log; \
+		grep -q 'Invariant OneWriter is violated' $$c.log || { echo "$$c: did not find two writers"; exit 1; }; \
 		echo "$$c: finds two writers, as it must"; \
 	done
 
