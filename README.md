@@ -14,20 +14,38 @@ Status: the design is agreed; the code is being built step by step ([docs/work-p
 |---|---|
 | `github.com/hotlinehq/otel-stateful-loadbalancer` | The core: the ring, the store interface, and the guard a stateful service puts in front of its OTLP handler. Standard library only. |
 | `.../exporter/statefulloadbalancingexporter` | The Collector exporter, `stateful_loadbalancing` in config. |
+| `.../extension/ringguardextension` | The guard as a Collector extension, `ring_guard` in config, for each receiving Collector. |
 | store adapters (step 4) | Kubernetes first, as a plain module plus a Collector extension each. |
 
 ## In your own Collector build
 
-Add the exporter to your [Collector builder](https://opentelemetry.io/docs/collector/custom-collector/) config. It is built against Collector v0.166.0:
+Add the exporter (senders) and the extension (receivers) to your [Collector builder](https://opentelemetry.io/docs/collector/custom-collector/) config. Both are built against Collector v0.166.0:
 
 ```yaml
 exporters:
   - gomod: github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter v0.0.0-<commit>
+extensions:
+  - gomod: github.com/hotlinehq/otel-stateful-loadbalancer/extension/ringguardextension v0.0.0-<commit>
+```
+
+Each receiving Collector turns the guard on in front of its OTLP receiver:
+
+```yaml
+extensions:
+  ring_guard:
+receivers:
+  otlp:
+    protocols:
+      http:
+        middlewares:
+          - id: ring_guard
+service:
+  extensions: [ring_guard]
 ```
 
 ## The image
 
-`ghcr.io/hotlinehq/otelcol-contrib-stateful-loadbalancer:edge`, for amd64 and arm64: the stock OpenTelemetry Collector Contrib, same components and default config, plus this exporter. Built from every change to main, signed with cosign, with an SBOM and build provenance.
+`ghcr.io/hotlinehq/otelcol-contrib-stateful-loadbalancer:edge`, for amd64 and arm64: the stock OpenTelemetry Collector Contrib, same components and default config, plus this exporter and the `ring_guard` extension. Built from every change to main, signed with cosign, with an SBOM and build provenance. Each build's run page also keeps the SBOM as a CycloneDX file per platform, under Artifacts.
 
 ## Working on it
 

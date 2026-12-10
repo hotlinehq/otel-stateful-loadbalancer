@@ -1,7 +1,7 @@
 # On every push to main: builds contrib's Collector with this repository's
 # exporter (distro/manifest.yaml) for amd64 and arm64, puts both in one
 # image, checks it, and pushes it to ghcr.io as edge and sha-<commit>, with
-# an SBOM, build provenance and a keyless cosign signature, as Hotline's
+# an SBOM (also saved as a file on each run), build provenance and a keyless cosign signature, as Hotline's
 # image (Peter, 2026-12-09, docs/decisions/scaffold.md). No release tags
 # yet. A by-hand run on another branch builds and checks, but pushes nothing.
 name: image
@@ -41,6 +41,22 @@ jobs:
         # A block, because a plain YAML value cannot hold ": " (in the grep).
         run: |
           dist/linux_${{ matrix.arch }}/otelcol-contrib-stateful-loadbalancer components | grep -q 'name: stateful_loadbalancing'
+      # The SBOM (software bill of materials: the list of libraries inside),
+      # in CycloneDX form, read from the finished program's own build
+      # notes, so it lists exactly what was built for this platform. The
+      # tool is pinned by version; Go checks it against its checksum
+      # database. Kept for 90 days on the run's page, under Artifacts.
+      - name: write the SBOM
+        run: |
+          GOWORK=off go run github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@v1.9.0 bin -json -licenses=false \
+            -output otelcol-contrib-stateful-loadbalancer_linux_${{ matrix.arch }}_sbom.cdx.json \
+            dist/linux_${{ matrix.arch }}/otelcol-contrib-stateful-loadbalancer
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: sbom-${{ matrix.arch }}
+          path: otelcol-contrib-stateful-loadbalancer_linux_${{ matrix.arch }}_sbom.cdx.json
+          retention-days: 90
+          if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: collector-${{ matrix.arch }}
