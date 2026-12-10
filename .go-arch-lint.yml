@@ -17,6 +17,7 @@ exclude:
   - exporter
   - extension
   - store/storetest
+  - store/kube
   - distro
   - _upstream
   - .github

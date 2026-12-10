@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store"
@@ -141,7 +142,8 @@ func ItKeepsTheStorePromises(start func() Subject) {
 		sut.StartBecomingProposerInSecondProcess("second")
 		Consistently(sut.Proposer).Should(Equal("first"))
 		sut.Resign("first")
-		Eventually(sut.Proposer).Should(Equal("second"))
+		// A store may wait a few seconds before it retries the role.
+		Eventually(sut.Proposer).WithTimeout(30 * time.Second).Should(Equal("second"))
 	})
 
 	It("tells the holder its role is lost when its context ends", func() {
