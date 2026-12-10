@@ -22,6 +22,7 @@ Left out: the k6 load test, Mac signing, Gherkin and godog, the Hotline GitHub a
 Added: a TLA+ check. The broken-on-purpose configs must each find two writers; the real algorithm's must pass.
 
 - **The model check runs by hand only, one job per config (Peter, 2026-12-10).** It takes hours, so it never runs on a pull request or on a schedule. Each config in `docs/tla/` gets its own job, so GitHub runs them side by side on separate machines and one failure does not stop the others. Each job frees about 30 GB of preinstalled tools for the checker's states and saves its log. Revisit if a config needs more than 5 hours or more disk than one GitHub machine has.
+- **The model is trimmed to fit in hours (Peter, 2026-12-10).** After the start token was added, `fence-safety.cfg` grew to an estimated 5 to 8 billion states, more than a day. Two trims bring it to 210 million, about an hour and a half on 4 cores: a fence answer reaches the proposer in the same step as the call is handled (safe because the proposer uses an answer only to decide whether to commit; a late answer looks like a slow proposer, a lost one only stops progress), and the call on the route that never moves is dropped (it can never have two writers). Revisit if the code starts to use a fence answer for anything but the commit.
 
 ## Outside builds and the image
 
