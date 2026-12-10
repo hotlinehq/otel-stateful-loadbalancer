@@ -61,7 +61,7 @@ Tests:
 ## Step 3: `exporter`
 
 Build: one Collector exporter for traces, metrics and logs, shared by every pipeline that names it ([decisions/exporter.md](decisions/exporter.md), decisions 6 to 12).
-- Settings: `protocol` (`http`), `receivers.static`, `store.in_memory`, `routing_key` (a list of names, required), `version_header`, `timeout`, `compression`, `tls`, `queue.storage`.
+- Settings: `protocol` (`http`), `receivers.static`, `store.in_memory`, `routing_key` (a list of names, required; a map since step 3b), `version_header`, `timeout`, `compression`, `tls`, `queue.storage`.
 - Splits a batch by routing key, one key per record (per data point for metrics), and sends each part over OTLP HTTP to its owner, with the ring's version.
 - `in_memory` keeps its version in the queue's storage and takes the next one at each start, so a restart never goes below the receivers' floors.
 - Retries forever; only the failed parts are retried.
@@ -74,9 +74,11 @@ Build: `protocol: grpc` in the exporter (receivers as `host:port`, one connectio
 
 Tests: the guard over gRPC (closed until opened with the start token, floor, fence calls never reach the service, no version passes, a bad version is `InvalidArgument`); the exporter's delivery, retry and restart tests run over both protocols.
 
-## Step 3b: profiles
+## Step 3b: profiles, and a routing key per signal
 
-Build: profiles in the exporter, in their own pull request, as the Collector's profile interfaces are experimental (decision 7).
+Build: profiles in the exporter, in their own pull request, as the Collector's profile interfaces are experimental (decision 7). A profile stays whole and is routed by its resource, scope and own attributes (decision 13); each part carries a table of only what its profiles point to; a batch that points outside its table is dropped, as retrying cannot fix it. `routing_key` becomes a map: `default`, and an optional list for `traces`, `metrics`, `logs` or `profiles` (decisions 14 and 15).
+
+Tests: profiles reach their key's one owner over both protocols, whole, with tables that start empty and hold nothing for other owners; traces routed by `trace_id` while metrics use the default; the config refuses a missing default, an unknown signal and an empty list.
 
 ## Step 4: `store/storetest`, `store/kube`, Kubernetes receivers
 

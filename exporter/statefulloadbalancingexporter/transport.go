@@ -16,6 +16,7 @@ import (
 	"go.opentelemetry.io/collector/config/confighttp"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
+	"go.opentelemetry.io/collector/pdata/pprofile"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 )
 
@@ -26,6 +27,7 @@ type transport interface {
 	sendTraces(ctx context.Context, owner string, version ring.Version, part ptrace.Traces) error
 	sendMetrics(ctx context.Context, owner string, version ring.Version, part pmetric.Metrics) error
 	sendLogs(ctx context.Context, owner string, version ring.Version, part plog.Logs) error
+	sendProfiles(ctx context.Context, owner string, version ring.Version, part pprofile.Profiles) error
 	close() error
 }
 
@@ -37,6 +39,8 @@ const (
 	pathTraces  = "/v1/traces"
 	pathMetrics = "/v1/metrics"
 	pathLogs    = "/v1/logs"
+	// Profiles are still in development in OTLP, so their path says so.
+	pathProfiles = "/v1development/profiles"
 )
 
 // httpTransport is OTLP over HTTP.
@@ -87,6 +91,16 @@ func (t *httpTransport) sendMetrics(ctx context.Context, owner string, version r
 func (t *httpTransport) sendLogs(ctx context.Context, owner string, version ring.Version, part plog.Logs) error {
 	body, _ := (&plog.ProtoMarshaler{}).MarshalLogs(part)
 	return t.post(ctx, owner, pathLogs, version, body)
+}
+
+func (t *httpTransport) sendProfiles(ctx context.Context, owner string, version ring.Version, part pprofile.Profiles) error {
+	// Encoding a batch the exporter may change rewrites its resource and
+	// scope attributes into its table, which would break the part if it
+	// is sent again. A copy keeps the part as it was.
+	unchanged := pprofile.NewProfiles()
+	part.CopyTo(unchanged)
+	body, _ := (&pprofile.ProtoMarshaler{}).MarshalProfiles(unchanged)
+	return t.post(ctx, owner, pathProfiles, version, body)
 }
 
 func (t *httpTransport) post(ctx context.Context, owner, path string, version ring.Version, body []byte) error {

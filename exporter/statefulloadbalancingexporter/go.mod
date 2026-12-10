@@ -18,11 +18,16 @@ require (
 	go.opentelemetry.io/collector/confmap v1.72.0
 	go.opentelemetry.io/collector/consumer v1.72.0
 	go.opentelemetry.io/collector/consumer/consumererror v0.166.0
+	go.opentelemetry.io/collector/consumer/consumererror/xconsumererror v0.166.0
 	go.opentelemetry.io/collector/exporter v1.72.0
 	go.opentelemetry.io/collector/exporter/exporterhelper v0.166.0
+	go.opentelemetry.io/collector/exporter/exporterhelper/xexporterhelper v0.166.0
 	go.opentelemetry.io/collector/exporter/exportertest v0.166.0
+	go.opentelemetry.io/collector/exporter/xexporter v0.166.0
 	go.opentelemetry.io/collector/extension/xextension v0.166.0
 	go.opentelemetry.io/collector/pdata v1.72.0
+	go.opentelemetry.io/collector/pdata/pprofile v0.166.0
+	go.uber.org/zap v1.28.0
 	google.golang.org/grpc v1.85.0
 )
 
@@ -65,14 +70,12 @@ require (
 	go.opentelemetry.io/collector/config/configopaque v1.72.0 // indirect
 	go.opentelemetry.io/collector/consumer/consumertest v0.166.0 // indirect
 	go.opentelemetry.io/collector/consumer/xconsumer v0.166.0 // indirect
-	go.opentelemetry.io/collector/exporter/xexporter v0.166.0 // indirect
 	go.opentelemetry.io/collector/extension v1.72.0 // indirect
 	go.opentelemetry.io/collector/extension/extensionauth v1.72.0 // indirect
 	go.opentelemetry.io/collector/extension/extensionmiddleware v0.166.0 // indirect
 	go.opentelemetry.io/collector/featuregate v1.72.0 // indirect
 	go.opentelemetry.io/collector/internal/componentalias v0.166.0 // indirect
 	go.opentelemetry.io/collector/internal/telemetry v0.166.0 // indirect
-	go.opentelemetry.io/collector/pdata/pprofile v0.166.0 // indirect
 	go.opentelemetry.io/collector/pdata/xpdata v0.166.0 // indirect
 	go.opentelemetry.io/collector/pipeline v1.72.0 // indirect
 	go.opentelemetry.io/collector/pipeline/xpipeline v0.166.0 // indirect
@@ -88,7 +91,6 @@ require (
 	go.opentelemetry.io/otel/sdk/metric v1.47.0 // indirect
 	go.opentelemetry.io/otel/trace v1.47.0 // indirect
 	go.uber.org/multierr v1.11.0 // indirect
-	go.uber.org/zap v1.28.0 // indirect
 	go.yaml.in/yaml/v3 v3.0.6 // indirect
 	golang.org/x/crypto v0.59.0 // indirect
 	golang.org/x/mod v0.43.0 // indirect

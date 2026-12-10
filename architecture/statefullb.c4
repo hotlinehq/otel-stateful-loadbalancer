@@ -77,7 +77,7 @@ model {
       queue = component 'Disk queue' 'Upstream file storage; keeps data until a receiver answers 200' {
         style { color muted }
       }
-      router = component 'stateful_loadbalancing exporter' 'One for every pipeline: splits traces, metrics and logs by routing key, picks each owner from the ring, adds x-ring-version; retries only failed parts' {
+      router = component 'stateful_loadbalancing exporter' 'One for every pipeline: splits traces, metrics, logs and profiles by routing key, picks each owner from the ring, adds x-ring-version; retries only failed parts' {
         technology 'Go, built (step 3)'
       }
       ring = component 'Ring' 'Hash ring, same as upstream: crc32, 200 points per receiver' {

@@ -20,14 +20,20 @@ import (
 	"go.opentelemetry.io/collector/config/configstorage"
 	"go.opentelemetry.io/collector/exporter"
 	"go.opentelemetry.io/collector/exporter/exportertest"
+	"go.opentelemetry.io/collector/exporter/xexporter"
 	"go.opentelemetry.io/collector/extension/xextension/storage"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/pmetric/pmetricotlp"
+	"go.opentelemetry.io/collector/pdata/pprofile"
+	"go.opentelemetry.io/collector/pdata/pprofile/pprofileotlp"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -46,7 +52,7 @@ var _ = Describe("The exporter", func() {
 	var sut *exporterSUT
 
 	for _, protocol := range []string{"http", "grpc"} {
-		for _, signal := range []string{"traces", "metrics", "logs"} {
+		for _, signal := range []string{"traces", "metrics", "logs", "profiles"} {
 			Context("for "+signal+" over "+protocol+", routing by route, with two static receivers", func() {
 				BeforeEach(func() { sut = forExporterOver(protocol, signal, "route") })
 
@@ -162,14 +168,93 @@ var _ = Describe("The exporter", func() {
 		})
 	})
 
-	Context("shared by the traces, metrics and logs pipelines", func() {
+	Context("shared by the traces, metrics and logs pipelines, with traces on their own routing key", func() {
+		It("routes traces by their own key and the other signals by the default (Peter, 2026-12-10, Q24)", func() {
+			sut = forSharedExporterWith(func(c *statefulloadbalancingexporter.Config) {
+				c.RoutingKey.Traces = []string{"trace_id"}
+			}, "route")
+			sut.SendTraceSpans(map[byte]int{1: 2, 2: 2, 3: 2, 4: 2})
+			sut.SendAs("metrics", "a", "b", "c", "d")
+			Eventually(sut.Delivered).Should(HaveLen(12))
+			Expect(sut.WrongOwners()).To(BeEmpty())
+		})
+	})
+
+	for _, protocol := range []string{"http", "grpc"} {
+		Context("for profiles over "+protocol, func() {
+			It("keeps each profile whole, and sends each part only the table entries its own profiles use (Peter, 2026-12-10, Q23)", func() {
+				sut = forExporterOver(protocol, "profiles", "route")
+				sut.SendProfilesOfSamples(letters()...)
+				Eventually(sut.Delivered).Should(ConsistOf(letters()))
+				Expect(sut.WrongOwners()).To(BeEmpty())
+				Expect(sut.SplitProfiles()).To(BeEmpty())
+				Expect(sut.ForeignTableEntries()).To(BeEmpty())
+				Expect(sut.SamplesWithOthersCode()).To(BeEmpty())
+				Expect(sut.TablesWithoutEmptyFirstEntries()).To(BeZero())
+			})
+
+			It("keeps profiles keyed on their resource with their owners when a refused part is sent again", func() {
+				sut = forExporterOver(protocol, "profiles", "route")
+				sut.Refuse(0)
+				sut.SendProfilesKeyedOnResource(letters()...)
+				Eventually(sut.Refusals).Should(BeNumerically(">", 2))
+				sut.Accept(0)
+				Eventually(sut.Delivered).Should(ConsistOf(letters()))
+				Expect(sut.WrongOwners()).To(BeEmpty())
+			})
+
+			It("drops a batch whose profile or sample points outside its table, as sending it again cannot fix it", func() {
+				sut = forExporterOver(protocol, "profiles", "route")
+				sut.SendProfileWithMissingAttribute()
+				sut.SendSampleWithStack(99)
+				sut.SendSampleWithStack(-1)
+				Eventually(sut.DroppedBatches).Should(Equal(3))
+				sut.Send("a")
+				Eventually(sut.Delivered).Should(ConsistOf("a"))
+			})
+
+			It("sends a batch with a broken table entry that no profile uses", func() {
+				sut = forExporterOver(protocol, "profiles", "route")
+				sut.SendWithUnusedBrokenFunction("a")
+				Eventually(sut.Delivered).Should(ConsistOf("a"))
+				Expect(sut.DroppedBatches()).To(BeZero())
+			})
+		})
+	}
+
+	for _, signal := range []string{"traces", "metrics", "logs", "profiles"} {
+		Context("for "+signal+" with a routing key of their own", func() {
+			It("routes "+signal+" by their own key, not the default (Peter, 2026-12-10, Q24)", func() {
+				sut = forTunedExporter(signal, func(c *statefulloadbalancingexporter.Config) {
+					c.RoutingKey.Default = []string{"missing"}
+					switch signal {
+					case "traces":
+						c.RoutingKey.Traces = []string{"route"}
+					case "metrics":
+						c.RoutingKey.Metrics = []string{"route"}
+					case "logs":
+						c.RoutingKey.Logs = []string{"route"}
+					default:
+						c.RoutingKey.Profiles = []string{"route"}
+					}
+				}, "route")
+				sut.Send(letters()...)
+				Eventually(sut.Delivered).Should(ConsistOf(letters()))
+				Expect(sut.WrongOwners()).To(BeEmpty())
+				Expect(sut.ReceiversThatGotData()).To(HaveLen(2))
+			})
+		})
+	}
+
+	Context("shared by the traces, metrics, logs and profiles pipelines", func() {
 		BeforeEach(func() { sut = forSharedExporter("route") })
 
 		It("is one exporter: every signal is sent with the same version, where three would take three versions", func() {
 			sut.SendAs("traces", "a")
 			sut.SendAs("metrics", "b")
 			sut.SendAs("logs", "c")
-			Eventually(sut.Delivered).Should(ConsistOf("a", "b", "c"))
+			sut.SendAs("profiles", "d")
+			Eventually(sut.Delivered).Should(ConsistOf("a", "b", "c", "d"))
 			Expect(sut.Versions()).To(ConsistOf(ring.Version(1)))
 			Expect(sut.WrongOwners()).To(BeEmpty())
 		})
@@ -191,6 +276,7 @@ var _ = Describe("The exporter", func() {
 			sut.ShutDown("traces")
 			sut.ShutDown("metrics")
 			sut.ShutDown("logs")
+			sut.ShutDown("profiles")
 			Expect(sut.ClosedMoreThanOnce()).To(BeEmpty())
 		})
 
@@ -344,6 +430,15 @@ type exporterSUT struct {
 	shapes    []string
 	refusals  int
 	encodings map[string]bool
+	// split and foreign are the profiles checks: see SplitProfiles and
+	// ForeignTableEntries.
+	split     []string
+	foreign   []string
+	badTables int
+	wrongCode []string
+	// logs is what the Collector logged, read by DroppedBatches.
+	logCore   zapcore.Core
+	logs      *observer.ObservedLogs
 	waiting   int
 	requests  int
 	redirects int
@@ -391,7 +486,12 @@ func forTunedExporterOver(protocol, signal string, tune func(*statefulloadbalanc
 // forSharedExporter runs one exporter in the traces, metrics and logs
 // pipelines.
 func forSharedExporter(routingKey ...string) *exporterSUT {
-	return forExporters("http", []string{"traces", "metrics", "logs"}, nil, routingKey)
+	return forSharedExporterWith(nil, routingKey...)
+}
+
+// forSharedExporterWith is forSharedExporter with settings changed by tune.
+func forSharedExporterWith(tune func(*statefulloadbalancingexporter.Config), routingKey ...string) *exporterSUT {
+	return forExporters("http", []string{"traces", "metrics", "logs", "profiles"}, tune, routingKey)
 }
 
 func forExporters(protocol string, signals []string, tune func(*statefulloadbalancingexporter.Config), routingKey []string) *exporterSUT {
@@ -399,6 +499,7 @@ func forExporters(protocol string, signals []string, tune func(*statefulloadbala
 		protocol: protocol, signals: signals, routingKey: routingKey, tune: tune,
 		rings: map[ring.Version][]string{}, encodings: map[string]bool{}, keys: map[string][]byte{},
 	}
+	s.logCore, s.logs = observer.New(zap.InfoLevel)
 	for range 4 {
 		s.receivers = append(s.receivers, s.startReceiver())
 	}
@@ -431,7 +532,7 @@ func (s *exporterSUT) startOnFactory(receivers ...int) {
 	if s.protocol == "grpc" {
 		overGRPC()(config)
 	}
-	config.RoutingKey = s.routingKey
+	config.RoutingKey.Default = s.routingKey
 	config.Receivers.Static = s.addressesOf(receivers)
 	if s.tune != nil {
 		s.tune(config)
@@ -445,6 +546,7 @@ func (s *exporterSUT) startOnFactory(receivers ...int) {
 	// it: the test settings would make a new random one each time.
 	settings := exportertest.NewNopSettings(factory.Type())
 	settings.ID = component.NewID(factory.Type())
+	settings.Logger = zap.New(s.logCore)
 	host := hostWith(map[component.ID]component.Component{storageID(): s.storage})
 	s.running = map[string]component.Component{}
 	for _, signal := range s.signals {
@@ -455,6 +557,8 @@ func (s *exporterSUT) startOnFactory(receivers ...int) {
 			running, err = factory.CreateTraces(context.Background(), settings, config)
 		case "metrics":
 			running, err = factory.CreateMetrics(context.Background(), settings, config)
+		case "profiles":
+			running, err = factory.(xexporter.Factory).CreateProfiles(context.Background(), settings, config)
 		default:
 			running, err = factory.CreateLogs(context.Background(), settings, config)
 		}
@@ -497,7 +601,7 @@ func validConfig(factory exporter.Factory) *statefulloadbalancingexporter.Config
 	config.Protocol = "http"
 	config.Receivers.Static = []string{"http://receiver-0:4318"}
 	config.Store.InMemory = &statefulloadbalancingexporter.InMemoryConfig{}
-	config.RoutingKey = []string{"route"}
+	config.RoutingKey.Default = []string{"route"}
 	config.Queue.Storage = configstorage.ID(storageID())
 	return config
 }
@@ -590,6 +694,13 @@ func (s *exporterSUT) SendAs(signal string, values ...string) {
 			point.Attributes().PutStr("label", value)
 		}
 		s.sendMetrics(metrics)
+	case "profiles":
+		profiles := newProfiles()
+		scope := profiles.ResourceProfiles().AppendEmpty().ScopeProfiles().AppendEmpty()
+		for _, value := range values {
+			addProfile(profiles, scope, map[string]string{name: value, "label": value}, 1)
+		}
+		s.sendProfiles(profiles)
 	default:
 		logs := plog.NewLogs()
 		records := logs.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords()
@@ -749,6 +860,228 @@ func (s *exporterSUT) sendTraces(traces ptrace.Traces) {
 
 func (s *exporterSUT) sendMetrics(metrics pmetric.Metrics) {
 	Expect(s.running["metrics"].(exporter.Metrics).ConsumeMetrics(context.Background(), metrics)).WithOffset(2).To(Succeed())
+}
+
+func (s *exporterSUT) sendProfiles(profiles pprofile.Profiles) {
+	Expect(s.running["profiles"].(xexporter.Profiles).ConsumeProfiles(context.Background(), profiles)).WithOffset(2).To(Succeed())
+}
+
+// SendProfilesOfSamples sends one profile per value of the first routing
+// name, each with three samples, in one batch.
+func (s *exporterSUT) SendProfilesOfSamples(values ...string) {
+	name := s.routingKey[0]
+	profiles := newProfiles()
+	scope := profiles.ResourceProfiles().AppendEmpty().ScopeProfiles().AppendEmpty()
+	for _, value := range values {
+		s.expect(value, name+"="+value+"|")
+		addProfile(profiles, scope, map[string]string{name: value, "label": value}, 3)
+	}
+	s.sendProfiles(profiles)
+}
+
+// SendProfileWithMissingAttribute sends a batch with a profile whose
+// attribute points past the end of the batch's table.
+func (s *exporterSUT) SendProfileWithMissingAttribute() {
+	profiles := newProfiles()
+	scope := profiles.ResourceProfiles().AppendEmpty().ScopeProfiles().AppendEmpty()
+	scope.Profiles().AppendEmpty().AttributeIndices().Append(99)
+	s.sendProfiles(profiles)
+}
+
+// SendSampleWithStack sends a batch with a sample whose stack is index,
+// which the batch's table does not have.
+func (s *exporterSUT) SendSampleWithStack(index int32) {
+	profiles := newProfiles()
+	scope := profiles.ResourceProfiles().AppendEmpty().ScopeProfiles().AppendEmpty()
+	scope.Profiles().AppendEmpty().Samples().AppendEmpty().SetStackIndex(index)
+	s.sendProfiles(profiles)
+}
+
+// SendWithUnusedBrokenFunction sends one profile per value, in a batch
+// whose table also has a function, used by none, named by a text the
+// table does not have.
+func (s *exporterSUT) SendWithUnusedBrokenFunction(values ...string) {
+	name := s.routingKey[0]
+	profiles := newProfiles()
+	scope := profiles.ResourceProfiles().AppendEmpty().ScopeProfiles().AppendEmpty()
+	for _, value := range values {
+		s.expect(value, name+"="+value+"|")
+		addProfile(profiles, scope, map[string]string{name: value, "label": value}, 1)
+	}
+	profiles.Dictionary().FunctionTable().AppendEmpty().SetNameStrindex(500)
+	s.sendProfiles(profiles)
+}
+
+// SendProfilesKeyedOnResource sends one profile per value of the first
+// routing name, each under its own resource that carries the value.
+func (s *exporterSUT) SendProfilesKeyedOnResource(values ...string) {
+	name := s.routingKey[0]
+	profiles := newProfiles()
+	for _, value := range values {
+		s.expect(value, name+"="+value+"|")
+		resource := profiles.ResourceProfiles().AppendEmpty()
+		resource.Resource().Attributes().PutStr(name, value)
+		addProfile(profiles, resource.ScopeProfiles().AppendEmpty(), map[string]string{"label": value}, 1)
+	}
+	s.sendProfiles(profiles)
+}
+
+// DroppedBatches counts the batches the Collector logged as dropped.
+func (s *exporterSUT) DroppedBatches() int {
+	return s.logs.FilterMessageSnippet("Dropping data").Len()
+}
+
+// SplitProfiles lists the profiles a receiver got with fewer samples than
+// were sent.
+func (s *exporterSUT) SplitProfiles() []string {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	return s.split
+}
+
+// ForeignTableEntries lists the labels and texts a receiver's table held
+// for profiles it did not get: one owner's code sent to another.
+func (s *exporterSUT) ForeignTableEntries() []string {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	return s.foreign
+}
+
+// SamplesWithOthersCode lists the samples a receiver got that point, through
+// their part's table, to text of another profile's: a table copied wrong.
+func (s *exporterSUT) SamplesWithOthersCode() []string {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	return s.wrongCode
+}
+
+// TablesWithoutEmptyFirstEntries counts the profiles parts whose tables
+// do not start with the empty entry OTLP requires, so that index 0 means
+// "none".
+func (s *exporterSUT) TablesWithoutEmptyFirstEntries() int {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	return s.badTables
+}
+
+// newProfiles is an empty batch whose tables start with the empty entry
+// OTLP puts first in each.
+func newProfiles() pprofile.Profiles {
+	profiles := pprofile.NewProfiles()
+	table := profiles.Dictionary()
+	table.StringTable().Append("")
+	table.AttributeTable().AppendEmpty()
+	table.StackTable().AppendEmpty()
+	table.LocationTable().AppendEmpty()
+	table.FunctionTable().AppendEmpty()
+	table.MappingTable().AppendEmpty()
+	table.LinkTable().AppendEmpty()
+	return profiles
+}
+
+// addProfile adds a profile with these attributes and samples, each sample
+// with its own function name, to scope.
+func addProfile(profiles pprofile.Profiles, scope pprofile.ScopeProfiles, attributes map[string]string, samples int) {
+	table := profiles.Dictionary()
+	profile := scope.Profiles().AppendEmpty()
+	for name, value := range attributes {
+		attribute := pprofile.NewKeyValueAndUnit()
+		key, err := pprofile.SetString(table.StringTable(), name)
+		Expect(err).WithOffset(2).NotTo(HaveOccurred())
+		attribute.SetKeyStrindex(key)
+		attribute.Value().SetStr(value)
+		index, err := pprofile.SetAttribute(table.AttributeTable(), attribute)
+		Expect(err).WithOffset(2).NotTo(HaveOccurred())
+		profile.AttributeIndices().Append(index)
+	}
+	label := attributes["label"]
+	text := func(kind string) int32 {
+		index, err := pprofile.SetString(table.StringTable(), kind+":"+label)
+		Expect(err).WithOffset(3).NotTo(HaveOccurred())
+		return index
+	}
+	attribute := func(name string) int32 {
+		entry := pprofile.NewKeyValueAndUnit()
+		entry.SetKeyStrindex(text(name + "-key"))
+		entry.SetUnitStrindex(text(name + "-unit"))
+		entry.Value().SetStr(name + ":" + label)
+		index, err := pprofile.SetAttribute(table.AttributeTable(), entry)
+		Expect(err).WithOffset(3).NotTo(HaveOccurred())
+		return index
+	}
+	added := func(index int32, err error) int32 {
+		Expect(err).WithOffset(3).NotTo(HaveOccurred())
+		return index
+	}
+	profile.SampleType().SetTypeStrindex(text("type"))
+	profile.SampleType().SetUnitStrindex(text("unit"))
+	profile.PeriodType().SetTypeStrindex(text("period"))
+	profile.PeriodType().SetUnitStrindex(text("period-unit"))
+	function := pprofile.NewFunction()
+	function.SetNameStrindex(text("function"))
+	function.SetSystemNameStrindex(text("system"))
+	function.SetFilenameStrindex(text("source"))
+	mapping := pprofile.NewMapping()
+	mapping.SetFilenameStrindex(text("binary"))
+	mapping.AttributeIndices().Append(attribute("mapping"))
+	location := pprofile.NewLocation()
+	location.SetMappingIndex(added(pprofile.SetMapping(table.MappingTable(), mapping)))
+	location.Lines().AppendEmpty().SetFunctionIndex(added(pprofile.SetFunction(table.FunctionTable(), function)))
+	location.AttributeIndices().Append(attribute("location"))
+	stack := pprofile.NewStack()
+	stack.LocationIndices().Append(added(pprofile.SetLocation(table.LocationTable(), location)))
+	link := pprofile.NewLink()
+	link.SetSpanID(pcommon.SpanID{label[0], 1, 2, 3, 4, 5, 6, 7})
+	for range samples {
+		sample := profile.Samples().AppendEmpty()
+		sample.Values().Append(1)
+		sample.SetStackIndex(added(pprofile.SetStack(table.StackTable(), stack)))
+		sample.SetLinkIndex(added(pprofile.SetLink(table.LinkTable(), link)))
+		sample.AttributeIndices().Append(attribute("sample"))
+	}
+}
+
+// codeOf gives, for one sample, every text it reaches through table: its
+// profile's types, its attributes and their units, its stack's functions, files and
+// mappings. Each test profile makes these name its own label.
+func codeOf(table pprofile.ProfilesDictionary, profile pprofile.Profile, sample pprofile.Sample) []string {
+	text := func(index int32) string { return table.StringTable().At(int(index)) }
+	attributes := func(record interface{ AttributeIndices() pcommon.Int32Slice }) []string {
+		var found []string
+		for _, index := range record.AttributeIndices().All() {
+			entry := table.AttributeTable().At(int(index))
+			found = append(found, text(entry.KeyStrindex()), text(entry.UnitStrindex()), entry.Value().Str())
+		}
+		return found
+	}
+	found := append([]string{
+		text(profile.SampleType().TypeStrindex()), text(profile.SampleType().UnitStrindex()),
+		text(profile.PeriodType().TypeStrindex()), text(profile.PeriodType().UnitStrindex()),
+	}, attributes(sample)...)
+	for _, index := range table.StackTable().At(int(sample.StackIndex())).LocationIndices().All() {
+		location := table.LocationTable().At(int(index))
+		mapping := table.MappingTable().At(int(location.MappingIndex()))
+		found = append(found, text(mapping.FilenameStrindex()))
+		found = append(found, attributes(mapping)...)
+		found = append(found, attributes(location)...)
+		for _, line := range location.Lines().All() {
+			function := table.FunctionTable().At(int(line.FunctionIndex()))
+			found = append(found, text(function.NameStrindex()), text(function.SystemNameStrindex()), text(function.FilenameStrindex()))
+		}
+	}
+	return found
+}
+
+// startsEmpty says whether each of table's lists starts with an empty
+// entry.
+func startsEmpty(table pprofile.ProfilesDictionary) bool {
+	return table.StringTable().Len() > 0 && table.StringTable().At(0) == "" &&
+		table.AttributeTable().Len() > 0 && table.AttributeTable().At(0).Equal(pprofile.NewKeyValueAndUnit()) &&
+		table.StackTable().Len() > 0 && table.StackTable().At(0).Equal(pprofile.NewStack()) &&
+		table.LocationTable().Len() > 0 && table.LocationTable().At(0).Equal(pprofile.NewLocation()) &&
+		table.FunctionTable().Len() > 0 && table.FunctionTable().At(0).Equal(pprofile.NewFunction()) &&
+		table.MappingTable().Len() > 0 && table.MappingTable().At(0).Equal(pprofile.NewMapping()) &&
+		table.LinkTable().Len() > 0 && table.LinkTable().At(0).Equal(pprofile.NewLink())
 }
 
 func (s *exporterSUT) sendLogs(logs plog.Logs) {
@@ -925,6 +1258,7 @@ func (s *exporterSUT) startReceiver() *fakeReceiver {
 	ptraceotlp.RegisterGRPCServer(server, fake)
 	pmetricotlp.RegisterGRPCServer(server, &grpcMetrics{grpcReceiver: fake})
 	plogotlp.RegisterGRPCServer(server, &grpcLogs{grpcReceiver: fake})
+	pprofileotlp.RegisterGRPCServer(server, &grpcProfiles{grpcReceiver: fake})
 	go func() { _ = server.Serve(listener) }()
 	receiver.address, receiver.stop = listener.Addr().String(), server.Stop
 	DeferCleanup(server.Stop)
@@ -1030,6 +1364,17 @@ type grpcLogs struct {
 	*grpcReceiver
 }
 
+type grpcProfiles struct {
+	pprofileotlp.UnimplementedGRPCServer
+	*grpcReceiver
+}
+
+func (g grpcProfiles) Export(ctx context.Context, request pprofileotlp.ExportRequest) (pprofileotlp.ExportResponse, error) {
+	body, err := request.MarshalProto()
+	Expect(err).NotTo(HaveOccurred())
+	return pprofileotlp.NewExportResponse(), g.answer(ctx, "/v1development/profiles", body)
+}
+
 func (g grpcMetrics) Export(ctx context.Context, request pmetricotlp.ExportRequest) (pmetricotlp.ExportResponse, error) {
 	body, err := request.MarshalProto()
 	Expect(err).NotTo(HaveOccurred())
@@ -1103,6 +1448,49 @@ func (s *exporterSUT) labels(path string, body []byte) []string {
 				for _, metric := range scope.Metrics().All() {
 					s.shapes = append(s.shapes, shapeOf(metric, add))
 				}
+			}
+		}
+	case "/v1development/profiles":
+		profiles, err := (&pprofile.ProtoUnmarshaler{}).UnmarshalProfiles(body)
+		Expect(err).NotTo(HaveOccurred())
+		table := profiles.Dictionary()
+		if !startsEmpty(table) {
+			s.badTables++
+		}
+		own := map[string]bool{}
+		for _, resource := range profiles.ResourceProfiles().All() {
+			for _, scope := range resource.ScopeProfiles().All() {
+				for _, profile := range scope.Profiles().All() {
+					attributes, err := pprofile.FromAttributeIndices(table.AttributeTable(), profile, table)
+					Expect(err).NotTo(HaveOccurred())
+					add(attributes)
+					label, _ := attributes.Get("label")
+					own[label.Str()] = true
+					if samples := profile.Samples().Len(); samples != 1 && samples != 3 {
+						s.split = append(s.split, label.Str())
+					}
+					for _, sample := range profile.Samples().All() {
+						if table.LinkTable().At(int(sample.LinkIndex())).SpanID()[0] != label.Str()[0] {
+							s.wrongCode = append(s.wrongCode, label.Str()+": link")
+						}
+						for _, text := range codeOf(table, profile, sample) {
+							if !strings.HasSuffix(text, ":"+label.Str()) {
+								s.wrongCode = append(s.wrongCode, label.Str()+": "+text)
+							}
+						}
+					}
+				}
+			}
+		}
+		for _, attribute := range table.AttributeTable().All() {
+			if table.StringTable().At(int(attribute.KeyStrindex())) == "label" && !own[attribute.Value().Str()] {
+				s.foreign = append(s.foreign, attribute.Value().Str())
+			}
+		}
+		// Every text a test profile adds ends in :label.
+		for _, text := range table.StringTable().All() {
+			if _, label, found := strings.Cut(text, ":"); found && !own[label] {
+				s.foreign = append(s.foreign, text)
 			}
 		}
 	case "/v1/logs":

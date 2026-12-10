@@ -33,7 +33,7 @@ jobs:
         run: |
           set -u
           printf '%s\n' 'receivers: {otlp: {protocols: {http: {}}}}' \
-            'exporters: {stateful_loadbalancing: {protocol: http, receivers: {static: ["http://receiver-0:4318"]}, store: {in_memory: {}}, routing_key: [route], queue: {storage: file_storage}}}' \
+            'exporters: {stateful_loadbalancing: {protocol: http, receivers: {static: ["http://receiver-0:4318"]}, store: {in_memory: {}}, routing_key: {default: [route]}, queue: {storage: file_storage}}}' \
             'service: {pipelines: {traces: {receivers: [otlp], exporters: [stateful_loadbalancing]}}}' > check.yaml
           distro/_build/ocb-check/otelcol-ocb-check validate --config check.yaml
           sed -i 's/store: {in_memory: {}}, //' check.yaml

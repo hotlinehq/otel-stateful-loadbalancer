@@ -11,10 +11,12 @@ import (
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/consumer/consumererror"
+	"go.opentelemetry.io/collector/consumer/consumererror/xconsumererror"
 	"go.opentelemetry.io/collector/exporter"
 	"go.opentelemetry.io/collector/extension/xextension/storage"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
+	"go.opentelemetry.io/collector/pdata/pprofile"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 )
 
@@ -45,7 +47,8 @@ const versionKey = "version"
 type ringExporter struct {
 	config   *Config
 	settings exporter.Settings
-	keys     keys
+	// Each signal's routing key: its own list, or the default.
+	traceKeys, metricKeys, logKeys, profileKeys keys
 	// forget takes this exporter out of its factory's list after the last
 	// shutdown, so a Collector that reloads its config starts a new one.
 	forget func()
@@ -59,7 +62,14 @@ type ringExporter struct {
 }
 
 func newRingExporter(config *Config, settings exporter.Settings, forget func()) *ringExporter {
-	return &ringExporter{config: config, settings: settings, keys: keys(config.RoutingKey), forget: forget}
+	routing := config.RoutingKey
+	return &ringExporter{
+		config: config, settings: settings, forget: forget,
+		traceKeys:   ownOrDefault(routing.Traces, routing.Default),
+		metricKeys:  ownOrDefault(routing.Metrics, routing.Default),
+		logKeys:     ownOrDefault(routing.Logs, routing.Default),
+		profileKeys: ownOrDefault(routing.Profiles, routing.Default),
+	}
 }
 
 // start, the first time, builds the ring from the static receivers, makes
@@ -169,7 +179,7 @@ func (e *ringExporter) shutdown(ctx context.Context) error {
 func (e *ringExporter) pushTraces(ctx context.Context, traces ptrace.Traces) error {
 	failed := ptrace.NewTraces()
 	var errs []error
-	for owner, part := range splitTraces(traces, e.keys, e.owners) {
+	for owner, part := range splitTraces(traces, e.traceKeys, e.owners) {
 		if err := e.transport.sendTraces(ctx, owner, e.version, part); err != nil {
 			errs = append(errs, err)
 			part.ResourceSpans().MoveAndAppendTo(failed.ResourceSpans())
@@ -185,7 +195,7 @@ func (e *ringExporter) pushTraces(ctx context.Context, traces ptrace.Traces) err
 func (e *ringExporter) pushMetrics(ctx context.Context, metrics pmetric.Metrics) error {
 	failed := pmetric.NewMetrics()
 	var errs []error
-	for owner, part := range splitMetrics(metrics, e.keys, e.owners) {
+	for owner, part := range splitMetrics(metrics, e.metricKeys, e.owners) {
 		if err := e.transport.sendMetrics(ctx, owner, e.version, part); err != nil {
 			errs = append(errs, err)
 			part.ResourceMetrics().MoveAndAppendTo(failed.ResourceMetrics())
@@ -200,7 +210,7 @@ func (e *ringExporter) pushMetrics(ctx context.Context, metrics pmetric.Metrics)
 func (e *ringExporter) pushLogs(ctx context.Context, logs plog.Logs) error {
 	failed := plog.NewLogs()
 	var errs []error
-	for owner, part := range splitLogs(logs, e.keys, e.owners) {
+	for owner, part := range splitLogs(logs, e.logKeys, e.owners) {
 		if err := e.transport.sendLogs(ctx, owner, e.version, part); err != nil {
 			errs = append(errs, err)
 			part.ResourceLogs().MoveAndAppendTo(failed.ResourceLogs())
@@ -208,6 +218,30 @@ func (e *ringExporter) pushLogs(ctx context.Context, logs plog.Logs) error {
 	}
 	if len(errs) > 0 {
 		return consumererror.NewLogs(errors.Join(errs...), failed)
+	}
+	return nil
+}
+
+// pushProfiles sends each profile to its owner. A batch that cannot be
+// read is dropped: sending it again would fail again, forever.
+func (e *ringExporter) pushProfiles(ctx context.Context, profiles pprofile.Profiles) error {
+	parts, err := splitProfiles(profiles, e.profileKeys, e.owners)
+	if err != nil {
+		return consumererror.NewPermanent(err)
+	}
+	failed := newProfilesTable()
+	var errs []error
+	for owner, part := range parts {
+		if err := e.transport.sendProfiles(ctx, owner, e.version, part); err != nil {
+			errs = append(errs, err)
+			// The failed parts share one table again. Merging cannot fail:
+			// splitProfiles built part with a table that holds all it
+			// points to.
+			_ = part.MergeTo(failed)
+		}
+	}
+	if len(errs) > 0 {
+		return xconsumererror.NewProfiles(errors.Join(errs...), failed)
 	}
 	return nil
 }

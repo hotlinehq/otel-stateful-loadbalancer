@@ -8,6 +8,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
+	"go.opentelemetry.io/collector/pdata/pprofile"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 )
 
@@ -28,6 +29,14 @@ type keys []string
 
 // field gives a record's own field by name, if the record has it.
 type field func(name string) (string, bool)
+
+// ownOrDefault is a signal's routing key: its own list when it has one.
+func ownOrDefault(own, fallback []string) keys {
+	if own != nil {
+		return own
+	}
+	return fallback
+}
 
 // of builds one record's key: for each name, the resource's attribute,
 // else the scope's, else the record's field, else the record's
@@ -90,6 +99,10 @@ func logFields(record plog.LogRecord) field {
 		return "", false
 	}
 }
+
+// noFields is a record with no fields of its own: a profile
+// (docs/decisions/exporter.md, decision 13).
+func noFields(string) (string, bool) { return "", false }
 
 func metricFields(metric pmetric.Metric) field {
 	return func(name string) (string, bool) {
@@ -272,4 +285,65 @@ func copyPoints[P point[P]](points iter.Seq2[int, P], into func(pcommon.Map) pme
 	for _, p := range points {
 		p.CopyTo(appendTo(into(p.Attributes())))
 	}
+}
+
+// splitProfiles puts each profile, whole, into the part for its owner in
+// owners, keeping its resource and scope (decision 13). Profiles point
+// into their batch's table of texts, functions, places in the code and
+// attributes; each part gets a table of only what its own profiles point
+// to, so no receiver gets another owner's code. A profile that points
+// outside the table is an error: the batch cannot be read.
+func splitProfiles(profiles pprofile.Profiles, k keys, owners ring.Ring) (map[string]pprofile.Profiles, error) {
+	table := profiles.Dictionary()
+	parts := map[string]pprofile.Profiles{}
+	copiers := map[string]*tableCopier{}
+	for _, resource := range profiles.ResourceProfiles().All() {
+		for _, scope := range resource.ScopeProfiles().All() {
+			copies := map[string]pprofile.ScopeProfiles{}
+			for _, profile := range scope.Profiles().All() {
+				attributes, err := pprofile.FromAttributeIndices(table.AttributeTable(), profile, table)
+				if err != nil {
+					return nil, err
+				}
+				owner := owners.Owner(k.of(resource.Resource(), scope.Scope(), noFields, attributes))
+				into, ok := copies[owner]
+				if !ok {
+					part, ok := parts[owner]
+					if !ok {
+						part = newProfilesTable()
+						parts[owner] = part
+						copiers[owner] = newTableCopier(table, part.Dictionary())
+					}
+					copiedResource := part.ResourceProfiles().AppendEmpty()
+					resource.Resource().CopyTo(copiedResource.Resource())
+					copiedResource.SetSchemaUrl(resource.SchemaUrl())
+					into = copiedResource.ScopeProfiles().AppendEmpty()
+					scope.Scope().CopyTo(into.Scope())
+					into.SetSchemaUrl(scope.SchemaUrl())
+					copies[owner] = into
+				}
+				copied := into.Profiles().AppendEmpty()
+				profile.CopyTo(copied)
+				if err := copiers[owner].profile(copied); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	return parts, nil
+}
+
+// newProfilesTable is an empty batch whose tables start with the empty
+// entry OTLP requires first in each, so index 0 keeps meaning "none".
+func newProfilesTable() pprofile.Profiles {
+	profiles := pprofile.NewProfiles()
+	table := profiles.Dictionary()
+	table.StringTable().Append("")
+	table.AttributeTable().AppendEmpty()
+	table.StackTable().AppendEmpty()
+	table.LocationTable().AppendEmpty()
+	table.FunctionTable().AppendEmpty()
+	table.MappingTable().AppendEmpty()
+	table.LinkTable().AppendEmpty()
+	return profiles
 }

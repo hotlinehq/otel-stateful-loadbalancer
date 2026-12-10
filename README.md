@@ -6,7 +6,7 @@ OpenTelemetry Collector load balancing with one owner per routing key, safe acro
 
 Some receivers of telemetry keep state per key, such as latency percentiles per route and minute. They give right answers only when all data for one key reaches one instance, and never two at once. The Collector's `loadbalancing` exporter routes by key, but while the set of receivers changes, two receivers can get the same key. This project closes that gap. How and why: [docs/spec.md](docs/spec.md), checked with a model checker ([docs/tla/](docs/tla/README.md)).
 
-Status: the design is agreed; the code is being built step by step ([docs/work-plan.md](docs/work-plan.md)). Built: the receiver guard and its `ring_guard` extension, for HTTP and gRPC servers, and the exporter for traces, metrics and logs over HTTP or gRPC, with `static` receivers and the `in_memory` store. Next: profiles, the Kubernetes store and receivers, then the proposer. Until the proposer is built, nothing opens a receiver behind `ring_guard`, so the exporter runs only against receivers without it.
+Status: the design is agreed; the code is being built step by step ([docs/work-plan.md](docs/work-plan.md)). Built: the receiver guard and its `ring_guard` extension, for HTTP and gRPC servers, and the exporter for traces, metrics, logs and profiles over HTTP or gRPC, with `static` receivers and the `in_memory` store. Next: the Kubernetes store and receivers, then the proposer. Until the proposer is built, nothing opens a receiver behind `ring_guard`, so the exporter runs only against receivers without it.
 
 ## What is here
 
@@ -63,7 +63,9 @@ exporters:
       static: [http://receiver-0:4318, http://receiver-1:4318]
     store:
       in_memory: {}                        # one sender only
-    routing_key: [service.instance.id, domain, route]
+    routing_key:
+      default: [service.instance.id, domain, route]
+      traces: [trace_id]                   # optional: a signal's own key
     queue:
       storage: file_storage
 service:
@@ -72,6 +74,7 @@ service:
     traces:  {receivers: [otlp], exporters: [stateful_loadbalancing]}
     metrics: {receivers: [otlp], exporters: [stateful_loadbalancing]}
     logs:    {receivers: [otlp], exporters: [stateful_loadbalancing]}
+    profiles: {receivers: [otlp], exporters: [stateful_loadbalancing]}   # needs --feature-gates=service.profilesSupport
 ```
 
 Over gRPC, the receivers are `host:port`, and `tls` is the Collector's usual client TLS settings (`insecure: true` for none), as upstream's OTLP exporter:
@@ -84,7 +87,7 @@ Over gRPC, the receivers are `host:port`, and `tls` is the Collector's usual cli
       insecure: true
 ```
 
-Each name of `routing_key` is looked up on the resource, then the scope, then the record; `trace_id`, `span.name`, `span.kind`, `log.severity`, `log.body` and `metric.name` are the record's own fields. `routing_key: [trace_id]` keeps each trace whole. Optional: `version_header` (default `x-ring-version`), `timeout` (5s), `compression` (`gzip` or `none`), `tls`.
+`routing_key.default` is every signal's key; `traces`, `metrics`, `logs` or `profiles` gives that signal its own. Each name is looked up on the resource, then the scope, then the record; `trace_id`, `span.name`, `span.kind`, `log.severity`, `log.body` and `metric.name` are the record's own fields. `traces: [trace_id]` keeps each trace whole. Metrics are split per data point; a profile stays whole, and its key reads the profile's attributes. Profiles are still in development in the Collector: the pipeline needs its feature gate `service.profilesSupport`. Optional: `version_header` (default `x-ring-version`), `timeout` (5s), `compression` (`gzip` or `none`), `tls`.
 
 ## On Kubernetes (planned)
 
@@ -98,7 +101,8 @@ exporters:
       kubernetes: {service: latency-receiver, port: 4318}   # the pods matching the service's selector
     store:
       kubernetes: {}                       # a ConfigMap and a Lease named after the exporter
-    routing_key: [service.instance.id, domain, route]
+    routing_key:
+      default: [service.instance.id, domain, route]
     queue:
       storage: file_storage
 ```
