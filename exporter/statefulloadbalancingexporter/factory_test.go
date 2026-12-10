@@ -138,6 +138,61 @@ var _ = Describe("The exporter's settings", func() {
 		}
 	})
 
+	It("takes the receivers from a file or from DNS SRV records, each alone", func() {
+		for _, receivers := range []map[string]any{
+			{"file": map[string]any{"path": "/etc/receivers.yaml"}},
+			{"dns_srv": map[string]any{"name": "_otlp._tcp.receivers.example"}},
+		} {
+			config := sut.FromYAML(map[string]any{"routing_key": map[string]any{"default": []any{"route"}}, "receivers": receivers})
+			Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrNoReceivers))
+			config.Receivers.Static = nil
+			Expect(config.Validate()).To(Succeed())
+		}
+	})
+
+	It("reads a receivers file every 5 seconds, and looks up DNS SRV records every 5 seconds giving up after 1 second, by default", func() {
+		config := sut.FromYAML(map[string]any{
+			"routing_key": map[string]any{"default": []any{"route"}},
+			"receivers": map[string]any{
+				"file":    map[string]any{"path": "/etc/receivers.yaml"},
+				"dns_srv": map[string]any{"name": "_otlp._tcp.receivers.example"},
+			},
+		})
+		Expect(config.Receivers.File.Interval).To(Equal(5 * time.Second))
+		Expect(config.Receivers.DNSSRV.Interval).To(Equal(5 * time.Second))
+		Expect(config.Receivers.DNSSRV.Timeout).To(Equal(time.Second))
+	})
+
+	It("needs a path and an interval above zero for file receivers", func() {
+		config := sut.Valid()
+		config.Receivers.Static = nil
+		config.Receivers.File = &statefulloadbalancingexporter.FileReceiversConfig{Path: "/etc/receivers.yaml", Interval: time.Second}
+		Expect(config.Validate()).To(Succeed())
+		config.Receivers.File.Path = ""
+		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrFileReceivers))
+		config.Receivers.File = &statefulloadbalancingexporter.FileReceiversConfig{Path: "/etc/receivers.yaml"}
+		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrFileReceivers))
+	})
+
+	It("needs a name, and an interval and a timeout above zero, for DNS SRV receivers", func() {
+		config := sut.Valid()
+		config.Receivers.Static = nil
+		valid := func() *statefulloadbalancingexporter.DNSSRVReceiversConfig {
+			return &statefulloadbalancingexporter.DNSSRVReceiversConfig{Name: "_otlp._tcp.receivers.example", Interval: time.Second, Timeout: time.Second}
+		}
+		config.Receivers.DNSSRV = valid()
+		Expect(config.Validate()).To(Succeed())
+		for _, broken := range []func(*statefulloadbalancingexporter.DNSSRVReceiversConfig){
+			func(d *statefulloadbalancingexporter.DNSSRVReceiversConfig) { d.Name = "" },
+			func(d *statefulloadbalancingexporter.DNSSRVReceiversConfig) { d.Interval = 0 },
+			func(d *statefulloadbalancingexporter.DNSSRVReceiversConfig) { d.Timeout = 0 },
+		} {
+			config.Receivers.DNSSRV = valid()
+			broken(config.Receivers.DNSSRV)
+			Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrDNSSRVReceivers))
+		}
+	})
+
 	It("needs to know where the ring is kept: in memory or in Kubernetes, not both", func() {
 		config := sut.Valid()
 		config.Store.InMemory = nil

@@ -7,8 +7,9 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"time"
 
-	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter/internal/dns"
+	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter/internal/discovery"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store/kube"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -114,29 +115,86 @@ func schemeOf(config *Config) string {
 	}
 }
 
-// errNotAnAddress keeps a part for a ring member that is not an IP
-// address and a port, as DNS discovery writes them. The ring comes from
-// the store, and whoever can write the store must not add a path or a
-// user name to a receiver's address.
-var errNotAnAddress = errors.New("the ring names a receiver that is not an IP address and a port")
+// errNotListable keeps a part for a ring member the configured discovery
+// could not have listed, such as a name with a path for DNS. The ring
+// comes from the store, and whoever can write the store must not add a
+// path or a user name to a receiver's address.
+var errNotListable = errors.New("the ring names a receiver its service discovery could not list")
 
-// dnsReceivers are the addresses a name resolves to, named host:port
-// (decision 30).
-type dnsReceivers struct {
-	*dns.Receivers
+// foundReceivers are the receivers a lookup finds: DNS addresses, DNS SRV
+// targets or the addresses in a file (decisions 30 and 31).
+type foundReceivers struct {
+	*discovery.Receivers
 
-	// scheme is http or https for OTLP over HTTP, and "" for gRPC.
-	scheme string
+	addressOf addressOf
 }
 
-func (d dnsReceivers) address(name string) (string, error) {
-	if !dns.IsAddress(name) {
-		return "", fmt.Errorf("%w: %q", errNotAnAddress, name)
+func (f foundReceivers) address(name string) (string, error) { return f.addressOf(name) }
+
+// lookup is one kind of discovery that a lookup feeds: what finds the
+// receivers, how often, and how to reach one.
+type lookup struct {
+	find      discovery.Lookup
+	interval  time.Duration
+	timeout   time.Duration
+	addressOf addressOf
+}
+
+// lookupOf gives the lookup the config names, if it names one.
+func lookupOf(config *Config) (lookup, bool) {
+	scheme := schemeOf(config)
+	settings := config.Receivers
+	switch {
+	case settings.DNS != nil:
+		return lookup{
+			find:     discovery.Addresses(net.DefaultResolver, settings.DNS.Hostname, settings.DNS.Port),
+			interval: settings.DNS.Interval, timeout: settings.DNS.Timeout,
+			addressOf: inURL(scheme, discovery.IsAddress),
+		}, true
+	case settings.DNSSRV != nil:
+		return lookup{
+			find:     discovery.ServiceRecords(net.DefaultResolver, settings.DNSSRV.Name),
+			interval: settings.DNSSRV.Interval, timeout: settings.DNSSRV.Timeout,
+			addressOf: inURL(scheme, discovery.IsServiceTarget),
+		}, true
+	case settings.File != nil:
+		// An address in the file is written as static takes it, and used
+		// as written: the transport checks its form at each send, as for
+		// static (decision 26).
+		return lookup{
+			find:     discovery.File(settings.File.Path, usableBy(config.Protocol)),
+			interval: settings.File.Interval, timeout: settings.File.Interval,
+			addressOf: staticReceivers(nil).address,
+		}, true
+	default:
+		return lookup{}, false
 	}
-	if d.scheme == "" {
-		return name, nil
+}
+
+// inURL reaches a receiver named host:port, once listable says its
+// discovery could have listed that name.
+func inURL(scheme string, listable func(name string) bool) addressOf {
+	return func(name string) (string, error) {
+		if !listable(name) {
+			return "", fmt.Errorf("%w: %q", errNotListable, name)
+		}
+		if scheme == "" {
+			return name, nil
+		}
+		return scheme + "://" + name, nil
 	}
-	return d.scheme + "://" + name, nil
+}
+
+// usableBy says whether the protocol can use an address written as static
+// takes it.
+func usableBy(protocol string) func(address string) bool {
+	if protocol == protocolGRPC {
+		return isHostAndPort
+	}
+	return func(address string) bool {
+		_, err := httpTarget(address)
+		return err == nil
+	}
 }
 
 // fencing is what the proposer needs of the receivers: the list, the gone

@@ -1,4 +1,4 @@
-package dns_test
+package discovery_test
 
 import (
 	"context"
@@ -6,11 +6,8 @@ import (
 	"net"
 	"net/netip"
 	"sync"
-	"time"
 
-	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter/internal/dns"
-	"go.uber.org/zap"
-	"go.uber.org/zap/zaptest/observer"
+	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter/internal/discovery"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -68,7 +65,7 @@ var _ = Describe("DNS service discovery", func() {
 		sut.Follow()
 		Eventually(sut.Wanted).Should(HaveLen(1))
 		sut.Resolves()
-		Eventually(sut.Failures).Should(ContainElement("the name resolves to no address"))
+		Eventually(sut.Failures).Should(ContainElement("the lookup found no receiver"))
 		Expect(sut.Wanted()).To(Equal([]string{"10.0.0.1:4318"}))
 	})
 
@@ -119,7 +116,7 @@ var _ = Describe("DNS service discovery", func() {
 // A ring member comes from the store, which someone may edit by hand: the
 // sender puts only a plain IP address and port in a URL.
 var _ = DescribeTable("A ring member read from the store is an address",
-	func(name string, isAddress bool) { Expect(dns.IsAddress(name)).To(Equal(isAddress)) },
+	func(name string, isAddress bool) { Expect(discovery.IsAddress(name)).To(Equal(isAddress)) },
 	Entry("IPv4 and a port", "10.0.0.1:4318", true),
 	Entry("IPv6 and a port", "[::1]:4318", true),
 	Entry("no port", "10.0.0.1", false),
@@ -135,21 +132,15 @@ var errDNSDown = errors.New("DNS is down")
 // dnsSUT is DNS service discovery of one name on port 4318, against a
 // fake resolver: no DNS server runs.
 type dnsSUT struct {
-	resolver  *fakeResolver
-	receivers *dns.Receivers
-	logs      *observer.ObservedLogs
-	logger    *zap.Logger
-	stop      context.CancelFunc
-	done      chan struct{}
+	*followedSUT
+	resolver *fakeResolver
 }
 
 func forName(hostname string) *dnsSUT {
-	core, logs := observer.New(zap.InfoLevel)
 	resolver := &fakeResolver{}
 	return &dnsSUT{
-		resolver:  resolver,
-		receivers: dns.NewReceivers(resolver, hostname, 4318, 20*time.Millisecond),
-		logs:      logs, logger: zap.New(core),
+		followedSUT: forLookup(discovery.Addresses(resolver, hostname, 4318)),
+		resolver:    resolver,
 	}
 }
 
@@ -175,53 +166,8 @@ func (s *dnsSUT) FailsOnlyFor(network string, err error) {
 // NeverAnswers makes each lookup wait until it is given up.
 func (s *dnsSUT) NeverAnswers() { s.resolver.set(nil, nil, "", true) }
 
-func (s *dnsSUT) Wanted() []string { return s.receivers.Wanted() }
-
-func (s *dnsSUT) Gone(names ...string) []string {
-	gone, err := s.receivers.Gone(context.Background(), names)
-	Expect(err).WithOffset(1).NotTo(HaveOccurred())
-	return gone
-}
-
 // AskedFor is the name the last lookup asked for.
 func (s *dnsSUT) AskedFor() string { return s.resolver.asked() }
-
-// Follow looks up every 5 milliseconds until StopFollowing, or the end of
-// the test.
-func (s *dnsSUT) Follow() {
-	run, stop := context.WithCancel(context.Background())
-	s.stop, s.done = stop, make(chan struct{})
-	go func() {
-		defer close(s.done)
-		s.receivers.Follow(run, 5*time.Millisecond, s.logger)
-	}()
-	DeferCleanup(s.StopFollowing)
-}
-
-// StopFollowing ends Follow and waits until it has returned.
-func (s *dnsSUT) StopFollowing() {
-	s.stop()
-	<-s.done
-}
-
-// Stopped says Follow has returned.
-func (s *dnsSUT) Stopped() bool {
-	select {
-	case <-s.done:
-		return true
-	default:
-		return false
-	}
-}
-
-// Failures lists the error of each failed lookup that was logged.
-func (s *dnsSUT) Failures() []string {
-	var failures []string
-	for _, entry := range s.logs.FilterMessage("a DNS lookup of the receivers failed; the last good list stays").All() {
-		failures = append(failures, entry.ContextMap()["error"].(string))
-	}
-	return failures
-}
 
 // fakeResolver answers each lookup with what the test set last.
 type fakeResolver struct {
