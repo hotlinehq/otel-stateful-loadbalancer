@@ -110,7 +110,7 @@ model {
   }
 
   clients -> lb.sender.otlp 'OTLP'
-  lb.sender.router -> service.guard 'OTLP + x-ring-version'
+  lb.sender.router -> service.guard 'OTLP (HTTP or gRPC) + x-ring-version'
   lb.sender.kubeExt -> lb.adapter 'uses'
   lb.sender.proposer -> service.guard 'fence calls'
   lb.adapter -> kube 'compare-and-swap'

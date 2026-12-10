@@ -1,7 +1,8 @@
 // Package ringguardextension offers the receiver guard (package receiver of
-// the core module) as a Collector extension: an HTTP server middleware that
-// a Collector's OTLP receiver turns on in YAML, under protocols, http,
-// middlewares (docs/work-plan.md, step 2).
+// the core module) as a Collector extension: an HTTP and gRPC server
+// middleware that a Collector's OTLP receiver turns on in YAML, under
+// protocols, http or grpc, middlewares (docs/work-plan.md, step 2;
+// docs/decisions/exporter.md, decision 10).
 package ringguardextension
 
 import (
@@ -12,6 +13,7 @@ import (
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/extension"
 	"go.opentelemetry.io/collector/extension/extensionmiddleware"
+	"google.golang.org/grpc"
 )
 
 // NewFactory returns the factory the Collector builder lists.
@@ -35,16 +37,21 @@ func create(_ context.Context, _ extension.Settings, cfg component.Config) (exte
 	if err != nil {
 		return nil, err
 	}
-	return &ringGuard{guard: guard}, nil
+	return &ringGuard{guard: guard, grpc: newGRPCGuard(guard, c.VersionHeader, c.StartTokenHeader)}, nil
 }
 
 // ringGuard is the extension: one guard, one floor and one start token
-// for every server that lists it, since they are one receiver.
+// for every server that lists it, HTTP or gRPC, since they are one
+// receiver.
 type ringGuard struct {
 	guard *receiver.Guard
+	grpc  grpcGuard
 }
 
-var _ extensionmiddleware.HTTPServer = (*ringGuard)(nil)
+var (
+	_ extensionmiddleware.HTTPServer = (*ringGuard)(nil)
+	_ extensionmiddleware.GRPCServer = (*ringGuard)(nil)
+)
 
 func (*ringGuard) Start(context.Context, component.Host) error { return nil }
 
@@ -55,4 +62,9 @@ func (r *ringGuard) GetHTTPHandler(context.Context) (extensionmiddleware.WrapHTT
 	return func(_ context.Context, next http.Handler) (http.Handler, error) {
 		return r.guard.Wrap(next), nil
 	}, nil
+}
+
+// GetGRPCServerOptions puts the guard in front of a gRPC server's calls.
+func (r *ringGuard) GetGRPCServerOptions(context.Context) ([]grpc.ServerOption, error) {
+	return []grpc.ServerOption{grpc.ChainUnaryInterceptor(r.grpc.intercept)}, nil
 }

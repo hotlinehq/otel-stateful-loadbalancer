@@ -1,21 +1,15 @@
 package statefulloadbalancingexporter
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"math"
-	"net/http"
-	"net/url"
 	"strconv"
-	"strings"
 	"sync"
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
 	"go.opentelemetry.io/collector/component"
-	"go.opentelemetry.io/collector/config/confighttp"
 	"go.opentelemetry.io/collector/consumer/consumererror"
 	"go.opentelemetry.io/collector/exporter"
 	"go.opentelemetry.io/collector/extension/xextension/storage"
@@ -27,7 +21,7 @@ import (
 var (
 	// ErrReceiverAddress refuses to start with a receiver address that is
 	// not an http or https URL with a host.
-	ErrReceiverAddress = errors.New("receivers: not an http or https address with a host and without a user name")
+	ErrReceiverAddress = errors.New("receivers: an address the protocol cannot use: http needs an http or https URL with a host and no user name, grpc needs host:port")
 	// ErrStorageNotFound refuses to start when no extension has the name in
 	// queue.storage.
 	ErrStorageNotFound = errors.New("queue.storage: the storage extension is not in the Collector's extensions")
@@ -37,15 +31,6 @@ var (
 	// ErrStoredVersion refuses to start when the ring version kept on disk
 	// is not a version: guessing could go below what the receivers hold.
 	ErrStoredVersion = errors.New("the ring version kept on disk is not a version")
-	// errNotDelivered keeps a part a receiver did not answer with 200.
-	errNotDelivered = errors.New("not delivered")
-)
-
-// The OTLP over HTTP path of each signal.
-const (
-	pathTraces  = "/v1/traces"
-	pathMetrics = "/v1/metrics"
-	pathLogs    = "/v1/logs"
 )
 
 // versionKey is where the in_memory store keeps its version, in the
@@ -65,14 +50,12 @@ type ringExporter struct {
 	// shutdown, so a Collector that reloads its config starts a new one.
 	forget func()
 
-	lock    sync.Mutex
-	users   int
-	client  *http.Client
-	stored  storage.Client
-	owners  ring.Ring
-	version ring.Version
-	// targets is each receiver's address, read once at start.
-	targets map[string]*url.URL
+	lock      sync.Mutex
+	users     int
+	transport transport
+	stored    storage.Client
+	owners    ring.Ring
+	version   ring.Version
 }
 
 func newRingExporter(config *Config, settings exporter.Settings, forget func()) *ringExporter {
@@ -80,7 +63,8 @@ func newRingExporter(config *Config, settings exporter.Settings, forget func()) 
 }
 
 // start, the first time, builds the ring from the static receivers, makes
-// the HTTP client, and takes the next version after the one kept on disk.
+// the client of the protocol, and takes the next version after the one
+// kept on disk.
 func (e *ringExporter) start(ctx context.Context, host component.Host) error {
 	e.lock.Lock()
 	defer e.lock.Unlock()
@@ -99,45 +83,25 @@ func (e *ringExporter) start(ctx context.Context, host component.Host) error {
 }
 
 func (e *ringExporter) begin(ctx context.Context, host component.Host) error {
-	targets, err := parseTargets(e.config.Receivers.Static)
-	if err != nil {
-		return err
-	}
 	owners, err := ring.New(e.config.Receivers.Static)
 	if err != nil {
 		return fmt.Errorf("receivers: %w", err)
 	}
-	client := confighttp.NewDefaultClientConfig()
-	client.Timeout = e.config.Timeout
-	client.Compression = e.config.Compression
-	client.TLS = e.config.TLS
-	e.client, err = client.ToClient(ctx, host.GetExtensions(), e.settings.TelemetrySettings)
+	var sender transport
+	if e.config.Protocol == protocolGRPC {
+		sender, err = newGRPCTransport(ctx, host, e.settings.TelemetrySettings, e.config)
+	} else {
+		sender, err = newHTTPTransport(ctx, host, e.settings.TelemetrySettings, e.config)
+	}
 	if err != nil {
 		return err
 	}
-	// A redirect would send data to an address that is not on the ring.
-	// The 3xx answer is kept, so the part counts as not delivered.
-	e.client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	stored, version, err := e.nextVersion(ctx, host)
 	if err != nil {
-		return err
+		return errors.Join(err, sender.close())
 	}
-	e.targets, e.owners, e.stored, e.version = targets, owners, stored, version
+	e.transport, e.owners, e.stored, e.version = sender, owners, stored, version
 	return nil
-}
-
-func parseTargets(addresses []string) (map[string]*url.URL, error) {
-	targets := map[string]*url.URL{}
-	for _, address := range addresses {
-		target, err := url.Parse(address)
-		// A user name or password would show in every error, and in the
-		// ring: changing the password would move keys.
-		if err != nil || (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" || target.User != nil {
-			return nil, fmt.Errorf("%w: %q", ErrReceiverAddress, address)
-		}
-		targets[address] = target
-	}
-	return targets, nil
 }
 
 // nextVersion reads the version kept on disk and keeps the next one, so a
@@ -186,8 +150,8 @@ func (*ringExporter) keepNextVersion(ctx context.Context, stored storage.Client)
 	return next, nil
 }
 
-// shutdown, the last time, closes the version's storage and lets the
-// factory forget this exporter.
+// shutdown, the last time, closes the client and the version's storage,
+// and lets the factory forget this exporter.
 func (e *ringExporter) shutdown(ctx context.Context) error {
 	e.lock.Lock()
 	defer e.lock.Unlock()
@@ -199,16 +163,14 @@ func (e *ringExporter) shutdown(ctx context.Context) error {
 		return nil
 	}
 	e.forget()
-	return e.stored.Close(ctx)
+	return errors.Join(e.transport.close(), e.stored.Close(ctx))
 }
 
 func (e *ringExporter) pushTraces(ctx context.Context, traces ptrace.Traces) error {
 	failed := ptrace.NewTraces()
 	var errs []error
 	for owner, part := range splitTraces(traces, e.keys, e.owners) {
-		// Marshalling data the Collector already holds cannot fail.
-		body, _ := (&ptrace.ProtoMarshaler{}).MarshalTraces(part)
-		if err := e.send(ctx, owner, pathTraces, body); err != nil {
+		if err := e.transport.sendTraces(ctx, owner, e.version, part); err != nil {
 			errs = append(errs, err)
 			part.ResourceSpans().MoveAndAppendTo(failed.ResourceSpans())
 		}
@@ -224,8 +186,7 @@ func (e *ringExporter) pushMetrics(ctx context.Context, metrics pmetric.Metrics)
 	failed := pmetric.NewMetrics()
 	var errs []error
 	for owner, part := range splitMetrics(metrics, e.keys, e.owners) {
-		body, _ := (&pmetric.ProtoMarshaler{}).MarshalMetrics(part)
-		if err := e.send(ctx, owner, pathMetrics, body); err != nil {
+		if err := e.transport.sendMetrics(ctx, owner, e.version, part); err != nil {
 			errs = append(errs, err)
 			part.ResourceMetrics().MoveAndAppendTo(failed.ResourceMetrics())
 		}
@@ -240,42 +201,13 @@ func (e *ringExporter) pushLogs(ctx context.Context, logs plog.Logs) error {
 	failed := plog.NewLogs()
 	var errs []error
 	for owner, part := range splitLogs(logs, e.keys, e.owners) {
-		body, _ := (&plog.ProtoMarshaler{}).MarshalLogs(part)
-		if err := e.send(ctx, owner, pathLogs, body); err != nil {
+		if err := e.transport.sendLogs(ctx, owner, e.version, part); err != nil {
 			errs = append(errs, err)
 			part.ResourceLogs().MoveAndAppendTo(failed.ResourceLogs())
 		}
 	}
 	if len(errs) > 0 {
 		return consumererror.NewLogs(errors.Join(errs...), failed)
-	}
-	return nil
-}
-
-// send posts one part to its owner with the ring's version. Only a 200
-// counts as delivered.
-func (e *ringExporter) send(ctx context.Context, owner, path string, body []byte) error {
-	// The path starts with a slash, so a slash at the end of the address
-	// goes, to keep one between them.
-	target := *e.targets[owner]
-	target.Path = strings.TrimSuffix(target.Path, "/") + path
-	target.RawPath = ""
-	// A constant method and an empty address cannot fail; the address was
-	// read at start. NewRequest also lets the client send the body again
-	// on a connection the receiver closed.
-	request, _ := http.NewRequestWithContext(ctx, http.MethodPost, "", bytes.NewReader(body))
-	request.URL = &target
-	request.Host = target.Host
-	request.Header.Set("Content-Type", "application/x-protobuf")
-	request.Header.Set(e.config.VersionHeader, strconv.FormatUint(uint64(e.version), 10))
-	reply, err := e.client.Do(request)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = reply.Body.Close() }()
-	_, _ = io.Copy(io.Discard, reply.Body)
-	if reply.StatusCode != http.StatusOK {
-		return fmt.Errorf("%w: %s answered %d", errNotDelivered, owner, reply.StatusCode)
 	}
 	return nil
 }

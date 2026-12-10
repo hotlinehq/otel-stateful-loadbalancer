@@ -178,7 +178,7 @@ var _ = Describe("The receiver guard", func() {
 	})
 
 	Context("checking a header name", func() {
-		It("accepts a name that starts with x-, in any case, and has only the letters HTTP allows", func() {
+		It("accepts a name that starts with x-, in any case, and has only letters, digits, -, _ and .", func() {
 			Expect(receiver.ValidHeaderName("x-ring-version")).To(BeTrue())
 			Expect(receiver.ValidHeaderName("X-Ring_Version.2")).To(BeTrue())
 		})
@@ -187,6 +187,17 @@ var _ = Describe("The receiver guard", func() {
 			for _, name := range []string{"", "ring-version", "x-", "x-ring version", "x-ring:version", "x-ringé"} {
 				Expect(receiver.ValidHeaderName(name)).To(BeFalse(), name)
 			}
+		})
+
+		It("refuses a name HTTP allows but gRPC metadata does not, so the same name works over both (Peter, 2026-12-10)", func() {
+			for _, name := range []string{"x-ring+version", "x-ring!", "x-ring~", "x-ring|v", "x-ring'v"} {
+				Expect(receiver.ValidHeaderName(name)).To(BeFalse(), name)
+			}
+		})
+
+		It("refuses a name ending in -bin, whose values gRPC sends encoded where HTTP sends them as they are", func() {
+			Expect(receiver.ValidHeaderName("x-ring-bin")).To(BeFalse())
+			Expect(receiver.ValidHeaderName("X-Ring-BIN")).To(BeFalse())
 		})
 	})
 })
