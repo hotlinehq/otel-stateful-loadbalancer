@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"slices"
 	"sync"
 	"time"
 
+	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter/internal/dns"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/proposer"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store"
@@ -141,7 +143,7 @@ func (e *ringExporter) begin(ctx context.Context, host component.Host) error {
 }
 
 // open gives the store and the receivers the config names. Kubernetes
-// receivers are followed until run ends.
+// and DNS receivers are followed until run ends.
 func (e *ringExporter) open(ctx, run context.Context, host component.Host) (ringStore, receivers, error) {
 	var client kubernetes.Interface
 	var namespace string
@@ -159,6 +161,17 @@ func (e *ringExporter) open(ctx, run context.Context, host component.Host) (ring
 			return nil, nil, err
 		}
 		where = newKubernetesReceivers(pods, e.config, namespace)
+	}
+	if settings := e.config.Receivers.DNS; settings != nil {
+		listed := dns.New(net.DefaultResolver, settings.Hostname, settings.Port, settings.Timeout)
+		e.running.Add(1)
+		// uncaught: it only looks the name up and keeps the list, as the
+		// send path's own lookups run with no catcher.
+		go func() {
+			defer e.running.Done()
+			listed.Follow(run, settings.Interval, e.settings.Logger)
+		}()
+		where = dnsReceivers{Receivers: listed, scheme: schemeOf(e.config)}
 	}
 	if e.config.Store.Kubernetes != nil {
 		if e.config.Store.Kubernetes.Namespace != "" {

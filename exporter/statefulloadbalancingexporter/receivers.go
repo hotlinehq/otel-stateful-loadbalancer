@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter/internal/dns"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store/kube"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -96,14 +97,46 @@ func newKubernetesReceivers(pods *kube.Pods, config *Config, ownNamespace string
 		port:  strconv.Itoa(int(settings.Port)),
 		byDNS: settings.Address == addressDNS,
 	}
-	if config.Protocol == protocolHTTP {
-		// The TLS settings say whether to use TLS, as they do for gRPC.
-		k.scheme = "https"
-		if config.TLS.Insecure {
-			k.scheme = "http"
-		}
-	}
+	k.scheme = schemeOf(config)
 	return k
+}
+
+// schemeOf is http or https for OTLP over HTTP, as the TLS settings say,
+// as they do for gRPC; and "" for gRPC, which takes host and port.
+func schemeOf(config *Config) string {
+	switch {
+	case config.Protocol != protocolHTTP:
+		return ""
+	case config.TLS.Insecure:
+		return "http"
+	default:
+		return "https"
+	}
+}
+
+// errNotAnAddress keeps a part for a ring member that is not an IP
+// address and a port, as DNS discovery writes them. The ring comes from
+// the store, and whoever can write the store must not add a path or a
+// user name to a receiver's address.
+var errNotAnAddress = errors.New("the ring names a receiver that is not an IP address and a port")
+
+// dnsReceivers are the addresses a name resolves to, named host:port
+// (decision 30).
+type dnsReceivers struct {
+	*dns.Receivers
+
+	// scheme is http or https for OTLP over HTTP, and "" for gRPC.
+	scheme string
+}
+
+func (d dnsReceivers) address(name string) (string, error) {
+	if !dns.IsAddress(name) {
+		return "", fmt.Errorf("%w: %q", errNotAnAddress, name)
+	}
+	if d.scheme == "" {
+		return name, nil
+	}
+	return d.scheme + "://" + name, nil
 }
 
 // fencing is what the proposer needs of the receivers: the list, the gone

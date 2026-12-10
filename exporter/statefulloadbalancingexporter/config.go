@@ -11,6 +11,7 @@ import (
 	"go.opentelemetry.io/collector/config/configcompression"
 	"go.opentelemetry.io/collector/config/configstorage"
 	"go.opentelemetry.io/collector/config/configtls"
+	"go.opentelemetry.io/collector/confmap"
 )
 
 // compressNone sends without compression.
@@ -25,10 +26,13 @@ var (
 	ErrProtocol = errors.New("protocol: must be grpc or http")
 	// ErrNoReceivers refuses a config that does not say where the
 	// receivers are, or says it twice.
-	ErrNoReceivers = errors.New("receivers: one of static, a list of the receivers' addresses, or kubernetes is required")
+	ErrNoReceivers = errors.New("receivers: one of static, a list of the receivers' addresses, kubernetes or dns is required")
 	// ErrKubernetesReceivers refuses Kubernetes receivers without a
 	// service or a port, or with an address other than ip or dns.
 	ErrKubernetesReceivers = errors.New("receivers.kubernetes: service and port are required, and address must be ip or dns")
+	// ErrDNSReceivers refuses DNS receivers without a hostname or a port,
+	// or with an interval or a timeout of zero or less.
+	ErrDNSReceivers = errors.New("receivers.dns: hostname and port are required, and interval and timeout must be above zero")
 	// ErrNoStore refuses a config that does not say where the ring is
 	// kept, or says it twice.
 	ErrNoStore = errors.New("store: one of in_memory or kubernetes is required")
@@ -76,8 +80,8 @@ type Config struct {
 	Queue QueueConfig `mapstructure:"queue"`
 }
 
-// ReceiversConfig says where the receivers are: one of Static or
-// Kubernetes (docs/decisions/exporter.md, decision 11); dns comes later.
+// ReceiversConfig says where the receivers are: one of Static, Kubernetes
+// or DNS (docs/decisions/exporter.md, decisions 11 and 30).
 type ReceiversConfig struct {
 	// Static is a fixed list of receiver addresses: such as
 	// http://receiver-0:4318 for http, receiver-0:4317 for grpc. A static
@@ -86,6 +90,44 @@ type ReceiversConfig struct {
 	Static []string `mapstructure:"static"`
 	// Kubernetes is the pods a service selects.
 	Kubernetes *KubernetesReceiversConfig `mapstructure:"kubernetes"`
+	// DNS is the addresses a name resolves to.
+	DNS *DNSReceiversConfig `mapstructure:"dns"`
+}
+
+// DNSReceiversConfig is the addresses a name resolves to, each with one
+// port, as upstream's DNS resolver takes them. The ring holds each
+// address; one the last good lookup no longer lists is gone (decision 30).
+type DNSReceiversConfig struct {
+	// Hostname is the name to look up, such as a headless service's.
+	Hostname string `mapstructure:"hostname"`
+	// Port is the receivers' OTLP port.
+	Port uint16 `mapstructure:"port"`
+	// Interval is how often the name is looked up: 5 seconds by default.
+	Interval time.Duration `mapstructure:"interval"`
+	// Timeout is how long one lookup may take: 1 second by default.
+	Timeout time.Duration `mapstructure:"timeout"`
+}
+
+// Unmarshal reads the settings over the defaults, as the Collector reads
+// its YAML file.
+func (d *DNSReceiversConfig) Unmarshal(conf *confmap.Conf) error {
+	d.Interval, d.Timeout = 5*time.Second, time.Second
+	return conf.Unmarshal(d)
+}
+
+func (d *DNSReceiversConfig) valid() bool {
+	return d.Hostname != "" && d.Port != 0 && d.Interval > 0 && d.Timeout > 0
+}
+
+// kinds counts the kinds of service discovery set: exactly one is valid.
+func (r ReceiversConfig) kinds() int {
+	kinds := 0
+	for _, set := range []bool{len(r.Static) > 0, r.Kubernetes != nil, r.DNS != nil} {
+		if set {
+			kinds++
+		}
+	}
+	return kinds
 }
 
 // The ways to reach a Kubernetes receiver (decisions 16 and 17).
@@ -180,11 +222,14 @@ func (c *Config) Validate() error {
 	if c.Protocol != protocolHTTP && c.Protocol != protocolGRPC {
 		errs = append(errs, ErrProtocol)
 	}
-	if (len(c.Receivers.Static) == 0) == (c.Receivers.Kubernetes == nil) {
+	if c.Receivers.kinds() != 1 {
 		errs = append(errs, ErrNoReceivers)
 	}
 	if c.Receivers.Kubernetes != nil && !c.Receivers.Kubernetes.valid() {
 		errs = append(errs, ErrKubernetesReceivers)
+	}
+	if c.Receivers.DNS != nil && !c.Receivers.DNS.valid() {
+		errs = append(errs, ErrDNSReceivers)
 	}
 	if (c.Store.InMemory == nil) == (c.Store.Kubernetes == nil) {
 		errs = append(errs, ErrNoStore)

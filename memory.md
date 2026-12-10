@@ -22,4 +22,5 @@ Decisions already made, so a new session does not dig through old threads and pu
 ## Status
 
 - Built: the scaffold; step 1 (ring, store rules, in-memory store); step 2 (receiver guard, `ring_guard`); step 3 (the exporter: one component; traces, metrics, logs, profiles; HTTP and gRPC, `ring_guard` on both; a routing key per signal); steps 4 and 5 (`store/storetest`, the Kubernetes store and receivers, the proposer, wired into the exporter).
-- Next: step 6 (distro and fault tests); `dns` receivers. Open: cap the version a request may raise the floor to (code review of the scaffold).
+- Built too: `dns` receivers (exporter decision 30).
+- Next: step 6 (distro and fault tests). Open: cap the version a request may raise the floor to (code review of the scaffold).

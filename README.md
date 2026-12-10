@@ -6,7 +6,7 @@ OpenTelemetry Collector load balancing with one owner per routing key, safe acro
 
 Some receivers of telemetry keep state per key, such as latency percentiles per route and minute. They give right answers only when all data for one key reaches one instance, and never two at once. The Collector's `loadbalancing` exporter routes by key, but while the set of receivers changes, two receivers can get the same key. This project closes that gap. How and why: [docs/spec.md](docs/spec.md), checked with a model checker ([docs/tla/](docs/tla/README.md)).
 
-Status: the design is agreed; the code is being built step by step ([docs/work-plan.md](docs/work-plan.md)). Built: the receiver guard and its `ring_guard` extension, for HTTP and gRPC servers; the exporter for traces, metrics, logs and profiles over HTTP or gRPC, with `static` or `kubernetes` receivers and the `in_memory` or `kubernetes` store; and the proposer, which changes the ring when the receivers change. Next: the image's own fault tests (step 6), then `dns` receivers.
+Status: the design is agreed; the code is being built step by step ([docs/work-plan.md](docs/work-plan.md)). Built: the receiver guard and its `ring_guard` extension, for HTTP and gRPC servers; the exporter for traces, metrics, logs and profiles over HTTP or gRPC, with `static`, `kubernetes` or `dns` receivers and the `in_memory` or `kubernetes` store; and the proposer, which changes the ring when the receivers change. Next: the image's own fault tests (step 6).
 
 ## What is here
 
@@ -111,6 +111,7 @@ exporters:
 ```
 
 - `receivers.kubernetes`: service discovery from the pods the service's selector picks. The ring holds each pod's name, so a restarted pod keeps its keys; a pod is gone once its pod object is deleted or it has finished (Failed or Succeeded, as an evicted pod), and a pod being deleted leaves the ring first. `service` is a name, or `name.namespace` for another namespace than the sender's. `address` is `ip` (the default: the pod's IP, any service) or `dns` (`pod.service.namespace`, which needs a headless service). Over HTTP the scheme is `https`, or `http` with `tls: {insecure: true}`.
+- `receivers.dns`: service discovery from the addresses a name resolves to, such as a headless service's: `dns: {hostname: latency-receiver.observability.svc.cluster.local, port: 4318}`. The ring holds each address as `host:port`; one the last good lookup no longer lists is gone at once, and a failed or empty lookup keeps the last list. `interval` (5s) is how often it looks up, `timeout` (1s) how long a lookup may take. Over HTTP the scheme is as for `kubernetes`. Kubernetes takes a pod out of DNS when its shutdown starts, so with `dns` a receiver should stop accepting as its shutdown starts, or a key can have two owners for its grace period; `kubernetes` service discovery has no such gap.
 - `store.kubernetes`: the ConfigMap and the Lease are named after the exporter, `stateful-loadbalancing` for `stateful_loadbalancing`, `stateful-loadbalancing-latency` for `stateful_loadbalancing/latency`. `namespace` defaults to the sender's own.
 - Outside a cluster, the sender reads the kubeconfig file `KUBECONFIG` names.
 
@@ -118,7 +119,7 @@ Receivers: each pod a Collector (or your own service) with `ring_guard` in front
 
 The senders' service account needs, in the store's namespace, ConfigMaps (get, list, watch, create, update) and Leases (get, create, update); in the receivers' namespace, Pods (get, list, watch) and Services (get). Limit the ConfigMap and Lease rights to the exporter's own name with `resourceNames` (all but `create`, which cannot be limited by name).
 
-Treat the right to change or delete that ConfigMap as the right to route data: someone who can write it can stop delivery. With Kubernetes service discovery a name written there can only be a pod name, so it cannot send data to another host; with a `static` list, an address written there is used as written.
+Treat the right to change or delete that ConfigMap as the right to route data: someone who can write it can stop delivery. With Kubernetes service discovery a name written there can only be a pod name, so it cannot send data to another host; with `dns` it can only be an IP address and a port, which is still any host; with a `static` list, an address written there is used as written.
 
 Never force-delete a receiver pod (`kubectl delete pod --force --grace-period=0`): its pod object goes while its process may still run, so the ring can change without fencing it and a key can have two owners for a while.
 
