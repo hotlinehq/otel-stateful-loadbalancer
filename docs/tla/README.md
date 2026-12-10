@@ -57,10 +57,12 @@ Broken on purpose: all must fail on `OneWriter`.
 | A receiver restarts open, with the floor it had before (kept on disk) | `break-diskFloor.cfg` | Fails after 13 steps |
 | A live receiver is reported as gone, so the commit does not wait | `break-falseGone.cfg` | Fails after 8 steps |
 | A sender puts the newest version on a request routed with an older ring | `break-mixedHeader.cfg` | Fails after 14 steps |
-| A proposer writes the store without checking the versions it read (two proposers) | `break-blindWrite.cfg` | Running |
+| A proposer writes the store without checking the versions it read (two proposers) | `break-blindWrite.cfg` | Fails after 31 steps |
 | A started receiver opens on any start token, even an old one (one proposer, two restarts) | `break-closedStart.cfg` | Fails after 19 steps |
 
-`break-blindWrite.cfg` uses `CONSTRAINT SmallNet` (at most one message of each kind in flight) and `break-closedStart.cfg` uses `SmallNetTwoFenceCalls` (room for two fence calls), so they finish in minutes; a found failure is real either way. The real algorithm is never checked with a limit. A limit can also hide a failure: under `SmallNet`, `break-closedStart.cfg` searched all 214 million states and found nothing, because its failure needs two fence calls on the wire at once. A broken check that finds nothing under a limit proves nothing.
+Two broken checks limit the network so they finish in minutes: `break-blindWrite.cfg` allows one message of any kind in flight (`OneMessageInFlight`), `break-closedStart.cfg` one request and up to two fence calls (`SmallNetTwoFenceCalls`). A found failure is real either way. The real algorithm is never checked with a limit. A limit can also hide a failure: with only one fence call in flight, `break-closedStart.cfg` searched all 214 million states and found nothing, because its failure needs two on the wire at once. A broken check that finds nothing under a limit proves nothing.
+
+The two-proposer checks (`cas-safety.cfg`, `break-blindWrite.cfg`) use `SYMMETRY ProposerSymmetry`: the proposers are interchangeable, so the checker visits one of each pair of mirror-image states, half the work. Only safety checks may use it.
 
 ## Run it
 
@@ -75,7 +77,7 @@ java -cp tla2tools.jar tlc2.TLC -workers 4 -config vote.cfg RingSwitch.tla
 for c in break-*.cfg; do java -cp tla2tools.jar tlc2.TLC -deadlock -config $c RingSwitch.tla; done
 ```
 
-Each full run takes about half an hour on 4 cores (two proposers: 24 minutes); `break-blindWrite.cfg` takes about 8 minutes, the other broken ones seconds. `-lncheck final` checks the "in the end" rules once, after all states are found. `-deadlock` turns off the report for the normal end state, where everything is saved and nothing is left to do.
+The full runs of the real algorithm take hours since the start token was added to the model. `break-blindWrite.cfg` takes about 5 minutes on 4 cores, `break-closedStart.cfg` about 3, the other broken ones seconds. `make tla-check` gives Java three quarters of the machine's memory and the parallel memory cleaner: by hand, add `-XX:+UseParallelGC -XX:MaxRAMPercentage=75` after `java`. `-lncheck final` checks the "in the end" rules once, after all states are found. `-deadlock` turns off the report for the normal end state, where everything is saved and nothing is left to do.
 
 ## What it does not cover
 
