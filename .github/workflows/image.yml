@@ -91,13 +91,15 @@ jobs:
           skopeo copy --override-os linux --override-arch amd64 oci-archive:image.tar docker-daemon:collector:smoke
           docker run --rm collector:smoke components | grep -q 'name: stateful_loadbalancing'
           # Runs as nonroot on a read-only filesystem with contrib's default
-          # config, and says it is healthy.
-          docker run -d --name collector --read-only --cap-drop ALL -p 13133:13133 collector:smoke
+          # config, and says it is healthy. That config's health check
+          # listens on localhost only, so the container shares the runner's
+          # network: a published port cannot reach it.
+          docker run -d --name collector --read-only --cap-drop ALL --network host collector:smoke
           for i in $(seq 1 30); do
             curl -fs http://localhost:13133/ && break
             sleep 1
           done
-          curl -fs http://localhost:13133/
+          curl -fs http://localhost:13133/ || { docker logs collector; exit 1; }
           test "$(docker inspect collector --format '{{.Config.User}}')" = "65532:65532"
           docker rm -f collector
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
