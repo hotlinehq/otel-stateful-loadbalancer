@@ -4,11 +4,11 @@
 
 ## The model
 
-`RingSwitch.tla` models [../spec.md](../spec.md) with 2 senders, 3 receivers, 3 calls on 2 routing keys, and two ring changes (scale up from 2 to 3 receivers, then down again). One key moves to the new receiver and back.
+`RingSwitch.tla` models [../spec.md](../spec.md) with 2 senders, 3 receivers, 2 calls on one routing key, and two ring changes (scale up from 2 to 3 receivers, then down again). One key moves to the new receiver and back.
 
 Steps in the model: send and resend, switch ring, reply arrives, receiver handles a request (accept or refuse), receiver handles a fence call, receiver crash and restart, and for each proposer: read the store, propose, send fence calls, get a start token, open a started receiver, get a fence call's answer, commit.
 
-Receivers never read the store (decisions 8 and 9 in [../decisions/store.md](../decisions/store.md)). The proposer fences them with fence calls: an empty request with the version header, answered 200 after the floor is raised; the proposer keeps the answers. A receiver that restarts is closed, floor 0, with a new start token; the proposer gets the token, reads the store, and opens it with a fence call carrying the version and the token.
+Receivers never read the store (decisions 8 and 9 in [../decisions/store.md](../decisions/store.md)). The proposer fences them with fence calls: an empty request with the version header, answered 200 after the floor is raised; the proposer keeps the answers. In the model an answer reaches the proposer in the same step (the comment on `HandleFence` says why that is safe). A receiver that restarts is closed, floor 0, with a new start token; the proposer gets the token, reads the store, and opens it with a fence call carrying the version and the token.
 
 The constant `Proposers` names the pods that may act as proposer. Only one should at a time, but a frozen proposer can wake up after another took over, so the model lets several act at once. Each one reads the store, decides, and writes with compare-and-swap: the write goes through only if the store still holds the two versions it read (the committed one and the pending one). Otherwise it reads again (decision 2).
 
@@ -51,14 +51,14 @@ Broken on purpose: all must fail on `OneWriter`.
 
 | What is broken | Config | Result |
 |---|---|---|
-| Earlier draft: senders vote, receivers learn the version from headers | `vote.cfg` | Fails |
-| A receiver answers a fence call without raising its floor | `break-ackFirst.cfg` | Fails |
-| A receiver restarts open, floor 0 | `break-blindRestart.cfg` | Fails |
-| A receiver restarts open, with the floor it had before (kept on disk) | `break-diskFloor.cfg` | Fails after 13 steps |
-| A live receiver is reported as gone, so the commit does not wait | `break-falseGone.cfg` | Fails after 8 steps |
-| A sender puts the newest version on a request routed with an older ring | `break-mixedHeader.cfg` | Fails after 14 steps |
-| A proposer writes the store without checking the versions it read (two proposers) | `break-blindWrite.cfg` | Fails after 31 steps |
-| A started receiver opens on any start token, even an old one (one proposer, two restarts) | `break-closedStart.cfg` | Fails after 19 steps |
+| Earlier draft: senders vote, receivers learn the version from headers | `vote.cfg` | Fails after 8 steps |
+| A receiver answers a fence call without raising its floor | `break-ackFirst.cfg` | Fails after 11 steps |
+| A receiver restarts open, floor 0 | `break-blindRestart.cfg` | Fails after 11 steps |
+| A receiver restarts open, with the floor it had before (kept on disk) | `break-diskFloor.cfg` | Fails after 11 steps |
+| A live receiver is reported as gone, so the commit does not wait | `break-falseGone.cfg` | Fails after 7 steps |
+| A sender puts the newest version on a request routed with an older ring | `break-mixedHeader.cfg` | Fails after 12 steps |
+| A proposer writes the store without checking the versions it read (two proposers) | `break-blindWrite.cfg` | Fails after 26 steps |
+| A started receiver opens on any start token, even an old one (one proposer, two restarts) | `break-closedStart.cfg` | Fails after 17 steps |
 
 Two broken checks limit the network so they finish in minutes: `break-blindWrite.cfg` allows one message of any kind in flight (`OneMessageInFlight`), `break-closedStart.cfg` one request and up to two fence calls (`SmallNetTwoFenceCalls`). A found failure is real either way. The real algorithm is never checked with a limit. A limit can also hide a failure: with only one fence call in flight, `break-closedStart.cfg` searched all 214 million states and found nothing, because its failure needs two on the wire at once. A broken check that finds nothing under a limit proves nothing.
 
@@ -77,7 +77,7 @@ java -cp tla2tools.jar tlc2.TLC -workers 4 -config vote.cfg RingSwitch.tla
 for c in break-*.cfg; do java -cp tla2tools.jar tlc2.TLC -deadlock -config $c RingSwitch.tla; done
 ```
 
-The full runs of the real algorithm take hours since the start token was added to the model. `break-blindWrite.cfg` takes about 5 minutes on 4 cores, `break-closedStart.cfg` about 3, the other broken ones seconds. `make tla-check` gives Java three quarters of the machine's memory and the parallel memory cleaner: by hand, add `-XX:+UseParallelGC -XX:MaxRAMPercentage=75` after `java`. `-lncheck final` checks the "in the end" rules once, after all states are found. `-deadlock` turns off the report for the normal end state, where everything is saved and nothing is left to do.
+`fence-safety.cfg` takes about an hour and a half on 4 cores (210 million states). The broken ones take seconds, `break-blindWrite.cfg` about 2 minutes. `make tla-check` gives Java three quarters of the machine's memory and the parallel memory cleaner: by hand, add `-XX:+UseParallelGC -XX:MaxRAMPercentage=75` after `java`. `-lncheck final` checks the "in the end" rules once, after all states are found. `-deadlock` turns off the report for the normal end state, where everything is saved and nothing is left to do.
 
 ## What it does not cover
 
