@@ -1,6 +1,6 @@
 # otel-stateful-loadbalancer
 
-![Senders route each routing key to its one owner in the stateful service, with the ring version on every request; a ring change goes through the store in four steps](architecture/stateful-loadbalancer.png)
+![Senders route each routing key to its one owner in the stateful service, with the ring version on every request; a ring change goes through the store in four steps, and service discovery says which receivers exist and which are gone](architecture/stateful-loadbalancer.png)
 
 OpenTelemetry Collector load balancing with one owner per routing key, safe across scaling.
 

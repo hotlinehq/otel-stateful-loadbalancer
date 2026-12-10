@@ -1,8 +1,8 @@
 // C4 model of the stateful load balancer (LikeC4), drawn from docs/spec.md, docs/work-plan.md
 // and docs/decisions/scaffold.md. Views: index = level 1 context, containers = level 2,
 // sender and service = level 3, request, ringChange and openReceiver = dynamic, deployKube = deployment.
-// Built so far: steps 1 to 5 (ring, store rules, guard, exporter, Kubernetes store and receivers,
-// proposer). The distro and fault tests (step 6) are the plan.
+// Built so far: steps 1 to 5 (ring, store rules, guard, exporter, Kubernetes store and service
+// discovery, proposer). The distro and fault tests (step 6) are the plan.
 // Colours are tokens here; their exact light-theme values live in likec4.config.json.
 
 specification {
@@ -84,32 +84,38 @@ model {
       ring = component 'Ring' 'Hash ring, same as upstream: crc32, 200 points per receiver' {
         technology 'Go, built (step 1)'
       }
-      proposer = component 'Proposer' 'Runs inside the exporter on one sender at a time: fence calls every 2 seconds, proposes and commits ring changes' {
+      proposer = component 'Proposer' 'Runs inside the exporter on one sender at a time: health and fence calls every 2 seconds, proposes and commits ring changes' {
         technology 'Go, core package, built (step 5)'
       }
-      kubeExt = component 'Kubernetes store' 'The exporter\'s store.kubernetes and receivers.kubernetes: a plain module used inside the exporter' {
+      store = component 'Store' 'Holds only the ring: in_memory on the sender\'s disk, or kubernetes in a ConfigMap and a Lease' {
+        technology 'Go, built (step 4)'
+      }
+      discovery = component 'Service discovery' 'Which receivers exist, how to reach them, which are gone: a static list, or the pods of a Kubernetes service' {
         technology 'Go, built (step 4)'
       }
 
       otlp -> queue 'batches'
       queue -> router 'batches'
       router -> ring 'routing key'
-      router -> kubeExt 'reads, watches the ring'
-      proposer -> kubeExt 'propose, commit'
+      router -> store 'reads, watches the ring'
+      router -> discovery 'receiver addresses'
+      proposer -> store 'propose, commit'
+      proposer -> discovery 'wanted, gone?'
     }
-    adapter = container 'Kubernetes store adapter' {
+    adapter = container 'Kubernetes adapter' {
       technology 'Go module, built (step 4)'
-      description 'Reads and writes the store with compare-and-swap on the versions, holds the Lease, and follows the receivers\' pods'
+      description 'The ring in a ConfigMap, written with compare-and-swap on the versions; the proposer role in a Lease; the pods a service selects'
     }
   }
 
-  kube = system 'Kubernetes API' 'Holds the store: a ConfigMap for the ring, a Lease for the proposer' {
+  kube = system 'Kubernetes API' 'Holds the ring in a ConfigMap, the proposer role in a Lease, and the receivers\' pods' {
     icon tech:kubernetes
   }
 
   clients -> lb.sender.otlp 'OTLP'
   lb.sender.router -> service.guard 'OTLP (HTTP or gRPC) + x-ring-version'
-  lb.sender.kubeExt -> lb.adapter 'uses'
+  lb.sender.store -> lb.adapter 'kubernetes store'
+  lb.sender.discovery -> lb.adapter 'kubernetes pods'
   lb.sender.proposer -> service.guard 'fence calls'
   lb.adapter -> kube 'compare-and-swap'
   lb.sender -> metrics 'own metrics, OTLP'
@@ -173,6 +179,7 @@ views {
     lb.sender.proposer -> service.guard 'fence call, x-ring-version 9'
     service.guard -> service.guard 'floor = 9'
     lb.sender.proposer <- service.guard '200'
+    lb.sender.proposer -> lb.sender.discovery 'any silent receiver gone?'
     lb.sender.proposer -> lb.adapter 'commit: current = 9'
     lb.adapter -> kube 'compare-and-swap'
     lb.sender.router <- lb.adapter 'sees current = 9'
