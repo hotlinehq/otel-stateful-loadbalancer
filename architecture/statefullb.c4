@@ -77,19 +77,17 @@ model {
       queue = component 'Disk queue' 'Upstream file storage; keeps data until a receiver answers 200' {
         style { color muted }
       }
-      router = component 'Stateful load-balancing exporter' 'Splits a batch by routing key, picks each owner from the ring, adds ring-version' {
-        #planned
-        technology 'Go (step 3)'
+      router = component 'stateful_loadbalancing exporter' 'Splits a batch by routing key, picks each owner from the ring, adds ring-version; retries only failed parts' {
+        technology 'Go, built (step 3)'
       }
       ring = component 'Ring' 'Hash ring, same as upstream: crc32, 200 points per receiver' {
         technology 'Go, built (step 1)'
       }
-      proposer = component 'Proposer' 'One sender at a time: proposes and commits ring changes' {
+      proposer = component 'Proposer' 'Runs in k8s_stateful_loadbalancer on one sender at a time: fence calls every 2 seconds, proposes and commits ring changes' {
         #planned
-        technology 'Go (step 5)'
+        technology 'Go, core package (step 5)'
       }
-      // Name not decided yet: decomplect picks it in step 4.
-      kubeExt = component 'Kubernetes store extension' 'The store adapter as a Collector extension, found by name' {
+      kubeExt = component 'k8s_stateful_loadbalancer extension' 'The Kubernetes store as a Collector extension, found by name; runs the proposer' {
         #planned
         technology 'Go (step 4)'
       }

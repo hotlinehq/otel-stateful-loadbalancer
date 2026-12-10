@@ -61,10 +61,10 @@ Tests:
 ## Step 3: `exporter`
 
 Build: a Collector exporter for logs and traces.
-- Config: routing attributes, adapter, header name, queue and retry settings as upstream.
-- Splits a batch by routing key, sends each part over OTLP HTTP to its owner, with the version of the ring that picked the owner.
+- Settings: `store`, `routing_key`, `routing_attributes`, `version_header`, `timeout`, `compression`, `tls`, `queue.storage` ([decisions/exporter.md](decisions/exporter.md)).
+- Splits a batch by routing key, one key per record, and sends each part over OTLP HTTP to its owner, with the version of the ring that picked the owner.
 - On a new `Current`: swap ring and version together.
-- Retries forever; a retry is routed again.
+- Retries forever; a retry is routed again, and only the failed parts are retried.
 - Persistent queue through the Collector's storage extension.
 
 Tests:
@@ -72,17 +72,17 @@ Tests:
 - 503 from a receiver keeps the data and retries; 200 removes it.
 - After a switch, queued data goes to the new owner.
 
-## Step 4: `store/kube`
+## Step 4: `store/kube` and `k8s_stateful_loadbalancer`
 
-Build: the Kubernetes adapter. One ConfigMap for the state, one Lease per receiver for its acknowledgement, one Lease for the proposer role. "Gone" means the pod object is deleted.
+Build: the Kubernetes adapter, a plain module, and the extension `k8s_stateful_loadbalancer` around it (decisions 10 to 12 in [decisions/store.md](decisions/store.md)). One ConfigMap for the state, written with compare-and-swap on the versions and the ConfigMap's `resourceVersion`; one Lease for the proposer role. The proposer keeps fence answers itself, so there is no Lease per receiver. "Gone" means the pod object is deleted.
 
 Tests: against `envtest` (a local Kubernetes API server for tests): the Step 1 adapter tests, run against this adapter.
 
 ## Step 5: proposer
 
-Build: the proposer loop in the exporter: holds the proposer Lease, watches the wanted number of receivers, waits for new receivers to be ready, proposes, commits.
+Build: the proposer's rules in a core package (standard library only), run by `k8s_stateful_loadbalancer` on the sender holding the proposer Lease. It watches the receivers' StatefulSet, sends every receiver a fence call every 2 seconds (decision 13), opens closed receivers with their start token after a fresh read, proposes when the wanted receivers change and are up, and commits once each old receiver has answered at the new version or is gone.
 
-Tests: with the in-memory adapter: scale up, scale down, proposer replaced mid-change finishes the change.
+Tests: with the in-memory adapter and fake receivers behind the real guard: scale up, scale down, proposer replaced mid-change finishes the change, a receiver restarted mid-change is opened at `next`.
 
 ## Step 6: `distro` and `e2e`
 

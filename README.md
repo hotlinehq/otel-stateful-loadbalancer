@@ -6,7 +6,7 @@ OpenTelemetry Collector load balancing with one owner per routing key, safe acro
 
 Some receivers of telemetry keep state per key, such as latency percentiles per route and minute. They give right answers only when all data for one key reaches one instance, and never two at once. The Collector's `loadbalancing` exporter routes by key, but while the set of receivers changes, two receivers can get the same key. This project closes that gap. How and why: [docs/spec.md](docs/spec.md), checked with a model checker ([docs/tla/](docs/tla/README.md)).
 
-Status: the design is agreed; the code is being built step by step ([docs/work-plan.md](docs/work-plan.md)). The exporter exists but refuses to start until step 3.
+Status: the design is agreed; the code is being built step by step ([docs/work-plan.md](docs/work-plan.md)). Built: the receiver guard and its `ring_guard` extension, and the exporter. Next: the Kubernetes store (step 4) and the proposer (step 5); until then the exporter has no store to run with outside tests.
 
 ## What is here
 
@@ -42,6 +42,45 @@ receivers:
 service:
   extensions: [ring_guard]
 ```
+
+## On Kubernetes (planned until step 5)
+
+The sending side needs the Kubernetes store and proposer of steps 4 and 5, so this example does not run yet; the settings are agreed ([docs/decisions/exporter.md](docs/decisions/exporter.md), [docs/decisions/store.md](docs/decisions/store.md), decisions 10 to 13).
+
+Senders: a StatefulSet of Collectors, each with a queue on disk. One of them at a time also runs the proposer.
+
+```yaml
+extensions:
+  file_storage:
+    directory: /var/lib/otelcol/queue      # a volume per pod
+  k8s_stateful_loadbalancer:
+    name: latency-ring                     # names the ConfigMap and the Lease
+    receivers:
+      statefulset: latency                 # its replica count is the wanted number
+      service: latency-receiver            # headless service: one address per pod
+      port: 4318
+receivers:
+  otlp:
+    protocols:
+      http:
+exporters:
+  stateful_loadbalancing:
+    store: k8s_stateful_loadbalancer
+    routing_key: attributes
+    routing_attributes: [integration, domain, route]
+    queue:
+      storage: file_storage
+service:
+  extensions: [file_storage, k8s_stateful_loadbalancer]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [stateful_loadbalancing]
+```
+
+Receivers: the StatefulSet `latency`, each pod a Collector (or your own service) with `ring_guard` in front of its OTLP receiver, as above. A headless service gives each pod its address, such as `http://latency-1.latency-receiver.telemetry:4318`.
+
+The senders' service account needs, in their namespace: ConfigMaps and Leases (get, list, watch, create, update), Pods (get, list, watch) and StatefulSets (get, list, watch).
 
 ## The image
 
