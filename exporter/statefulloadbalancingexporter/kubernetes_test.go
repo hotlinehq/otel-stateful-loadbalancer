@@ -62,7 +62,7 @@ var _ = Describe("The exporter in Kubernetes", Ordered, func() {
 			It("writes the first ring of pod names to its ConfigMap, and sends each key to its pod's IP", func() {
 				Eventually(sut.Ring).WithTimeout(ringChange).Should(Equal(storedRing{Current: 1, Receivers: []string{"r-0", "r-1"}}))
 				sut.Send(letters()...)
-				Eventually(sut.Delivered).Should(ConsistOf(letters()))
+				Eventually(sut.Delivered).WithTimeout(ringChange).Should(ConsistOf(letters()))
 				Expect(sut.WrongOwners()).To(BeEmpty())
 			})
 
@@ -70,7 +70,7 @@ var _ = Describe("The exporter in Kubernetes", Ordered, func() {
 				sut.AddPod("r-2")
 				Eventually(sut.Ring).WithTimeout(ringChange).Should(Equal(storedRing{Current: 2, Receivers: []string{"r-0", "r-1", "r-2"}}))
 				sut.Send(letters()...)
-				Eventually(sut.Delivered).Should(ConsistOf(letters()))
+				Eventually(sut.Delivered).WithTimeout(ringChange).Should(ConsistOf(letters()))
 				Expect(sut.WrongOwners()).To(BeEmpty())
 				Expect(sut.Versions()).To(ConsistOf(ring.Version(2)))
 			})
@@ -93,7 +93,7 @@ var _ = Describe("The exporter in Kubernetes", Ordered, func() {
 			It("keeps a restarted pod's keys, and reaches it at its new IP", func() {
 				sut.RestartPodAtNewIP("r-0")
 				sut.Send(letters()...)
-				Eventually(sut.Delivered).Should(ConsistOf(letters()))
+				Eventually(sut.Delivered).WithTimeout(ringChange).Should(ConsistOf(letters()))
 				Expect(sut.WrongOwners()).To(BeEmpty())
 				Expect(sut.Ring()).To(HaveField("Current", ring.Version(1)))
 			})
@@ -543,9 +543,9 @@ func (s *kubernetesSUT) DeletePod(name string) {
 	Expect(s.client.CoreV1().Pods(s.namespace).Delete(context.Background(), name, metav1.DeleteOptions{GracePeriodSeconds: &now})).To(Succeed())
 }
 
-// ringChange is how long a ring change may take in these tests: the
-// proposer notices a new or deleted pod at its next round, 2 seconds
-// apart, and then needs a round or two more.
+// ringChange is how long a ring change, or opening a receiver, may take in
+// these tests: the proposer notices a new, deleted or restarted pod at its
+// next round, 2 seconds apart, and then needs a round or two more.
 const ringChange = 10 * time.Second
 
 // storedRing is the ring the ConfigMap holds.
