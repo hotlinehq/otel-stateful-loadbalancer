@@ -1,6 +1,8 @@
 package store_test
 
 import (
+	"math"
+
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store"
 
@@ -81,6 +83,13 @@ var _ = Describe("Changing the ring", func() {
 			sut.Propose(receivers...)
 			receivers[0] = "changed"
 			Expect(sut.NextReceivers()).To(Equal([]string{"r-0", "r-1", "r-2", "r-3"}))
+		})
+	})
+
+	Context("with the largest version in use", func() {
+		It("refuses a proposal, as the next version would wrap to 0 and read as no change", func() {
+			sut := forRingInUse(math.MaxUint64, "r-0")
+			Expect(sut.TryPropose("r-1")).To(MatchError(store.ErrNotAStep))
 		})
 	})
 

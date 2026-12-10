@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -127,7 +128,7 @@ func (e *ringExporter) begin(ctx context.Context, host component.Host) error {
 			e.transport, e.stop = sender, stop
 			e.running.Add(2)
 			// uncaught: it only reads the store's states and swaps the ring.
-			go e.follow(watch)
+			go e.follow(watch, sender, where)
 			// uncaught: Round only reads and writes the store and sends fence
 			// calls, as the send path does with no catcher.
 			go e.propose(run, ringStore, fencing{receivers: where, transport: sender})
@@ -201,10 +202,13 @@ func (e *ringExporter) closeDisk(ctx context.Context) error {
 	return err
 }
 
-// follow uses each ring the store holds, until the watch closes.
-func (e *ringExporter) follow(watch <-chan store.State) {
+// follow uses each ring the store holds, until the watch closes. At each,
+// the transport closes what it holds for receivers in neither ring and no
+// longer wanted, which the proposer calls before they join.
+func (e *ringExporter) follow(watch <-chan store.State, sender transport, where receivers) {
 	defer e.running.Done()
 	for state := range watch {
+		sender.keepOnly(slices.Concat(state.Receivers, state.NextReceivers, where.Wanted()))
 		// A version kept alone by an older build has no receivers: no ring
 		// until the proposer writes one.
 		owners, err := ring.New(state.Receivers)

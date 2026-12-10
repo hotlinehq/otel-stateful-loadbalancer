@@ -22,7 +22,8 @@ var ErrNoSelector = errors.New("the receivers' service selects no pods by label"
 // (docs/decisions/exporter.md, decisions 11, 16 and 17). The ring holds
 // each pod's name, so a restarted pod keeps its keys. A pod that is only
 // not ready stays wanted; one being deleted is no longer wanted, and is
-// gone once its pod object is deleted.
+// gone once its pod object is deleted. A finished pod, Failed or
+// Succeeded, is neither wanted nor waited for.
 type Pods struct {
 	client    kubernetes.Interface
 	namespace string
@@ -47,6 +48,12 @@ func (p *Pods) Watch(ctx context.Context) error {
 		return fmt.Errorf("%w: %s", ErrNoSelector, p.service)
 	}
 	selector := labels.SelectorFromSet(service.Spec.Selector).String()
+	// One list first, so a sender that may not list the pods fails at
+	// start: the informer would retry forever, and start never return.
+	_, err = p.client.CoreV1().Pods(p.namespace).List(ctx, metav1.ListOptions{LabelSelector: selector, Limit: 1})
+	if err != nil {
+		return err
+	}
 	known, informer := cache.NewInformerWithOptions(cache.InformerOptions{
 		ListerWatcher: cache.NewFilteredListWatchFromClient(p.client.CoreV1().RESTClient(), "pods", p.namespace,
 			func(options *metav1.ListOptions) { options.LabelSelector = selector }),
@@ -64,12 +71,13 @@ func (p *Pods) Watch(ctx context.Context) error {
 	return nil
 }
 
-// Wanted lists, sorted, the names of the selected pods not being deleted.
+// Wanted lists, sorted, the names of the selected pods not being deleted
+// and not finished.
 func (p *Pods) Wanted() []string {
 	var names []string
 	for _, item := range p.known.List() {
 		pod := item.(*corev1.Pod)
-		if pod.DeletionTimestamp == nil {
+		if pod.DeletionTimestamp == nil && !finished(pod) {
 			names = append(names, pod.Name)
 		}
 	}
@@ -86,15 +94,15 @@ func (p *Pods) IP(name string) string {
 	return item.(*corev1.Pod).Status.PodIP
 }
 
-// Gone returns those of names whose pod object is deleted, asking the API
-// server rather than the copy, which may lag behind. A pod that is only
-// not ready, or is shutting down, is not gone: it may still accept a
-// request.
+// Gone returns those of names whose pod object is deleted or finished,
+// asking the API server rather than the copy, which may lag behind. A pod
+// that is only not ready, or is shutting down, is not gone: it may still
+// accept a request.
 func (p *Pods) Gone(ctx context.Context, names []string) ([]string, error) {
 	var gone []string
 	for _, name := range names {
-		_, err := p.client.CoreV1().Pods(p.namespace).Get(ctx, name, metav1.GetOptions{})
-		if apierrors.IsNotFound(err) {
+		pod, err := p.client.CoreV1().Pods(p.namespace).Get(ctx, name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) || (err == nil && finished(pod)) {
 			gone = append(gone, name)
 			continue
 		}
@@ -103,4 +111,11 @@ func (p *Pods) Gone(ctx context.Context, names []string) ([]string, error) {
 		}
 	}
 	return gone, nil
+}
+
+// finished says a pod's phase is Failed or Succeeded, as for a pod evicted
+// from its node: every container has stopped and Kubernetes never starts
+// them again, though the pod object stays until someone deletes it.
+func finished(pod *corev1.Pod) bool {
+	return pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded
 }

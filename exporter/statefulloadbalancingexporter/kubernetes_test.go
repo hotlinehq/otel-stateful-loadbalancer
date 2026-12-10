@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter"
@@ -80,6 +81,15 @@ var _ = Describe("The exporter in Kubernetes", Ordered, func() {
 				Eventually(sut.Ring).WithTimeout(ringChange).Should(Equal(storedRing{Current: 2, Receivers: []string{"r-0"}}))
 			})
 
+			It("closes its connection to a pod that left the ring, though the pod still answers", func() {
+				Eventually(sut.OpenConnections).WithArguments("r-1").WithTimeout(ringChange).ShouldNot(BeZero())
+				sut.DeletePod("r-1")
+				Eventually(sut.Ring).WithTimeout(ringChange).Should(Equal(storedRing{Current: 2, Receivers: []string{"r-0"}}))
+				if protocol == "grpc" {
+					Eventually(sut.OpenConnections).WithArguments("r-1").Should(BeZero())
+				}
+			})
+
 			It("keeps a restarted pod's keys, and reaches it at its new IP", func() {
 				sut.RestartPodAtNewIP("r-0")
 				sut.Send(letters()...)
@@ -109,6 +119,51 @@ var _ = Describe("The exporter in Kubernetes", Ordered, func() {
 			})
 			sut.Send(letters()...)
 			Eventually(sut.Logged).WithTimeout(ringChange).Should(ContainElement(ContainSubstring("https://r-0.latency." + sut.namespace + ":")))
+		})
+	})
+
+	Context("with a ring in its ConfigMap edited by hand", func() {
+		It("sends nothing to a name that is not one pod name, as whoever edits the ConfigMap must not choose the host", func() {
+			sut := server.forPods("http", "r-0")
+			sut.WriteRing(1, "r-0", "elsewhere.example#")
+			sut.StartWith(func(c *statefulloadbalancingexporter.Config) { c.Receivers.Kubernetes.Address = "dns" })
+			sut.Send(letters()...)
+			Eventually(sut.Logged).WithTimeout(ringChange).Should(ContainElement(ContainSubstring("not a pod name")))
+		})
+
+		It("keeps a part for a static address it cannot use, rather than stop", func() {
+			sut := server.forPods("http", "r-0")
+			sut.WriteRing(1, sut.URLOf("r-0"), ":")
+			sut.StartWith(func(c *statefulloadbalancingexporter.Config) {
+				c.Receivers.Kubernetes = nil
+				c.Receivers.Static = []string{sut.URLOf("r-0")}
+			})
+			sut.Send(letters()...)
+			Eventually(sut.Logged).WithTimeout(ringChange).Should(ContainElement(ContainSubstring("an address the protocol cannot use")))
+		})
+	})
+
+	Context("with any store, as service discovery, not the store, says which receivers are gone (Peter, 2026-12-10, Q31)", func() {
+		It("takes a deleted pod off the ring with the in_memory store", func() {
+			sut := server.forPods("http", "r-0", "r-1")
+			sut.StartWith(func(c *statefulloadbalancingexporter.Config) {
+				c.Store.Kubernetes = nil
+				c.Store.InMemory = &statefulloadbalancingexporter.InMemoryConfig{}
+			})
+			sut.StopReceiver("r-1")
+			sut.DeletePod("r-1")
+			Eventually(sut.Ring).WithTimeout(ringChange).Should(Equal(storedRing{Current: 2, Receivers: []string{"r-0"}}))
+		})
+
+		It("never takes a static receiver for gone with the Kubernetes store, though no pod has its name", func() {
+			sut := server.forPods("http", "r-0", "r-1")
+			sut.WriteRing(1, sut.URLOf("r-0"), sut.URLOf("r-1"))
+			sut.StopReceiver("r-1")
+			sut.StartWith(func(c *statefulloadbalancingexporter.Config) {
+				c.Receivers.Kubernetes = nil
+				c.Receivers.Static = []string{sut.URLOf("r-0")}
+			})
+			Consistently(sut.Ring).WithTimeout(5 * time.Second).Should(HaveField("Current", ring.Version(1)))
 		})
 	})
 
@@ -228,8 +283,10 @@ type kubernetesSUT struct {
 	logCore *observer.ObservedLogs
 	logger  *zap.Logger
 
-	lock      sync.Mutex
-	traces    exporter.Traces
+	lock   sync.Mutex
+	traces exporter.Traces
+	// storage holds the ring when the in_memory store is used.
+	storage   *memoryStorage
 	receivers map[string]*podReceiver
 	delivered []delivery
 	keys      map[string][]byte
@@ -239,6 +296,8 @@ type kubernetesSUT struct {
 type podReceiver struct {
 	guard *receiver.Guard
 	stop  func()
+	// open counts the connections senders hold open to it.
+	open *atomic.Int32
 }
 
 func (a *apiServer) forPods(protocol string, pods ...string) *kubernetesSUT {
@@ -301,12 +360,18 @@ func (s *kubernetesSUT) TryStartWith(tune func(*statefulloadbalancingexporter.Co
 	config.Store.InMemory = nil
 	config.Store.Kubernetes = &statefulloadbalancingexporter.KubernetesStoreConfig{Namespace: s.namespace}
 	tune(config)
+	storage := newMemoryStorage()
+	s.lock.Lock()
+	if config.Store.InMemory != nil {
+		s.storage = storage
+	}
+	s.lock.Unlock()
 	settings := exportertest.NewNopSettings(factory.Type())
 	settings.ID = component.NewIDWithName(factory.Type(), s.name)
 	settings.Logger = s.logger
 	traces, err := factory.CreateTraces(context.Background(), settings, config)
 	Expect(err).WithOffset(2).NotTo(HaveOccurred())
-	err = traces.Start(context.Background(), hostWith(map[component.ID]component.Component{storageID(): newMemoryStorage()}))
+	err = traces.Start(context.Background(), hostWith(map[component.ID]component.Component{storageID(): storage}))
 	DeferCleanup(traces.Shutdown, context.Background())
 	s.lock.Lock()
 	s.traces = traces
@@ -353,9 +418,10 @@ func (s *kubernetesSUT) giveIP(name string) {
 func (s *kubernetesSUT) startReceiver(name, address string) {
 	guard, err := receiver.NewGuard(receiver.DefaultVersionHeader, receiver.DefaultStartTokenHeader)
 	Expect(err).WithOffset(3).NotTo(HaveOccurred())
-	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", address)
+	plain, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", address)
 	Expect(err).WithOffset(3).NotTo(HaveOccurred())
-	pod := &podReceiver{guard: guard}
+	listener := &countingListener{Listener: plain, open: &atomic.Int32{}}
+	pod := &podReceiver{guard: guard, open: listener.open}
 	if s.protocol == "http" {
 		server := &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: guard.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			s.receive(name, r.Header.Get(receiver.DefaultVersionHeader), readTraces(r))
@@ -422,6 +488,46 @@ func (s *kubernetesSUT) receive(pod, versionText string, traces ptrace.Traces) {
 	}
 }
 
+// URLOf gives the OTLP over HTTP address of a pod's receiver.
+func (s *kubernetesSUT) URLOf(name string) string {
+	pod, err := s.client.CoreV1().Pods(s.namespace).Get(context.Background(), name, metav1.GetOptions{})
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	return "http://" + net.JoinHostPort(pod.Status.PodIP, strconv.Itoa(s.port))
+}
+
+// OpenConnections counts the connections open to a pod's receiver.
+func (s *kubernetesSUT) OpenConnections(name string) int32 {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	return s.receivers[name].open.Load()
+}
+
+// countingListener counts the connections it accepted and not yet closed.
+type countingListener struct {
+	net.Listener
+	open *atomic.Int32
+}
+
+func (l *countingListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	l.open.Add(1)
+	return &countedConn{Conn: conn, open: l.open}, nil
+}
+
+type countedConn struct {
+	net.Conn
+	open   *atomic.Int32
+	closed sync.Once
+}
+
+func (c *countedConn) Close() error {
+	c.closed.Do(func() { c.open.Add(-1) })
+	return c.Conn.Close()
+}
+
 // StopReceiver stops a pod's receiver: it no longer answers.
 func (s *kubernetesSUT) StopReceiver(name string) {
 	s.lock.Lock()
@@ -448,14 +554,23 @@ type storedRing struct {
 	Receivers []string     `json:"receivers"`
 }
 
-// Ring is the ring in use, as the store's ConfigMap holds it.
+// Ring is the ring in use, as the store holds it: the ConfigMap, or the
+// storage of the in_memory store.
 func (s *kubernetesSUT) Ring() storedRing {
 	var stored storedRing
-	configMap, err := s.client.CoreV1().ConfigMaps(s.namespace).Get(context.Background(), s.storeName(), metav1.GetOptions{})
-	if err != nil {
+	s.lock.Lock()
+	storage := s.storage
+	s.lock.Unlock()
+	var value []byte
+	if storage != nil {
+		value = storage.ring()
+	} else if configMap, err := s.client.CoreV1().ConfigMaps(s.namespace).Get(context.Background(), s.storeName(), metav1.GetOptions{}); err == nil {
+		value = []byte(configMap.Data["state"])
+	}
+	if len(value) == 0 {
 		return stored
 	}
-	Expect(json.Unmarshal([]byte(configMap.Data["state"]), &stored)).To(Succeed())
+	Expect(json.Unmarshal(value, &stored)).To(Succeed())
 	s.lock.Lock()
 	s.rings[stored.Current] = stored.Receivers
 	s.lock.Unlock()

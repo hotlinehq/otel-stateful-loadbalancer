@@ -40,6 +40,9 @@ const (
 	retryPeriod   = 2 * time.Second
 )
 
+// readRetry is the pause before a failed read of a change is tried again.
+const readRetry = time.Second
+
 // Store is one process's view of the state in a namespace's ConfigMap,
 // and its bid for the proposer role in the Lease of the same name.
 type Store struct {
@@ -157,16 +160,26 @@ func (s *Store) Watch(ctx context.Context) (<-chan store.State, error) {
 	go func() {
 		defer close(watch)
 		last := state
+		var retry <-chan time.Time
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-changes:
+			case <-retry:
 			}
+			retry = nil
 			// Each change is read fresh, so the newest state is sent even if
 			// changes came faster than they were read.
 			state, err := s.Read(ctx)
-			if err != nil || equal(state, last) {
+			if err != nil {
+				// The informer tells of a change only once: without trying
+				// again, this sender would keep the old ring, which the
+				// receivers refuse once fenced, until the next change.
+				retry = time.After(readRetry)
+				continue
+			}
+			if equal(state, last) {
 				continue
 			}
 			last = state

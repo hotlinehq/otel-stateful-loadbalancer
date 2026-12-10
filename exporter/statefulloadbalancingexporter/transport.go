@@ -33,6 +33,9 @@ type transport interface {
 	// startToken the token a closed receiver names in its answer. An error
 	// means no answer came.
 	fence(ctx context.Context, owner string, version ring.Version, token string) (fenced bool, startToken string, err error)
+	// keepOnly closes what it holds open for any receiver not in owners,
+	// so receivers that left do not pile up.
+	keepOnly(owners []string)
 	close() error
 }
 
@@ -159,9 +162,12 @@ func (t *httpTransport) request(ctx context.Context, owner, path string, version
 	if err != nil {
 		return nil, err
 	}
-	// Every address was checked: a static one at start, and a Kubernetes
-	// one is built from a pod's IP or name.
-	target, _ := url.Parse(address)
+	// A static ring member comes from the store, which may hold an
+	// address that was never on the list checked at start.
+	target, err := httpTarget(address)
+	if err != nil {
+		return nil, err
+	}
 	// The path starts with a slash, so a slash at the end of the address
 	// goes, to keep one between them.
 	target.Path = strings.TrimSuffix(target.Path, "/") + path
@@ -188,6 +194,10 @@ func (t *httpTransport) do(request *http.Request) (int, http.Header, error) {
 	_, _ = io.Copy(io.Discard, reply.Body)
 	return reply.StatusCode, reply.Header, nil
 }
+
+// keepOnly closes the idle connections: the HTTP client keeps them per
+// host, not per receiver, and opens new ones as needed.
+func (t *httpTransport) keepOnly([]string) { t.client.CloseIdleConnections() }
 
 func (t *httpTransport) close() error {
 	t.client.CloseIdleConnections()

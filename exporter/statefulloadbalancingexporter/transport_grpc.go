@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -94,14 +95,16 @@ func newGRPCTransport(ctx context.Context, host component.Host, telemetry compon
 }
 
 // connectionTo gives the connection to owner's address now, opening a new
-// one, and closing the old, when the address changed.
+// one, and closing the old, when the address changed. The address is read
+// under the lock, so a call that read an older address cannot replace a
+// newer connection.
 func (t *grpcTransport) connectionTo(owner string) (*grpc.ClientConn, error) {
+	t.lock.Lock()
+	defer t.lock.Unlock()
 	address, err := t.addressOf(owner)
 	if err != nil {
 		return nil, err
 	}
-	t.lock.Lock()
-	defer t.lock.Unlock()
 	if known, ok := t.connections[owner]; ok {
 		if known.address == address {
 			return known.conn, nil
@@ -190,6 +193,17 @@ func (t *grpcTransport) fence(ctx context.Context, owner string, version ring.Ve
 		return false, "", err
 	}
 	return err == nil, startToken, nil
+}
+
+func (t *grpcTransport) keepOnly(owners []string) {
+	t.lock.Lock()
+	defer t.lock.Unlock()
+	for owner, known := range t.connections {
+		if !slices.Contains(owners, owner) {
+			_ = known.conn.Close()
+			delete(t.connections, owner)
+		}
+	}
 }
 
 func (t *grpcTransport) close() error {

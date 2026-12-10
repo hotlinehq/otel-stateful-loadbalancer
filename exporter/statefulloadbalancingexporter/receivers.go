@@ -10,11 +10,17 @@ import (
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store/kube"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 // errNoAddress keeps a part for a receiver that has no address yet, such
 // as a pod not yet given an IP.
 var errNoAddress = errors.New("the receiver has no address yet")
+
+// errNotAPodName keeps a part for a ring member that cannot be a pod
+// name. The ring comes from the store, and whoever can write the store
+// must not add a host, port or path to a pod's address.
+var errNotAPodName = errors.New("the ring names a receiver that is not a pod name")
 
 // receivers is where the receivers are: which ones the ring should have,
 // which of them are gone for good, and how to reach each one.
@@ -33,6 +39,9 @@ func (s staticReceivers) Wanted() []string { return s }
 
 func (staticReceivers) Gone(context.Context, []string) ([]string, error) { return nil, nil }
 
+// address gives the name itself. It need not be on today's list: a
+// receiver of the ring in use that left the list is still sent its keys
+// and fenced until the change commits. The transport checks its form.
 func (staticReceivers) address(name string) (string, error) { return name, nil }
 
 // kubernetesReceivers are the pods a service selects, named by pod name
@@ -49,6 +58,11 @@ type kubernetesReceivers struct {
 }
 
 func (k *kubernetesReceivers) address(name string) (string, error) {
+	// A pod name is one DNS label, so it cannot add a host, a port or a
+	// path to the address.
+	if len(validation.IsDNS1123Label(name)) > 0 {
+		return "", fmt.Errorf("%w: %q", errNotAPodName, name)
+	}
 	host := name + "." + k.service + "." + k.namespace
 	if !k.byDNS {
 		host = k.IP(name)

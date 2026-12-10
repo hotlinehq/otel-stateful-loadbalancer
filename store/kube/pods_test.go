@@ -2,11 +2,14 @@ package kube_test
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store/kube"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -59,6 +62,17 @@ var _ = Describe("The pods of a service", Ordered, func() {
 			Expect(sut.Gone("r-0", "r-1", "r-2")).To(Equal([]string{"r-1", "r-2"}))
 		})
 
+		It("neither wants nor waits for a pod that finished, as an evicted pod does", func() {
+			sut.FinishPod("r-1", corev1.PodFailed)
+			Eventually(sut.Wanted).Should(Equal([]string{"r-0"}))
+			Expect(sut.Gone("r-0", "r-1")).To(Equal([]string{"r-1"}))
+		})
+
+		It("counts a pod that completed as gone too", func() {
+			sut.FinishPod("r-0", corev1.PodSucceeded)
+			Expect(sut.Gone("r-0", "r-1")).To(Equal([]string{"r-0"}))
+		})
+
 		It("no longer counts a receiver as gone once a pod of its name is created again", func() {
 			sut.DeletePod("r-1")
 			sut.CreatePod("r-1")
@@ -85,6 +99,11 @@ var _ = Describe("The pods of a service", Ordered, func() {
 		It("gives up waiting for the first list of pods when its context ends", func() {
 			sut := server.forService("latency")
 			Expect(sut.TryWatchStoppedWhileListing()).To(MatchError(context.Canceled))
+		})
+
+		It("fails at once when it may not list the pods, rather than wait forever", func() {
+			sut := server.forService("latency")
+			Expect(sut.TryWatchWithoutPodRights()).To(Satisfy(apierrors.IsForbidden))
 		})
 
 		It("gives the API server's error when it cannot reach it", func() {
@@ -157,14 +176,15 @@ func (s *podsSUT) TryWatchStopped() error {
 	return s.pods.Watch(ctx)
 }
 
-// TryWatchStoppedWhileListing ends the context when the pods are first
-// listed, and lets that list fail.
+// TryWatchStoppedWhileListing ends the context when the informer first
+// lists the pods, after the one-pod list that checks the rights, and
+// lets that list fail.
 func (s *podsSUT) TryWatchStoppedWhileListing() error {
 	ctx, stop := context.WithCancel(context.Background())
 	config := rest.CopyConfig(s.config)
 	config.Wrap(func(next http.RoundTripper) http.RoundTripper {
 		return roundTripper(func(request *http.Request) (*http.Response, error) {
-			if strings.HasSuffix(request.URL.Path, "/pods") {
+			if strings.HasSuffix(request.URL.Path, "/pods") && request.URL.Query().Get("limit") != "1" {
 				stop()
 				return nil, context.Canceled
 			}
@@ -172,6 +192,35 @@ func (s *podsSUT) TryWatchStoppedWhileListing() error {
 		})
 	})
 	return kube.NewPods(kubernetes.NewForConfigOrDie(config), s.namespace, s.service).Watch(ctx)
+}
+
+// TryWatchWithoutPodRights follows as a sender whose account may read the
+// service but not list or watch pods. It gives up after a few seconds.
+func (s *podsSUT) TryWatchWithoutPodRights() error {
+	config := rest.CopyConfig(s.config)
+	config.Wrap(func(next http.RoundTripper) http.RoundTripper {
+		return roundTripper(func(request *http.Request) (*http.Response, error) {
+			if strings.HasSuffix(request.URL.Path, "/pods") {
+				return forbidden(request), nil
+			}
+			return next.RoundTrip(request)
+		})
+	})
+	ctx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	return kube.NewPods(kubernetes.NewForConfigOrDie(config), s.namespace, s.service).Watch(ctx)
+}
+
+// forbidden is the API server's answer to a request the account may not
+// make.
+func forbidden(request *http.Request) *http.Response {
+	body := `{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden","code":403}`
+	return &http.Response{
+		StatusCode: http.StatusForbidden,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Request:    request,
+	}
 }
 
 type roundTripper func(*http.Request) (*http.Response, error)
@@ -239,6 +288,16 @@ func (s *podsSUT) StartDeletingPod(name string) {
 		_, err = s.client.CoreV1().Pods(s.namespace).Update(context.Background(), pod, metav1.UpdateOptions{})
 		Expect(err).NotTo(HaveOccurred())
 	})
+}
+
+// FinishPod sets a pod's phase to Failed or Succeeded, as the kubelet
+// does once every container stopped for good.
+func (s *podsSUT) FinishPod(name string, phase corev1.PodPhase) {
+	pod, err := s.client.CoreV1().Pods(s.namespace).Get(context.Background(), name, metav1.GetOptions{})
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	pod.Status.Phase = phase
+	_, err = s.client.CoreV1().Pods(s.namespace).UpdateStatus(context.Background(), pod, metav1.UpdateOptions{})
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 }
 
 // GivePodIP sets a pod's IP, as the kubelet does once the pod runs.

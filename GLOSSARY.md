@@ -89,7 +89,7 @@ A sender sees the new Current and starts routing with that ring and its version,
 _Avoid_: cutover, flip, reload
 
 **Gone**:
-A receiver that can never accept a request again. The receiver source says which are gone, not the store. In Kubernetes: its pod object is deleted, not merely not ready. A `static` receiver is never known to be gone.
+A receiver that can never accept a request again. Service discovery says which are gone, not the store. In Kubernetes: its pod object is deleted, not merely not ready. A `static` receiver is never known to be gone.
 _Avoid_: down, dead, unhealthy, removed
 
 ## Store
@@ -98,9 +98,9 @@ _Avoid_: down, dead, unhealthy, removed
 The one agreed place for the ring versions and their lists of receivers. Only the proposer writes it, senders read it, receivers never touch it. In Kubernetes: a ConfigMap and Leases.
 _Avoid_: database, registry, config
 
-**Receiver source**:
-Where the exporter learns which receivers exist: `static` (a fixed list), `kubernetes` (the pods of a service), later `dns`. Set under `receivers`.
-_Avoid_: resolver (upstream's word, kept out so it is not mistaken for DNS), discovery
+**Service discovery**:
+How the exporter learns which receivers exist and how to reach them: `static` (a fixed list), `kubernetes` (the pods of a service), later `dns`. It also says which receivers are gone. Set under `receivers` (Peter, 2026-12-10, Q32). Separate from the store, which holds only the ring.
+_Avoid_: receiver source, resolver (upstream's word, mistaken for DNS)
 
 **In-memory store**:
 The store kept inside one sender, `store.in_memory`, for a single sender only. Its whole state, versions and receivers, is kept in the disk queue's storage, so a restart knows the ring its queue was routed with and never goes below the receivers' floors.
@@ -119,7 +119,7 @@ One turn of the proposer: a fence call to each receiver that is due, opening the
 _Avoid_: tick, loop, heartbeat
 
 **Wanted receivers**:
-The receivers the ring should have, as the receiver source lists them now. The proposer proposes them once each answers.
+The receivers the ring should have, as service discovery lists them now. The proposer proposes them once each answers.
 _Avoid_: desired, target, members
 
 **Fresh read**:

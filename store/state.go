@@ -65,6 +65,11 @@ func Propose(s State, receivers []string) (State, error) {
 	next := s.clone()
 	next.Next = s.Current + 1
 	next.NextReceivers = slices.Clone(receivers)
+	// At the largest version, Next would wrap to 0, which reads as no
+	// change: refused, rather than written again and again.
+	if err := CheckStep(s, next); err != nil {
+		return State{}, err
+	}
 	return next, nil
 }
 
@@ -98,7 +103,7 @@ func Commit(s State, fencedAt map[string]ring.Version, gone []string) (State, er
 // adapter calls it before every Swap, so the versions only go up and each
 // pair of versions is written once.
 func CheckStep(from, to State) error {
-	proposal := from.Next == 0 && to.Current == from.Current && to.Next == from.Current+1
+	proposal := from.Next == 0 && to.Current == from.Current && to.Next == from.Current+1 && to.Next != 0
 	commit := from.Next != 0 && to.Current == from.Next && to.Next == 0
 	if !proposal && !commit {
 		return fmt.Errorf("%w: from %d/%d to %d/%d", ErrNotAStep, from.Current, from.Next, to.Current, to.Next)

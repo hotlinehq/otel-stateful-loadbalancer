@@ -110,13 +110,17 @@ exporters:
       storage: file_storage
 ```
 
-- `receivers.kubernetes`: the pods the service's selector picks. The ring holds each pod's name, so a restarted pod keeps its keys; a pod is gone once its pod object is deleted, and a pod being deleted leaves the ring first. `service` is a name, or `name.namespace` for another namespace than the sender's. `address` is `ip` (the default: the pod's IP, any service) or `dns` (`pod.service.namespace`, which needs a headless service). Over HTTP the scheme is `https`, or `http` with `tls: {insecure: true}`.
+- `receivers.kubernetes`: service discovery from the pods the service's selector picks. The ring holds each pod's name, so a restarted pod keeps its keys; a pod is gone once its pod object is deleted or it has finished (Failed or Succeeded, as an evicted pod), and a pod being deleted leaves the ring first. `service` is a name, or `name.namespace` for another namespace than the sender's. `address` is `ip` (the default: the pod's IP, any service) or `dns` (`pod.service.namespace`, which needs a headless service). Over HTTP the scheme is `https`, or `http` with `tls: {insecure: true}`.
 - `store.kubernetes`: the ConfigMap and the Lease are named after the exporter, `stateful-loadbalancing` for `stateful_loadbalancing`, `stateful-loadbalancing-latency` for `stateful_loadbalancing/latency`. `namespace` defaults to the sender's own.
 - Outside a cluster, the sender reads the kubeconfig file `KUBECONFIG` names.
 
 Receivers: each pod a Collector (or your own service) with `ring_guard` in front of its OTLP receiver, as above. The proposer opens each started receiver, so a receiver refuses data for a second or two after it starts.
 
-The senders' service account needs, in the store's namespace, ConfigMaps (get, list, watch, create, update) and Leases (get, create, update); in the receivers' namespace, Pods (get, list, watch) and Services (get).
+The senders' service account needs, in the store's namespace, ConfigMaps (get, list, watch, create, update) and Leases (get, create, update); in the receivers' namespace, Pods (get, list, watch) and Services (get). Limit the ConfigMap and Lease rights to the exporter's own name with `resourceNames` (all but `create`, which cannot be limited by name).
+
+Treat the right to change or delete that ConfigMap as the right to route data: someone who can write it can stop delivery. With Kubernetes service discovery a name written there can only be a pod name, so it cannot send data to another host; with a `static` list, an address written there is used as written.
+
+Never force-delete a receiver pod (`kubectl delete pod --force --grace-period=0`): its pod object goes while its process may still run, so the ring can change without fencing it and a key can have two owners for a while.
 
 ## The image
 

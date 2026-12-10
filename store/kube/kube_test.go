@@ -1,9 +1,16 @@
 package kube_test
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
+	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store"
@@ -62,6 +69,16 @@ var _ = Describe("The Kubernetes store", Ordered, func() {
 			Expect(process.Swap(context.Background(), store.State{}, store.State{Next: 1})).NotTo(Succeed())
 			_, err = process.Watch(context.Background())
 			Expect(err).To(HaveOccurred())
+		})
+	})
+
+	Context("when a read after a change fails", func() {
+		It("reads again, so the sender still gets the new ring", func() {
+			sut := server.forNamespace()
+			sut.StartAtRing(1, "r-0")
+			watch := sut.WatchFailingTwoReadsOf(`r-1`)
+			sut.ReplaceConfigMap(map[string]string{"state": `{"current":2,"receivers":["r-1"]}`})
+			Eventually(watch).WithTimeout(5 * time.Second).Should(Receive(HaveField("Current", ring.Version(2))))
 		})
 	})
 
@@ -174,5 +191,48 @@ func (s *kubeSUT) Read() store.State {
 func (s *kubeSUT) WriteConfigMap(data map[string]string) {
 	_, err := s.client.CoreV1().ConfigMaps(s.namespace).Create(context.Background(),
 		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "latency"}, Data: data}, metav1.CreateOptions{})
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+}
+
+// WatchFailingTwoReadsOf watches with a process whose first two reads of
+// the ConfigMap holding text fail, as timeouts to the API server would:
+// one for each event the informer may send, its first list and the
+// change. It gives the states sent after the first.
+func (s *kubeSUT) WatchFailingTwoReadsOf(text string) <-chan store.State {
+	var failures atomic.Int32
+	config := rest.CopyConfig(s.config)
+	config.Wrap(func(next http.RoundTripper) http.RoundTripper {
+		return roundTripper(func(request *http.Request) (*http.Response, error) {
+			reply, err := next.RoundTrip(request)
+			if err != nil || !strings.HasSuffix(request.URL.Path, "/configmaps/latency") {
+				return reply, err
+			}
+			body, err := io.ReadAll(reply.Body)
+			_ = reply.Body.Close()
+			if err != nil || (strings.Contains(string(body), text) && failures.Add(1) <= 2) {
+				return nil, errReadFailed
+			}
+			reply.Body = io.NopCloser(bytes.NewReader(body))
+			return reply, nil
+		})
+	})
+	ctx, stop := context.WithCancel(context.Background())
+	DeferCleanup(stop)
+	watch, err := kube.New(kubernetes.NewForConfigOrDie(config), s.namespace, "latency", "watcher").Watch(ctx)
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	Expect(watch).WithOffset(1).To(Receive())
+	return watch
+}
+
+var errReadFailed = errors.New("the read timed out")
+
+// ReplaceConfigMap writes the store's ConfigMap with data in one update,
+// so its watchers hear of one change.
+func (s *kubeSUT) ReplaceConfigMap(data map[string]string) {
+	configMaps := s.client.CoreV1().ConfigMaps(s.namespace)
+	configMap, err := configMaps.Get(context.Background(), "latency", metav1.GetOptions{})
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	configMap.Data = data
+	_, err = configMaps.Update(context.Background(), configMap, metav1.UpdateOptions{})
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 }
