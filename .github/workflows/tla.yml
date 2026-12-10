@@ -1,25 +1,57 @@
 # The model check of the spec (docs/tla/README.md). It takes hours, so it
-# runs nightly and by hand, never on a pull request (Peter, 2026-12-09):
-# Actions tab, "tla", Run workflow. 02:00 UTC is 03:00 in Prague in winter.
+# runs by hand only, never on a pull request or a schedule (Peter,
+# 2026-12-10): Actions tab, "tla", Run workflow. Each config runs as its own
+# job, so GitHub runs them side by side on separate machines, and one that
+# fails does not stop the others.
 name: tla
 on:
-  schedule:
-    - cron: '0 2 * * *'
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  break:
+  # configs lists docs/tla/*.cfg, so a new config gets its own job with no
+  # change here.
+  configs:
     runs-on: ubuntu-24.04
-    timeout-minutes: 300
+    outputs:
+      list: ${{ steps.list.outputs.list }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: each broken rule finds two writers
-        run: make tla-break
-  safety:
+      - id: list
+        run: echo "list=$(cd docs/tla && ls *.cfg | jq -R -s -c 'split("\n") | map(select(. != ""))')" >> "$GITHUB_OUTPUT"
+  check:
+    needs: configs
+    name: ${{ matrix.config }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        config: ${{ fromJSON(needs.configs.outputs.list) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: the real algorithm passes every rule
-        run: make tla-safety
+      # The states the checker has seen can grow to tens of gigabytes; two
+      # broken configs filled 36 GB on a Mac. The machine comes with about
+      # 14 GB free, so delete preinstalled tools this job never uses, then
+      # keep the states on whichever disk has the most room.
+      - name: make room for the checker's states
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          dir=$RUNNER_TEMP/tla-states
+          if [ -d /mnt ] && [ "$(df --output=avail /mnt | tail -1)" -gt "$(df --output=avail / | tail -1)" ]; then
+            dir=/mnt/tla-states
+            sudo mkdir -p "$dir" && sudo chown "$USER" "$dir"
+          fi
+          echo "TLA_STATES_DIR=$dir" >> "$GITHUB_ENV"
+          df -h / /mnt 2>/dev/null || df -h /
+      - name: ${{ matrix.config }} gives the answer it must
+        run: make tla-check CONFIG=${{ matrix.config }}
+        # GitHub stops a job at 6 hours; stopping this step at 5 leaves time
+        # to save the log.
+        timeout-minutes: 300
+      - name: keep the log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ matrix.config }}.log
+          path: docs/tla/${{ matrix.config }}.log
+          if-no-files-found: ignore
