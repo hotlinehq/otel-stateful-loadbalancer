@@ -64,6 +64,8 @@ The two-proposer broken checks use `CONSTRAINT SmallNet` (at most one message of
 
 ## Run it
 
+`make tla-check CONFIG=fence-safety.cfg` runs one config and says whether it gave the answer it must: two writers for `vote.cfg` and `break-*.cfg`, no error for the rest. `make tla-break` and `make tla-safety` run each group. On GitHub, the `tla` workflow (Actions tab, Run workflow) runs every config as its own job, side by side. By hand:
+
 ```
 curl -LO https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
 java -cp tla2tools.jar tlc2.TLC -deadlock -workers 4 -config fence-safety.cfg RingSwitch.tla

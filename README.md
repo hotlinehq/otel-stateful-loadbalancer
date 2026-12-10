@@ -56,6 +56,8 @@ make lint        # golangci-lint and the repository's own checks
 make ocb-check   # build an outside Collector with the builder
 make contrib     # build the image's Collector for this machine
 make tla-break   # the model checks that must find a broken rule
+make tla-safety  # the model checks of the real algorithm (hours)
+make tla-check CONFIG=break-blindWrite.cfg   # one model check
 ```
 
 Rules for contributors, people and AI alike: [CLAUDE.md](CLAUDE.md).

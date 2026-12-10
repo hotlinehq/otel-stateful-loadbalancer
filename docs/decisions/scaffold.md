@@ -19,7 +19,9 @@ Changed:
 
 Left out: the k6 load test, Mac signing, Gherkin and godog, the Hotline GitHub action in lint, and the diagram and lineage skills.
 
-Added: a TLA+ check. A pull request that changes `docs/tla/` runs the five broken-on-purpose checks, which must each find two writers; the full run of the real algorithm is nightly.
+Added: a TLA+ check. The broken-on-purpose configs must each find two writers; the real algorithm's must pass.
+
+- **The model check runs by hand only, one job per config (Peter, 2026-12-10).** It takes hours, so it never runs on a pull request or on a schedule. Each config in `docs/tla/` gets its own job, so GitHub runs them side by side on separate machines and one failure does not stop the others. Each job frees about 30 GB of preinstalled tools for the checker's states and saves its log. Revisit if a config needs more than 5 hours or more disk than one GitHub machine has.
 
 ## Outside builds and the image
 

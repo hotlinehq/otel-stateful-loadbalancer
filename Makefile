@@ -6,7 +6,7 @@ include .github/scripts/collector.env
 MODULES = . exporter/statefulloadbalancingexporter extension/ringguardextension
 BUILDER = $(shell go env GOPATH)/bin/builder
 
-.PHONY: test cover lint ocb-check contrib image upstream builder manifest-check tla-break tla-safety
+.PHONY: test cover lint ocb-check contrib image upstream builder manifest-check tla-break tla-safety tla-check
 
 # test runs every module's tests with the race detector, on every pull
 # request (Peter, 2026-12-09, Q2), and gathers coverage in cover.out.
@@ -79,22 +79,21 @@ manifest-check:
 
 # tla-break runs the model checks that break one rule on purpose; each must
 # find two writers (docs/tla/README.md). Most take seconds; blindWrite and
-# closedStart can take hours. The model checker's progress shows as it runs,
-# and is kept in docs/tla/<config>.log to look for two writers afterwards.
+# closedStart can take hours. tla-check runs one config, as the tla workflow
+# does on its own machine for each: make tla-check CONFIG=break-blindWrite.cfg
 tla-break: docs/tla/tla2tools.jar
-	cd docs/tla && for c in vote.cfg break-*.cfg; do \
-		echo "$$c: checking"; \
-		flags=-deadlock; [ $$c = vote.cfg ] && flags=; \
-		java -cp tla2tools.jar tlc2.TLC $$flags -noGenerateSpecTE -workers auto -config $$c RingSwitch.tla 2>&1 | tee $$c.log; \
-		grep -q 'Invariant OneWriter is violated' $$c.log || { echo "$$c: did not find two writers"; exit 1; }; \
-		echo "$$c: finds two writers, as it must"; \
+	cd docs/tla && for c in vote.cfg break-*.cfg; do ./check.sh $$c || exit 1; done
+
+# tla-safety runs the real algorithm's checks, every config that does not
+# break a rule on purpose: about half an hour each on 4 cores.
+tla-safety: docs/tla/tla2tools.jar
+	cd docs/tla && for c in *.cfg; do \
+		case $$c in vote.cfg | break-*) continue ;; esac; \
+		./check.sh $$c || exit 1; \
 	done
 
-# tla-safety runs the real algorithm's checks: about half an hour each on 4 cores.
-tla-safety: docs/tla/tla2tools.jar
-	cd docs/tla && java -cp tla2tools.jar tlc2.TLC -deadlock -workers auto -config fence-safety.cfg RingSwitch.tla
-	cd docs/tla && java -cp tla2tools.jar tlc2.TLC -deadlock -workers auto -config cas-safety.cfg RingSwitch.tla
-	cd docs/tla && java -cp tla2tools.jar tlc2.TLC -deadlock -lncheck final -workers auto -config fence-live.cfg RingSwitch.tla
+tla-check: docs/tla/tla2tools.jar
+	docs/tla/check.sh $(CONFIG)
 
 TLA_TOOLS_VERSION = 1.8.0
 docs/tla/tla2tools.jar:
