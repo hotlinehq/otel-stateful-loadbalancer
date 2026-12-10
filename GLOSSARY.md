@@ -89,7 +89,7 @@ A sender sees the new Current and starts routing with that ring and its version,
 _Avoid_: cutover, flip, reload
 
 **Gone**:
-A receiver that can never accept a request again. In Kubernetes: its pod object is deleted, not merely not ready.
+A receiver that can never accept a request again. The receiver source says which are gone, not the store. In Kubernetes: its pod object is deleted, not merely not ready. A `static` receiver is never known to be gone.
 _Avoid_: down, dead, unhealthy, removed
 
 ## Store
@@ -103,16 +103,24 @@ Where the exporter learns which receivers exist: `static` (a fixed list), `kuber
 _Avoid_: resolver (upstream's word, kept out so it is not mistaken for DNS), discovery
 
 **In-memory store**:
-The store kept inside one sender, `store.in_memory`, for a single sender only. Its version is kept in the disk queue's storage, so a restart never goes below the receivers' floors.
+The store kept inside one sender, `store.in_memory`, for a single sender only. Its whole state, versions and receivers, is kept in the disk queue's storage, so a restart knows the ring its queue was routed with and never goes below the receivers' floors.
 _Avoid_: none, local store
 
 **Adapter**:
-The piece that talks to one kind of store (in memory for tests, Kubernetes first). The core reaches every store only through it.
+The piece that talks to one kind of store (in memory, Kubernetes first). Each part that uses a store declares the few store calls it needs; every adapter keeps the promises tested in `store/storetest`.
 _Avoid_: backend, driver, provider, plugin
 
 **Compare-and-swap**:
 A write that happens only if the store still holds what the writer read; otherwise it fails and the writer reads again. Here "what it read" is the pair of versions, Current and Next.
 _Avoid_: CAS (spell it out), optimistic lock, conditional update
+
+**Round**:
+One turn of the proposer: a fence call to each receiver that is due, opening the closed ones, then a commit or a proposal. One every 2 seconds, or at once after a round that wrote the store.
+_Avoid_: tick, loop, heartbeat
+
+**Wanted receivers**:
+The receivers the ring should have, as the receiver source lists them now. The proposer proposes them once each answers.
+_Avoid_: desired, target, members
 
 **Fresh read**:
 A read from the store itself, never from a cache. The proposer makes one after it gets a start token and before it opens that receiver.

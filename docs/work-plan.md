@@ -80,7 +80,7 @@ Build: profiles in the exporter, in their own pull request, as the Collector's p
 
 Tests: profiles reach their key's one owner over both protocols, whole, with tables that start empty and hold nothing for other owners; traces routed by `trace_id` while metrics use the default; the config refuses a missing default, an unknown signal and an empty list.
 
-## Step 4: `store/storetest`, `store/kube`, Kubernetes receivers
+## Step 4: `store/storetest`, `store/kube`, Kubernetes receivers (built)
 
 Steps 4 and 5 come in one pull request (store decision 15).
 
@@ -88,7 +88,7 @@ Build: the store promises as shared Ginkgo tests in their own module `store/stor
 
 Tests: `store/storetest` against the in-memory store and, with `envtest` (a local Kubernetes API server for tests), against this adapter.
 
-## Step 5: proposer
+## Step 5: proposer (built)
 
 Build: the proposer's rules in a core package (standard library only), run inside the exporter's one instance on the sender holding the proposer role. It watches the wanted receivers, sends every receiver a fence call every 2 seconds (store decision 13), opens closed receivers with their start token after a fresh read, proposes when the wanted receivers change and are up, and commits once each old receiver has answered at the new version or is gone. The exporter then follows the store's ring as it changes. `dns` receivers come after.
 

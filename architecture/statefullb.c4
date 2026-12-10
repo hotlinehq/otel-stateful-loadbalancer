@@ -1,7 +1,8 @@
 // C4 model of the stateful load balancer (LikeC4), drawn from docs/spec.md, docs/work-plan.md
 // and docs/decisions/scaffold.md. Views: index = level 1 context, containers = level 2,
 // sender and service = level 3, request, ringChange and openReceiver = dynamic, deployKube = deployment.
-// Built so far: the ring and the store's change rules (step 1). Everything else is the plan.
+// Built so far: steps 1 to 5 (ring, store rules, guard, exporter, Kubernetes store and receivers,
+// proposer). The distro and fault tests (step 6) are the plan.
 // Colours are tokens here; their exact light-theme values live in likec4.config.json.
 
 specification {
@@ -84,12 +85,10 @@ model {
         technology 'Go, built (step 1)'
       }
       proposer = component 'Proposer' 'Runs inside the exporter on one sender at a time: fence calls every 2 seconds, proposes and commits ring changes' {
-        #planned
-        technology 'Go, core package (step 5)'
+        technology 'Go, core package, built (step 5)'
       }
       kubeExt = component 'Kubernetes store' 'The exporter\'s store.kubernetes and receivers.kubernetes: a plain module used inside the exporter' {
-        #planned
-        technology 'Go (step 4)'
+        technology 'Go, built (step 4)'
       }
 
       otlp -> queue 'batches'
@@ -99,9 +98,8 @@ model {
       proposer -> kubeExt 'propose, commit'
     }
     adapter = container 'Kubernetes store adapter' {
-      #planned
-      technology 'Go module (step 4)'
-      description 'Reads and writes the store with compare-and-swap on the versions'
+      technology 'Go module, built (step 4)'
+      description 'Reads and writes the store with compare-and-swap on the versions, holds the Lease, and follows the receivers\' pods'
     }
   }
 
@@ -117,7 +115,7 @@ model {
   lb.sender -> metrics 'own metrics, OTLP'
   operator -> lb.sender 'config'
   operator -> service 'scales'
-  lb.sender.proposer -> kube 'watches wanted receivers'
+  lb.adapter -> kube 'watches pods'
 }
 
 deployment {
@@ -146,7 +144,6 @@ views {
   view sender of lb.sender {
     title 'Level 3 · Sender components'
     include *
-    style lb.sender.router, lb.sender.proposer, lb.sender.kubeExt { border dashed }
   }
   view service of service {
     title 'Level 3 · Stateful service with the receiver guard'

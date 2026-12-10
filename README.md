@@ -6,16 +6,17 @@ OpenTelemetry Collector load balancing with one owner per routing key, safe acro
 
 Some receivers of telemetry keep state per key, such as latency percentiles per route and minute. They give right answers only when all data for one key reaches one instance, and never two at once. The Collector's `loadbalancing` exporter routes by key, but while the set of receivers changes, two receivers can get the same key. This project closes that gap. How and why: [docs/spec.md](docs/spec.md), checked with a model checker ([docs/tla/](docs/tla/README.md)).
 
-Status: the design is agreed; the code is being built step by step ([docs/work-plan.md](docs/work-plan.md)). Built: the receiver guard and its `ring_guard` extension, for HTTP and gRPC servers, and the exporter for traces, metrics, logs and profiles over HTTP or gRPC, with `static` receivers and the `in_memory` store. Next: the Kubernetes store and receivers, then the proposer. Until the proposer is built, nothing opens a receiver behind `ring_guard`, so the exporter runs only against receivers without it.
+Status: the design is agreed; the code is being built step by step ([docs/work-plan.md](docs/work-plan.md)). Built: the receiver guard and its `ring_guard` extension, for HTTP and gRPC servers; the exporter for traces, metrics, logs and profiles over HTTP or gRPC, with `static` or `kubernetes` receivers and the `in_memory` or `kubernetes` store; and the proposer, which changes the ring when the receivers change. Next: the image's own fault tests (step 6), then `dns` receivers.
 
 ## What is here
 
 | Module | For |
 |---|---|
-| `github.com/hotlinehq/otel-stateful-loadbalancer` | The core: the ring, the store interface, and the guard a stateful service puts in front of its OTLP handler. Standard library only. |
+| `github.com/hotlinehq/otel-stateful-loadbalancer` | The core: the ring, the store's state and its rules, the proposer, and the guard a stateful service puts in front of its OTLP handler. Standard library only. |
 | `.../exporter/statefulloadbalancingexporter` | The Collector exporter, `stateful_loadbalancing` in config. |
 | `.../extension/ringguardextension` | The guard as a Collector extension, `ring_guard` in config, for each receiving Collector. |
-| store adapters | Kubernetes first, each a plain module that the exporter uses inside. |
+| `.../store/kube` | The Kubernetes store (a ConfigMap and a Lease) and the receivers' pods: a plain module that the exporter uses inside. |
+| `.../store/storetest` | The promises every store keeps, as shared tests. |
 
 ## In your own Collector build
 
@@ -50,7 +51,7 @@ service:
 
 Every sender names how it reaches the receivers, where they are, where the ring is kept and the routing key; none of these has a default ([docs/decisions/exporter.md](docs/decisions/exporter.md), decisions 6 to 12). The queue is on disk, so a restart loses nothing. One exporter serves every pipeline that names it.
 
-One sender with a fixed list of receivers:
+One sender with a fixed list of receivers. The sender keeps its ring on disk, in the queue's storage, and changes it when the list changes. A static receiver can never be known to be gone, so a receiver taken off the list must still answer once at the new version before the change completes:
 
 ```yaml
 extensions:
@@ -87,11 +88,11 @@ Over gRPC, the receivers are `host:port`, and `tls` is the Collector's usual cli
       insecure: true
 ```
 
-`routing_key.default` is every signal's key; `traces`, `metrics`, `logs` or `profiles` gives that signal its own. Each name is looked up on the resource, then the scope, then the record; `trace_id`, `span.name`, `span.kind`, `log.severity`, `log.body` and `metric.name` are the record's own fields. `traces: [trace_id]` keeps each trace whole. Metrics are split per data point; a profile stays whole, and its key reads the profile's attributes. Profiles are still in development in the Collector: the pipeline needs its feature gate `service.profilesSupport`. Optional: `version_header` (default `x-ring-version`), `timeout` (5s), `compression` (`gzip` or `none`), `tls`.
+`routing_key.default` is every signal's key; `traces`, `metrics`, `logs` or `profiles` gives that signal its own. Each name is looked up on the resource, then the scope, then the record; `trace_id`, `span.name`, `span.kind`, `log.severity`, `log.body` and `metric.name` are the record's own fields. `traces: [trace_id]` keeps each trace whole. Metrics are split per data point; a profile stays whole, and its key reads the profile's attributes. Profiles are still in development in the Collector: the pipeline needs its feature gate `service.profilesSupport`. Optional: `version_header` (default `x-ring-version`), `start_token_header` (default `x-ring-start`; both as the receivers' `ring_guard` names them), `timeout` (5s), `compression` (`gzip` or `none`), `tls`.
 
-## On Kubernetes (planned)
+## On Kubernetes
 
-Several senders share the ring in a ConfigMap, and one of them at a time runs the proposer, under a Lease. This example does not run yet:
+Several senders share the ring in a ConfigMap, and one of them at a time runs the proposer, under a Lease:
 
 ```yaml
 exporters:
@@ -99,6 +100,8 @@ exporters:
     protocol: http
     receivers:
       kubernetes: {service: latency-receiver, port: 4318}   # the pods matching the service's selector
+    tls:
+      insecure: true                       # plain HTTP inside the cluster
     store:
       kubernetes: {}                       # a ConfigMap and a Lease named after the exporter
     routing_key:
@@ -107,9 +110,13 @@ exporters:
       storage: file_storage
 ```
 
-Receivers: each pod a Collector (or your own service) with `ring_guard` in front of its OTLP receiver, as above.
+- `receivers.kubernetes`: the pods the service's selector picks. The ring holds each pod's name, so a restarted pod keeps its keys; a pod is gone once its pod object is deleted, and a pod being deleted leaves the ring first. `service` is a name, or `name.namespace` for another namespace than the sender's. `address` is `ip` (the default: the pod's IP, any service) or `dns` (`pod.service.namespace`, which needs a headless service). Over HTTP the scheme is `https`, or `http` with `tls: {insecure: true}`.
+- `store.kubernetes`: the ConfigMap and the Lease are named after the exporter, `stateful-loadbalancing` for `stateful_loadbalancing`, `stateful-loadbalancing-latency` for `stateful_loadbalancing/latency`. `namespace` defaults to the sender's own.
+- Outside a cluster, the sender reads the kubeconfig file `KUBECONFIG` names.
 
-The senders' service account needs, in their namespace: ConfigMaps and Leases (get, list, watch, create, update), Pods and Services (get, list, watch).
+Receivers: each pod a Collector (or your own service) with `ring_guard` in front of its OTLP receiver, as above. The proposer opens each started receiver, so a receiver refuses data for a second or two after it starts.
+
+The senders' service account needs, in the store's namespace, ConfigMaps (get, list, watch, create, update) and Leases (get, create, update); in the receivers' namespace, Pods (get, list, watch) and Services (get).
 
 ## The image
 
