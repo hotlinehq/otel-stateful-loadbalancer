@@ -72,18 +72,26 @@ var _ = Describe("The Redis store", func() {
 		})
 	})
 
-	Context("when Redis does not confirm a write is on its disk", func() {
+	Context("when Redis may answer before a write is on its disk", func() {
 		var sut *redisSUT
 		BeforeEach(func() { sut = forRedis() })
 
-		It("reports the write as not done, as a restart could lose it", func() {
-			sut.KeepWritesInMemoryOnly()
+		It("writes nothing when Redis syncs its append-only file only once a second, as other senders would see a write a restart can lose", func() {
+			sut.SyncOnceASecond()
 			Expect(sut.TryProposeFirstRing("r-0")).To(MatchError(redis.ErrNotOnDisk))
+			Expect(sut.Read()).To(Equal(store.State{}))
 		})
 
-		It("reports the write as not done when Redis writes no append-only file", func() {
+		It("writes nothing when Redis writes no append-only file", func() {
 			sut.TurnOffAppendOnlyFile()
 			Expect(sut.TryProposeFirstRing("r-0")).To(MatchError(redis.ErrNotOnDisk))
+			Expect(sut.Read()).To(Equal(store.State{}))
+		})
+
+		It("writes nothing when Redis will not tell how it keeps writes", func() {
+			sut.RefuseConfigCommand()
+			Expect(sut.TryProposeFirstRing("r-0")).To(MatchError(redis.ErrNotOnDisk))
+			Expect(sut.Read()).To(Equal(store.State{}))
 		})
 	})
 
@@ -167,8 +175,8 @@ const (
 
 type redisSUT struct {
 	server *miniredis.Miniredis
-	// disk says how Redis answers WAITAOF: diskOn, diskMemoryOnly or
-	// diskOff. miniredis has no WAITAOF of its own.
+	// disk says how Redis keeps writes, as it answers CONFIG, which
+	// miniredis lacks.
 	disk atomic.Int32
 	// clients are the processes' clients, so a test can stop one.
 	clients map[*redis.Store]*goredis.Client
@@ -180,36 +188,46 @@ type redisSUT struct {
 const (
 	// diskOn has the write in its append-only file before it answers.
 	diskOn = iota
-	// diskMemoryOnly answers that no write reached its disk.
-	diskMemoryOnly
-	// diskOff writes no append-only file, and refuses WAITAOF.
+	// diskOff writes no append-only file.
 	diskOff
+	// diskOnceASecond syncs its append-only file once a second, so it
+	// answers before a write is on disk.
+	diskOnceASecond
+	// diskConfigRefused will not answer CONFIG, as some hosted Redis.
+	diskConfigRefused
 )
 
 // forRedis starts a Redis of its own, which writes to disk at once.
 func forRedis() *redisSUT {
 	sut := &redisSUT{server: miniredis.RunT(GinkgoT()), failedCommands: make(chan struct{}, 100), clients: map[*redis.Store]*goredis.Client{}}
-	err := sut.server.Server().Register("WAITAOF", func(peer *server.Peer, _ string, _ []string) {
+	// CONFIG GET append*, as Redis answers it; miniredis has no CONFIG.
+	err := sut.server.Server().Register("CONFIG", func(peer *server.Peer, _ string, _ []string) {
+		appendOnly, sync := "yes", "always"
 		switch sut.disk.Load() {
-		case diskOff:
-			peer.WriteError("ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled.")
-		case diskMemoryOnly:
-			peer.WriteLen(2)
-			peer.WriteInt(0)
-			peer.WriteInt(0)
 		case diskOn:
-			peer.WriteLen(2)
-			peer.WriteInt(1)
-			peer.WriteInt(0)
+		case diskConfigRefused:
+			peer.WriteError("ERR unknown command 'CONFIG'")
+			return
+		case diskOff:
+			appendOnly, sync = "no", "everysec"
+		case diskOnceASecond:
+			sync = "everysec"
 		}
+		peer.WriteMapLen(2)
+		peer.WriteBulk("appendonly")
+		peer.WriteBulk(appendOnly)
+		peer.WriteBulk("appendfsync")
+		peer.WriteBulk(sync)
 	})
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	return sut
 }
 
-func (s *redisSUT) KeepWritesInMemoryOnly() { s.disk.Store(diskMemoryOnly) }
-
 func (s *redisSUT) TurnOffAppendOnlyFile() { s.disk.Store(diskOff) }
+
+func (s *redisSUT) SyncOnceASecond() { s.disk.Store(diskOnceASecond) }
+
+func (s *redisSUT) RefuseConfigCommand() { s.disk.Store(diskConfigRefused) }
 
 // Process is one sender's view of the store, with its own client.
 func (s *redisSUT) Process() *redis.Store {

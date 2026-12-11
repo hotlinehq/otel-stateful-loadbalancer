@@ -179,7 +179,7 @@ store:
 
 Outside a cluster, the sender reads the kubeconfig file `KUBECONFIG` names.
 
-**`redis`**: any number of senders share the ring in one Redis server (or Valkey): a hash for the ring, a key that expires for the proposer role, and a channel that tells of changes, all named after the exporter as above, such as `{stateful-loadbalancing}:state`. Only one server for now; Redis Cluster comes next. The server needs `appendonly yes`: a ring change counts only once Redis has it on disk, so a restart never puts the ring back on an older version. Do not put a replica that takes over on failure behind it (Sentinel): Redis can lose a write on takeover.
+**`redis`**: any number of senders share the ring in one Redis server (or Valkey): a hash for the ring, a key that expires for the proposer role, and a channel that tells of changes, all named after the exporter as above, such as `{stateful-loadbalancing}:state`. Only one server for now; Redis Cluster comes next. The server needs `appendonly yes` and `appendfsync always`, so Redis writes each change to disk before anyone sees it, and a restart never puts the ring back on an older version that senders already left; the store checks both before every write and writes nothing otherwise. Do not put a replica that takes over on failure behind it (Sentinel): Redis can lose a write on takeover. The keys carry no namespace: two deployments that share one Redis need different exporter names, such as `stateful_loadbalancing/team-a`, or they share one ring.
 
 ```yaml
 store:

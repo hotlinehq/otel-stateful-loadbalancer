@@ -74,14 +74,17 @@ func inRedis(address string) func(*statefulloadbalancingexporter.Config) {
 	}
 }
 
-// startRedis starts a Redis that writes to disk at once: it answers
-// WAITAOF, which miniredis lacks, as having each write on its disk.
+// startRedis starts a Redis that writes each change to disk before it
+// answers: it answers CONFIG, which miniredis lacks, with appendonly yes
+// and appendfsync always.
 func startRedis() *miniredis.Miniredis {
 	redis := miniredis.RunT(GinkgoT())
-	Expect(redis.Server().Register("WAITAOF", func(peer *server.Peer, _ string, _ []string) {
-		peer.WriteLen(2)
-		peer.WriteInt(1)
-		peer.WriteInt(0)
+	Expect(redis.Server().Register("CONFIG", func(peer *server.Peer, _ string, _ []string) {
+		peer.WriteMapLen(2)
+		peer.WriteBulk("appendonly")
+		peer.WriteBulk("yes")
+		peer.WriteBulk("appendfsync")
+		peer.WriteBulk("always")
 	})).WithOffset(1).To(Succeed())
 	return redis
 }

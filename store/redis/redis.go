@@ -1,9 +1,10 @@
 // Package redis is the Redis store for one Redis server: the state in one
 // hash, written with compare-and-swap on the versions by a script Redis
 // runs as one step; the proposer role in one key that expires; and every
-// change told on one channel. All three are named after the exporter. A
-// write counts only once Redis has it in its append-only file on disk, so
-// a restart does not lose it.
+// change told on one channel. All three are named after the exporter. It
+// writes only to a Redis that puts each write in its append-only file on
+// disk before it answers anyone, so a restart never loses a ring a sender
+// already follows.
 package redis
 
 import (
@@ -25,10 +26,10 @@ import (
 // a ring could give a key two owners.
 var ErrUnreadable = errors.New("the store's Redis hash does not hold a state")
 
-// ErrNotOnDisk refuses a write Redis has not confirmed on its disk: a
-// restart could lose it and put the ring back on an older version. Redis
-// needs `appendonly yes`.
-var ErrNotOnDisk = errors.New("redis did not confirm the write is on its disk; it needs appendonly yes")
+// ErrNotOnDisk refuses a write Redis may not keep across a restart, which
+// would put the ring back on an older version while senders still use the
+// newer one. Redis needs `appendonly yes` and `appendfsync always`.
+var ErrNotOnDisk = errors.New("redis does not keep each write on disk before it answers; it needs appendonly yes and appendfsync always")
 
 // errNoField is part of ErrUnreadable: the hash lacks one of the state's
 // fields.
@@ -86,10 +87,6 @@ const (
 // read is tried again.
 const readEvery = time.Second
 
-// diskWait is how long a write waits for Redis to have it on disk. Redis
-// writes its append-only file at least once a second by default.
-const diskWait = 3 * time.Second
-
 // Store is one process's view of the state in one Redis server.
 type Store struct {
 	client goredis.UniversalClient
@@ -98,9 +95,8 @@ type Store struct {
 	stateKey string
 	roleKey  string
 	changes  string
-	// swap, renew and release are the scripts above. renew and release
-	// are run by their hash once Redis has them; swap is sent whole, as it
-	// goes in a pipeline, which cannot send it again when Redis lacks it.
+	// swap, renew and release are the scripts above, run by their hash
+	// once Redis has them.
 	swap, renew, release *goredis.Script
 }
 
@@ -152,36 +148,39 @@ func parseList(fields map[string]string, name string, list *[]string) error {
 }
 
 // Swap writes to only if the stored Current and Next are still from's, and
-// reports it done only once Redis has it on disk. The script and the wait
-// go on one connection, as Redis waits for that connection's writes.
+// only to a Redis that has each write on disk before any client can see it,
+// so no sender acts on a ring a restart could lose.
 func (s *Store) Swap(ctx context.Context, from, to store.State) error {
 	receivers, err := json.Marshal(to.Receivers)
 	nextReceivers, nextErr := json.Marshal(to.NextReceivers)
 	if err := errors.Join(store.CheckStep(from, to), err, nextErr); err != nil {
 		return err
 	}
-	var swapped *goredis.Cmd
-	var onDisk *goredis.Cmd
-	_, err = s.client.Pipelined(ctx, func(pipe goredis.Pipeliner) error {
-		swapped = s.swap.Eval(ctx, pipe, []string{s.stateKey},
-			text(from.Current), text(from.Next), text(to.Current), text(to.Next),
-			string(receivers), string(nextReceivers), s.changes)
-		onDisk = pipe.Do(ctx, "WAITAOF", 1, 0, diskWait.Milliseconds())
-		return nil
-	})
-	written, swapErr := swapped.Int()
-	switch {
-	case swapErr != nil:
-		return swapErr
-	case written == 0:
+	if err := s.checkDisk(ctx); err != nil {
+		return err
+	}
+	written, err := s.swap.Run(ctx, s.client, []string{s.stateKey},
+		text(from.Current), text(from.Next), text(to.Current), text(to.Next),
+		string(receivers), string(nextReceivers), s.changes).Int()
+	if err == nil && written == 0 {
 		return store.ErrConflict
-	case err != nil:
+	}
+	return err
+}
+
+// checkDisk refuses a Redis that may answer, or tell a change, before the
+// write is on disk. Only with appendfsync always does Redis write its
+// append-only file to disk before it sends any reply or message; with the
+// default, once a second, other senders could follow a ring a restart loses.
+// It is asked before every write, as the setting can change while Redis
+// runs.
+func (s *Store) checkDisk(ctx context.Context) error {
+	settings, err := s.client.ConfigGet(ctx, "append*").Result()
+	if err != nil {
 		return fmt.Errorf("%w: %w", ErrNotOnDisk, err)
 	}
-	// WAITAOF answers how many servers have the write on disk: this one,
-	// then its replicas.
-	if counts, _ := onDisk.Int64Slice(); len(counts) == 0 || counts[0] < 1 {
-		return ErrNotOnDisk
+	if settings["appendonly"] != "yes" || settings["appendfsync"] != "always" {
+		return fmt.Errorf("%w: it has appendonly %q and appendfsync %q", ErrNotOnDisk, settings["appendonly"], settings["appendfsync"])
 	}
 	return nil
 }

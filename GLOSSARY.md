@@ -111,7 +111,7 @@ The piece that talks to one kind of store (in memory, Kubernetes, Redis). Each p
 _Avoid_: backend, driver, provider, plugin
 
 **Append-only file**:
-Redis's log of every write, kept on disk, turned on with `appendonly yes`. The Redis store counts a write only once Redis confirms it is in that file, so a restart keeps it.
+Redis's log of every write, kept on disk, turned on with `appendonly yes`. The Redis store writes only when Redis also has `appendfsync always`: each write is then on disk before any reply or message, so a restart keeps every ring a sender has seen.
 _Avoid_: AOF (spell it out), persistence
 
 **Compare-and-swap**:
