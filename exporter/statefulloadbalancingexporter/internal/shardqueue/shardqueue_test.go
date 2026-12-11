@@ -56,7 +56,7 @@ var _ = Describe("The shard queues on disk", func() {
 	})
 
 	It("refuses a batch that would take one shard over its limit, and writes none of its parts", func() {
-		sut.Add("a" + strings.Repeat("x", 80))
+		sut.Add("a" + strings.Repeat("x", 95))
 		Expect(sut.TryAdd("b1", "a2")).To(MatchError(shardqueue.ErrFull))
 		Expect(sut.Queued(1)).To(BeEmpty())
 		Expect(sut.TryAdd("b1")).To(Succeed())
@@ -67,9 +67,9 @@ var _ = Describe("The shard queues on disk", func() {
 	})
 
 	It("frees a shard's room as its items leave", func() {
-		sut.Add("a" + strings.Repeat("x", 80))
+		sut.Add("a" + strings.Repeat("x", 95))
 		sut.Remove(0)
-		sut.Add("a" + strings.Repeat("x", 80))
+		sut.Add("a" + strings.Repeat("x", 95))
 		sut.Restart()
 		Expect(sut.TryAdd("a1")).To(MatchError(shardqueue.ErrFull))
 	})
@@ -112,8 +112,10 @@ var _ = Describe("The shard queues on disk", func() {
 		Expect(sut.Queued(0)).To(Equal([]string{"a1"}))
 	})
 
-	It("refuses to open queues whose numbers on disk are not numbers", func() {
+	It("refuses to open queues whose numbers on disk are not numbers, or below 0", func() {
 		sut.WriteByHand("signal/queues", "many")
+		Expect(sut.TryRestart()).To(MatchError(shardqueue.ErrUnreadable))
+		sut.WriteByHand("signal/queues", "-1")
 		Expect(sut.TryRestart()).To(MatchError(shardqueue.ErrUnreadable))
 		sut.WriteByHand("signal/queues", "1")
 		sut.WriteByHand("signal/0/tail", "?")
@@ -135,6 +137,9 @@ var _ = Describe("The shard queues on disk", func() {
 	It("says an item on disk it did not write cannot be read", func() {
 		sut.Add("a1")
 		sut.WriteByHand("signal/0/0", "x")
+		Expect(sut.TryHead(0)).To(MatchError(shardqueue.ErrUnreadable))
+		// The format byte, then a timestamp cut short.
+		sut.WriteByHand("signal/0/0", "\x02\x80")
 		Expect(sut.TryHead(0)).To(MatchError(shardqueue.ErrUnreadable))
 		sut.Remove(0)
 		Expect(sut.Queued(0)).To(BeEmpty())
@@ -206,6 +211,9 @@ var _ = Describe("The shard queues on disk", func() {
 })
 
 var errBrokenDisk = errors.New("broken disk")
+
+// errCannotSplit is what split gives for a record that starts with "!".
+var errCannotSplit = errors.New("cannot split")
 
 // queuesSUT holds one signal's queues on a disk kept in memory, with a
 // limit of 100 bytes per shard. Each item is a list of records split by
@@ -334,7 +342,7 @@ func split(data []byte, shards int) (map[int]shardqueue.Item, error) {
 	byShard := map[int][]string{}
 	for record := range strings.SplitSeq(string(data), "|") {
 		if strings.HasPrefix(record, "!") {
-			return nil, errors.New("cannot split")
+			return nil, errCannotSplit
 		}
 		byShard[shardOf(record, shards)] = append(byShard[shardOf(record, shards)], record)
 	}

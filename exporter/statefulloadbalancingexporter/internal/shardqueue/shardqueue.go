@@ -71,7 +71,7 @@ type Queues struct {
 
 // queue is one shard's queue: items head to tail-1, and their bytes.
 type queue struct {
-	head, tail uint64
+	head, tail int64
 	bytes      int64
 	// added has a value when items came since the sender last looked.
 	added chan struct{}
@@ -90,13 +90,13 @@ func Open(ctx context.Context, disk Storage, prefix string, limit int64) (*Queue
 	}
 	q.filedBy = int(filedBy)
 	for shard := range int(count) {
-		var read [3]uint64
+		var read [3]int64
 		for i, name := range []string{"head", "tail", "bytes"} {
 			if read[i], err = q.number(ctx, q.shardKey(shard, name)); err != nil {
 				return nil, err
 			}
 		}
-		q.queues = append(q.queues, &queue{head: read[0], tail: read[1], bytes: int64(read[2]), added: make(chan struct{}, 1)})
+		q.queues = append(q.queues, &queue{head: read[0], tail: read[1], bytes: read[2], added: make(chan struct{}, 1)})
 	}
 	return q, nil
 }
@@ -128,8 +128,8 @@ func (q *Queues) Add(ctx context.Context, shards int, parts map[int]Item) error 
 	}
 	q.grow(shards)
 	changes := []*storage.Operation{
-		storage.SetOperation(q.key("filed_by"), text(uint64(shards))),
-		storage.SetOperation(q.key("queues"), text(uint64(len(q.queues)))),
+		storage.SetOperation(q.key("filed_by"), text(int64(shards))),
+		storage.SetOperation(q.key("queues"), text(int64(len(q.queues)))),
 	}
 	moved := q.plan()
 	for shard, part := range parts {
@@ -184,7 +184,7 @@ func (q *Queues) Remove(ctx context.Context, shard int) error {
 	if err := q.disk.Batch(ctx,
 		storage.DeleteOperation(q.itemKey(shard, held.head)),
 		storage.SetOperation(q.shardKey(shard, "head"), text(held.head+1)),
-		storage.SetOperation(q.shardKey(shard, "bytes"), text(uint64(held.bytes-int64(len(raw))))),
+		storage.SetOperation(q.shardKey(shard, "bytes"), text(held.bytes-int64(len(raw)))),
 	); err != nil {
 		return err
 	}
@@ -203,7 +203,7 @@ func (q *Queues) Refile(ctx context.Context, shards int, split Split) (dropped i
 	q.lock.Lock()
 	defer q.lock.Unlock()
 	q.grow(shards)
-	if err := q.disk.Batch(ctx, storage.SetOperation(q.key("queues"), text(uint64(len(q.queues))))); err != nil {
+	if err := q.disk.Batch(ctx, storage.SetOperation(q.key("queues"), text(int64(len(q.queues))))); err != nil {
 		return 0, err
 	}
 	for shard := range len(q.queues) {
@@ -235,8 +235,8 @@ func (q *Queues) Refile(ctx context.Context, shards int, split Split) (dropped i
 	}
 	// Every queue at or above the new count is now empty.
 	if err := q.disk.Batch(ctx,
-		storage.SetOperation(q.key("filed_by"), text(uint64(shards))),
-		storage.SetOperation(q.key("queues"), text(uint64(shards))),
+		storage.SetOperation(q.key("filed_by"), text(int64(shards))),
+		storage.SetOperation(q.key("queues"), text(int64(shards))),
 	); err != nil {
 		return dropped, err
 	}
@@ -256,14 +256,14 @@ func (q *Queues) grow(count int) {
 // plan starts the changes of one batch, kept apart from the queues until
 // the batch is on disk.
 func (q *Queues) plan() *changes {
-	return &changes{queues: q, heads: map[int]uint64{}, tails: map[int]uint64{}, bytes: map[int]int64{}}
+	return &changes{queues: q, heads: map[int]int64{}, tails: map[int]int64{}, bytes: map[int]int64{}}
 }
 
 // changes are new heads, tails and byte counts, by shard.
 type changes struct {
 	queues *Queues
-	heads  map[int]uint64
-	tails  map[int]uint64
+	heads  map[int]int64
+	tails  map[int]int64
 	bytes  map[int]int64
 }
 
@@ -289,7 +289,7 @@ func (c *changes) append(shard int, part Item) []*storage.Operation {
 		storage.SetOperation(c.queues.shardKey(shard, "head"), text(head)),
 		storage.SetOperation(c.queues.itemKey(shard, tail), encode(part)),
 		storage.SetOperation(c.queues.shardKey(shard, "tail"), text(tail+1)),
-		storage.SetOperation(c.queues.shardKey(shard, "bytes"), text(uint64(c.bytes[shard]))),
+		storage.SetOperation(c.queues.shardKey(shard, "bytes"), text(c.bytes[shard])),
 	}
 }
 
@@ -301,7 +301,7 @@ func (c *changes) take(shard, length int) []*storage.Operation {
 	return []*storage.Operation{
 		storage.DeleteOperation(c.queues.itemKey(shard, head)),
 		storage.SetOperation(c.queues.shardKey(shard, "head"), text(head+1)),
-		storage.SetOperation(c.queues.shardKey(shard, "bytes"), text(uint64(c.bytes[shard]))),
+		storage.SetOperation(c.queues.shardKey(shard, "bytes"), text(c.bytes[shard])),
 	}
 }
 
@@ -330,51 +330,54 @@ func (q *Queues) shardKey(shard int, name string) string {
 	return q.prefix + "/" + strconv.Itoa(shard) + "/" + name
 }
 
-func (q *Queues) itemKey(shard int, index uint64) string {
-	return q.shardKey(shard, strconv.FormatUint(index, 10))
+func (q *Queues) itemKey(shard int, index int64) string {
+	return q.shardKey(shard, strconv.FormatInt(index, 10))
 }
 
-// number reads a whole number written by text; a missing key is 0.
-func (q *Queues) number(ctx context.Context, key string) (uint64, error) {
+// number reads a whole number written by text; a missing key is 0. No
+// count or index is below 0, so one that is was not written here.
+func (q *Queues) number(ctx context.Context, key string) (int64, error) {
 	value, err := q.disk.Get(ctx, key)
 	if err != nil || value == nil {
 		return 0, err
 	}
-	parsed, err := strconv.ParseUint(string(value), 10, 64)
-	if err != nil {
+	parsed, err := strconv.ParseInt(string(value), 10, 64)
+	if err != nil || parsed < 0 {
 		return 0, fmt.Errorf("%w: %s holds %q", ErrUnreadable, key, value)
 	}
 	return parsed, nil
 }
 
-func text(number uint64) []byte { return []byte(strconv.FormatUint(number, 10)) }
+func text(number int64) []byte { return []byte(strconv.FormatInt(number, 10)) }
 
 // An item on disk: a format byte, the oldest timestamp in nanoseconds
-// since 1970 (0 for none), then the records.
-const (
-	format     = 1
-	headerSize = 9
-)
+// since 1970 as a signed variable-length number (0 for none), then the
+// records.
+const format = 2
 
-func size(item Item) int64 { return int64(headerSize + len(item.Data)) }
+func size(item Item) int64 { return int64(len(encode(item))) }
 
 func encode(item Item) []byte {
-	raw := make([]byte, headerSize, headerSize+len(item.Data))
-	raw[0] = format
+	var nanos int64
 	if !item.Oldest.IsZero() {
-		binary.BigEndian.PutUint64(raw[1:headerSize], uint64(item.Oldest.UnixNano()))
+		nanos = item.Oldest.UnixNano()
 	}
-	return append(raw, item.Data...)
+	return append(binary.AppendVarint([]byte{format}, nanos), item.Data...)
 }
 
 func decode(raw []byte) (Item, error) {
-	if len(raw) < headerSize || raw[0] != format {
+	var nanos int64
+	length := 0
+	if len(raw) > 0 && raw[0] == format {
+		nanos, length = binary.Varint(raw[1:])
+	}
+	if length <= 0 {
 		return Item{}, fmt.Errorf("%w: %d bytes", ErrUnreadable, len(raw))
 	}
 	var item Item
-	if nanos := binary.BigEndian.Uint64(raw[1:headerSize]); nanos != 0 {
-		item.Oldest = time.Unix(0, int64(nanos))
+	if nanos != 0 {
+		item.Oldest = time.Unix(0, nanos)
 	}
-	item.Data = raw[headerSize:]
+	item.Data = raw[1+length:]
 	return item, nil
 }

@@ -83,7 +83,8 @@ func (r Ring) Owner(key []byte) string {
 // fixed group of keys, as a Kafka partition is (docs/decisions/exporter.md,
 // decision 32). shards must be at least 1.
 func Shard(key []byte, shards int) int {
-	return int(crc32.ChecksumIEEE(key) % uint32(shards))
+	// In 64 bits every hash and every count fits, on any platform.
+	return int(int64(crc32.ChecksumIEEE(key)) % int64(shards))
 }
 
 // ShardOwner returns the receiver that owns a shard, and so every key in
