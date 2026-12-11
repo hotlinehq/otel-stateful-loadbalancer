@@ -46,6 +46,7 @@ The real algorithm (`Break = "none"`): all must pass.
 | The four state rules and `NeverGoesDown` | `fence-safety.cfg` | 2 | | Running |
 | `ChangesFinish`, `AllSaved` | `fence-live.cfg` | 1 | | Running |
 | The four state rules and `NeverGoesDown`, two proposers | `cas-safety.cfg` | 1 | | Running |
+| The four state rules and `NeverGoesDown`, receivers keep their floor in a file (`FloorFile`) | `floorfile-safety.cfg` | 2 | 13.9 million | No error (5 minutes, 2026-12-11) |
 
 Broken on purpose: all must fail on `OneWriter`.
 
@@ -63,6 +64,8 @@ Broken on purpose: all must fail on `OneWriter`.
 Two broken checks limit the network so they finish in minutes: `break-blindWrite.cfg` allows one message of any kind in flight (`OneMessageInFlight`), `break-closedStart.cfg` one request and up to two fence calls (`SmallNetTwoFenceCalls`). A found failure is real either way. The real algorithm is never checked with a limit. A limit can also hide a failure: with only one fence call in flight, `break-closedStart.cfg` searched all 214 million states and found nothing, because its failure needs two on the wire at once. A broken check that finds nothing under a limit proves nothing.
 
 The safety checks (`fence-safety.cfg`, `cas-safety.cfg`, `break-blindWrite.cfg`) use `SYMMETRY ProposerAndSenderSymmetry`: the two proposers are interchangeable, and so are the two senders with their calls, so the checker visits one of each group of mirror-image states, a quarter of the work with two proposers. Only safety checks may use it; `fence-live.cfg` does not.
+
+`FloorFile` is for a store that can lose a confirmed write: the receiver keeps its floor in a file across a restart, still starts closed, and opens only with its new start token. It is not `break-diskFloor.cfg`, where the kept floor replaces the closed start. Why it is needed: [repair/README.md](repair/README.md), rule 4.
 
 A receiver that owns no key in any ring can never accept a call, so the model has none: the scale up goes from 1 to 2 receivers. A proposer reads the store when it gets a start token, so the token is never paired with an older reading.
 

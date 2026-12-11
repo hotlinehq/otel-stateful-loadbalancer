@@ -88,10 +88,16 @@ EXTENDS Naturals, FiniteSets, TLC
 \*                                 that the versions it read are still there
 \*   Proposers  = the pods that may act as proposer, as a set of names. One is
 \*                enough for most checks; two show what compare-and-swap is for.
+\*   FloorFile  = TRUE: each receiver keeps its floor in a file, so a restart
+\*                keeps it; it still starts closed and opens only with its
+\*                new start token. Needed only with a store that can lose a
+\*                confirmed write (repair/README.md, rule 4). FALSE: a
+\*                restart starts at floor 0. Not the same as Break
+\*                "diskFloor", where the kept floor replaces the closed start.
 \*   ta, tb, a, b = the names of the two senders and their two calls, given
 \*                as plain names (ta = ta) so the checker may swap them (see
 \*                ProposerAndSenderSymmetry).
-CONSTANTS Mode, MaxCrashes, Break, Proposers, ta, tb, a, b
+CONSTANTS Mode, MaxCrashes, Break, FloorFile, Proposers, ta, tb, a, b
 
 (*****************************************************************************)
 (* THE TINY WORLD                                                            *)
@@ -331,7 +337,8 @@ Crash(p) ==
   /\ UNCHANGED <<current, next, acks, voted, floor, view, queue, msgs, replies,
                  saved, accVer, accPod, twoWriters, seen, fmsgs, closed, inc, tok>>
 
-\* Receiver p starts again. It reads nothing; its memory is gone.
+\* Receiver p starts again. It reads nothing; its memory is gone, and so is
+\* its floor unless FloorFile.
 \* Mode "fence": floor 0, closed, with a new start token. It refuses every
 \*               versioned request until a fence call with that token
 \*               opens it. (Break "diskFloor": open, with the floor it had
@@ -341,7 +348,8 @@ Crash(p) ==
 Restart(p) ==
   /\ ~up[p]
   /\ up' = [up EXCEPT ![p] = TRUE]
-  /\ floor' = [floor EXCEPT ![p] = IF Break = "diskFloor" THEN @ ELSE 0]
+  /\ floor' = [floor EXCEPT ![p] =
+                  IF Break = "diskFloor" \/ FloorFile THEN @ ELSE 0]
   /\ closed' = [closed EXCEPT ![p] =
                   Mode = "fence" /\ Break \notin {"diskFloor", "blindRestart"}]
   /\ inc' = [inc EXCEPT ![p] = @ + 1]
