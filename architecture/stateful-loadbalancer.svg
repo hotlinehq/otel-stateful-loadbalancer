@@ -72,16 +72,16 @@
   </g>
   <g font-size="17" font-weight="700">
     <text x="330" y="294" fill="#334155">OTLP receiver</text>
-    <text x="330" y="384" fill="#334155">Disk queue</text>
+    <text x="330" y="384" fill="#334155">Shard queues on disk</text>
     <text x="330" y="474" fill="#155E75">Stateful load-balancing exporter</text>
     <text x="330" y="634" fill="#5B21B6">Proposer</text>
   </g>
   <g font-size="14">
     <text x="330" y="318" fill="#475569">saves to disk, then 200; when the queue is full, 503</text>
-    <text x="330" y="408" fill="#475569">keeps data until a receiver answers 200</text>
-    <text x="330" y="500" fill="#164E63">splits each batch by routing key</text>
-    <text x="330" y="522" fill="#164E63">ring 8 picks each key's one owner</text>
-    <text x="330" y="544" fill="#164E63">sends with the ring's version</text>
+    <text x="330" y="408" fill="#475569">one per shard, kept until a receiver answers 200</text>
+    <text x="330" y="500" fill="#164E63">splits each batch by shard: hash of the routing key</text>
+    <text x="330" y="522" fill="#164E63">ring 8 gives each shard one owner</text>
+    <text x="330" y="544" fill="#164E63">one sender per shard, with the ring's version</text>
     <text x="330" y="566" fill="#164E63">anything but 200: keep and retry</text>
     <text x="330" y="658" fill="#4C1D95">one sender at a time</text>
     <text x="330" y="680" fill="#4C1D95">checks every receiver every 2 seconds,</text>
@@ -111,9 +111,9 @@
     <text x="940" y="506">r-2</text>
   </g>
   <g font-size="14" fill="#475569">
-    <circle cx="1003" cy="291" r="7" fill="#F59E0B"/><text x="1018" y="296">owns its keys alone</text>
-    <circle cx="1003" cy="396" r="7" fill="#10B981"/><text x="1018" y="401">owns its keys alone</text>
-    <circle cx="1003" cy="501" r="7" fill="#EC4899"/><text x="1018" y="506">owns its keys alone</text>
+    <circle cx="1003" cy="291" r="7" fill="#F59E0B"/><text x="1018" y="296">owns its shards alone</text>
+    <circle cx="1003" cy="396" r="7" fill="#10B981"/><text x="1018" y="401">owns its shards alone</text>
+    <circle cx="1003" cy="501" r="7" fill="#EC4899"/><text x="1018" y="506">owns its shards alone</text>
   </g>
   <g font-size="13">
     <rect x="936" y="314" width="352" height="28" rx="8" fill="#ECFEFF" stroke="#0E7490" stroke-width="1.5"/>
