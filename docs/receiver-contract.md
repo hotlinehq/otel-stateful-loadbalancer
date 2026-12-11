@@ -12,7 +12,7 @@ You don't have to write these rules yourself. The guard does it for you: in a Co
 - **Ring version**: a number that names one ring (one list of receivers). It only goes up.
 - **Floor**: the lowest ring version a receiver still accepts. It only goes up.
 - **Fence call**: an empty call from the proposer that raises a receiver's floor.
-- **Start token**: a random value a receiver picks each time it starts.
+- **Start token**: a random value the receiver makes itself each time it starts, and keeps only in memory. The proposer never makes one: it only reads the token from the receiver's answers and sends it back to open it. As the token did not exist before the start, no late call from before a restart can carry it.
 - **Closed**: a receiver that just started. It refuses every call that has a version, until a fence call with its start token opens it.
 
 ## How calls travel
@@ -26,7 +26,7 @@ Plain OTLP, over HTTP or gRPC, as the exporter's `protocol` says. There is no pr
 
 | Header (default name) | On a call from the load balancer | On the receiver's answer |
 |---|---|---|
-| `x-ring-version` | Always. The version of the ring that picked this receiver as the owner. A whole number from 1 up, with no sign, spaces or leading zero. | The receiver's floor, on the answers the guard gives itself (fence calls and refusals). Left out while the floor is 0. |
+| `x-ring-version` | Always. The version of the ring that picked this receiver as the owner. A whole number from 1 up, with no sign, spaces or leading zero. | The receiver's floor, but only on the answers the guard gives itself: fence calls and refusals (503). Not on an accepted data call, which the service answers; not on a 400; and not while the floor is 0. |
 | `x-ring-start` | Only on the fence call that opens a receiver: the start token the receiver named. | The receiver's start token, on every answer of its own while it is closed. |
 
 Both names can be changed (`version_header` and `start_token_header`), and both sides must use the same names. A name starts with `x-`, has only letters, digits, `-`, `_` and `.`, doesn't end in `-bin`, and the two names differ.
@@ -51,7 +51,7 @@ The load balancer keeps every call it hasn't got a 200 for, and sends it again l
 
 ## What the receiver must hold
 
-1. **Start closed, every time it starts.** Floor 0, a new random start token, and a 503 for every call with a version. Name the start token in every answer while closed.
+1. **Start closed, every time it starts.** Floor 0, a new random start token made by the receiver itself, and a 503 for every call with a version. Name the start token in every answer while closed.
 2. **Open only with the current start token.** An opening call with any other token gets a 503 and changes nothing. A fence call without a token raises the floor and leaves the receiver closed.
 3. **Refuse anything below the floor.** A data call with a version below the floor gets a 503 and never reaches the service.
 4. **Raise the floor, never lower it.** A data call or fence call at a higher version raises the floor to that version. Nothing lowers it.
