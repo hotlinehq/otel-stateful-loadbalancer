@@ -107,4 +107,4 @@ Each test counts lost calls (must be 0) and keys accepted by an older owner afte
 
 ## Out of scope for now
 
-Sender drain on removal, splitting batches before queueing, metrics signal, a setting that requires the header. See the open points in the spec.
+Sender drain on removal, a setting that requires the header. Splitting batches before queueing came with the queue per shard (exporter decision 32). See the open points in the spec.

@@ -69,6 +69,10 @@ The safety checks (`fence-safety.cfg`, `cas-safety.cfg`, `break-blindWrite.cfg`)
 
 `FloorFile` is for a store that can lose a confirmed write: the receiver keeps its floor in a file across a restart, still starts closed, and opens only with its new start token. It is not `break-diskFloor.cfg`, where the kept floor replaces the closed start. Why it is needed: [repair/README.md](repair/README.md), rule 4.
 
+## Shards
+
+Since exporter decision 32 a ring places shards, groups of keys, and each sender keeps one queue per shard. The model needs no change for this: its one routing key stands for one shard, the owner a ring gives it may be any receiver, and its queue is a set, so the order in which a sender sends is already left free. The one new step in the code, refiling the queue when the shard count changes, happens before the sender uses the new ring and under a lock no send passes, so every request still carries the version of the ring that picked its owner, which `break-mixedHeader.cfg` shows must hold.
+
 A receiver that owns no key in any ring can never accept a call, so the model has none: the scale up goes from 1 to 2 receivers. A proposer reads the store when it gets a start token, so the token is never paired with an older reading.
 
 ## Run it

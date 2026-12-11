@@ -9,7 +9,7 @@ A program that sends telemetry over OTLP to the senders and keeps its own retry 
 _Avoid_: app, producer
 
 **Sender**:
-A Collector pod built from this repository's image. It receives OTLP, saves it to its disk queue, and forwards each part to the owner of its routing key.
+A Collector pod built from this repository's image. It receives OTLP, saves each part to its shard's queue on disk, and forwards it to the shard's owner.
 _Avoid_: balancer, gateway, proxy, exporter (the exporter is the component inside the sender)
 
 **Receiver**:
@@ -17,8 +17,8 @@ An instance of the stateful service behind the senders. It keeps state per routi
 _Avoid_: backend, target, endpoint, consumer, node
 
 **Owner**:
-The one receiver a ring maps a routing key to.
-_Avoid_: leader, primary, shard
+The one receiver a ring maps a shard, and so each of its routing keys, to.
+_Avoid_: leader, primary
 
 **Proposer**:
 The one process that starts and commits a ring change, chosen through the adapter. In Kubernetes: the sender that holds the proposer Lease.
@@ -30,8 +30,24 @@ _Avoid_: leader, coordinator, controller
 The names whose values decide the owner, for example `[service.instance.id, domain, route]`: attributes of the resource, the scope or the record, or a record's own field such as `trace_id`. Set as `routing_key.default`, with an optional list of its own for each signal; it has no default value.
 _Avoid_: hash key, partition key, shard key
 
+**Shard**:
+A fixed group of routing keys: crc32 of the key, modulo the shard count (`shards`, 64 by default). A key's shard never depends on the receivers. Each shard has one owner, and one queue on disk per signal in each sender. Like a Kafka partition.
+_Avoid_: partition, bucket, slot
+
+**Shard queue**:
+One shard's queue of one signal on a sender's disk. A part stays in it until the shard's owner took it; one blocked owner holds up only its own shards.
+_Avoid_: lane, partition log
+
+**Refile**:
+Splitting every queued part again by a new shard count, before a ring with that count is used.
+_Avoid_: reshard, rebalance, migrate
+
+**Oldest record age**:
+How long ago the oldest record waiting in a shard queue was made, by the record's own timestamp; 0 when the queue is empty. The metric `otelcol.statefulloadbalancer.oldest_record.age`.
+_Avoid_: lag, latency, delay
+
 **Ring**:
-The rule that maps a routing key to its owner: a consistent hash ring built from a list of receivers, the same as the upstream `loadbalancing` exporter's (crc32, 200 points per receiver). Only senders use it.
+The rule that maps a shard to its owner: a consistent hash ring built from a list of receivers, the same as the upstream `loadbalancing` exporter's (crc32, 200 points per receiver), which maps the shard's number. Only senders use it.
 _Avoid_: hash table, partition map, topology
 
 **Point**:

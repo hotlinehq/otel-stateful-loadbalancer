@@ -18,10 +18,11 @@ Decisions already made, so a new session does not dig through old threads and pu
 - Store: where the change rules live, compare-and-swap by versions, fences, the ring's parity with upstream: [docs/decisions/store.md](docs/decisions/store.md).
 - Protocol: `protocol` required, `grpc` or `http`; gRPC comes after the one-component rework: exporter decision 10.
 - Exporter: one component for every signal, its settings (`protocol`, `receivers`, `store`, `routing_key` map with `default` and per-signal lists, disk queue; profiles routed per profile) and how it builds keys: [docs/decisions/exporter.md](docs/decisions/exporter.md).
+- Shards: a queue on disk per shard and signal, one owner per shard, `shards` (64) saved with the ring, refiled locally at a count change (exporter decision 32); the oldest record age gauge (decision 33). Requirements talk: `data-lag-telemetry/requirements.md` in the project files.
 
 ## Status
 
 - Built: the scaffold; step 1 (ring, store rules, in-memory store); step 2 (receiver guard, `ring_guard`); step 3 (the exporter: one component; traces, metrics, logs, profiles; HTTP and gRPC, `ring_guard` on both; a routing key per signal); steps 4 and 5 (`store/storetest`, the Kubernetes store and receivers, the proposer, wired into the exporter).
-- Built too: `dns` receivers (exporter decision 30); `dns_srv` and `file` receivers (decision 31); the `redis` store for one Redis server (store decision 23).
+- Built too: `dns` receivers (exporter decision 30); `dns_srv` and `file` receivers (decision 31); the `redis` store for one Redis server (store decision 23); shard queues and the oldest record age gauge (decisions 32, 33).
 - The ring store must never lose a confirmed write: no Redis Cluster, Sentinel or failover Redis, and no repair of a store that went back (store decision 27).
 - Next: step 6 (distro and fault tests). Open: cap the version a request may raise the floor to (code review of the scaffold).
