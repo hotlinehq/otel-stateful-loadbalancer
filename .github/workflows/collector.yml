@@ -40,7 +40,7 @@ jobs:
           if out=$(distro/_build/ocb-check/otelcol-ocb-check validate --config check.yaml 2>&1); then
             echo "the Collector accepted an exporter without a store"; exit 1
           fi
-          echo "$out" | grep -q 'store: one of in_memory or kubernetes is required' || { echo "$out"; exit 1; }
+          echo "$out" | grep -q 'store: one of in_memory, kubernetes or redis is required' || { echo "$out"; exit 1; }
   manifest:
     runs-on: ubuntu-24.04
     steps:

@@ -3,7 +3,7 @@ include .github/scripts/collector.env
 
 # Every Go module here. The core has the standard library only; each
 # Collector component is a module of its own (docs/decisions/scaffold.md).
-MODULES = . exporter/statefulloadbalancingexporter extension/ringguardextension store/storetest store/kube
+MODULES = . exporter/statefulloadbalancingexporter extension/ringguardextension store/storetest store/kube store/redis
 # The store tests run in their own module, so the in-memory store they
 # test is counted there (store decision 14); the fake Kubernetes API server
 # in store/kube/kubetest is counted by the Kubernetes store's tests.

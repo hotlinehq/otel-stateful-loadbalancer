@@ -22,5 +22,6 @@ Decisions already made, so a new session does not dig through old threads and pu
 ## Status
 
 - Built: the scaffold; step 1 (ring, store rules, in-memory store); step 2 (receiver guard, `ring_guard`); step 3 (the exporter: one component; traces, metrics, logs, profiles; HTTP and gRPC, `ring_guard` on both; a routing key per signal); steps 4 and 5 (`store/storetest`, the Kubernetes store and receivers, the proposer, wired into the exporter).
-- Built too: `dns` receivers (exporter decision 30); `dns_srv` and `file` receivers (decision 31).
+- Built too: `dns` receivers (exporter decision 30); `dns_srv` and `file` receivers (decision 31); the `redis` store for one Redis server (store decision 23).
+- Next for Redis: Redis Cluster; and a store that went back repairs itself (Peter, Q1 of store decision 23), being model checked first.
 - Next: step 6 (distro and fault tests). Open: cap the version a request may raise the floor to (code review of the scaffold).

@@ -9,6 +9,7 @@ import (
 	"github.com/hotlinehq/otel-stateful-loadbalancer/receiver"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/config/configcompression"
+	"go.opentelemetry.io/collector/config/configopaque"
 	"go.opentelemetry.io/collector/config/configstorage"
 	"go.opentelemetry.io/collector/config/configtls"
 	"go.opentelemetry.io/collector/confmap"
@@ -41,7 +42,10 @@ var (
 	ErrFileReceivers = errors.New("receivers.file: path is required, and interval must be above zero")
 	// ErrNoStore refuses a config that does not say where the ring is
 	// kept, or says it twice.
-	ErrNoStore = errors.New("store: one of in_memory or kubernetes is required")
+	ErrNoStore = errors.New("store: one of in_memory, kubernetes or redis is required")
+	// ErrRedisStore refuses a Redis store without the server's address or
+	// a prefix, or with a brace in the prefix.
+	ErrRedisStore = errors.New("store.redis: endpoint and prefix are required, and prefix may not hold { or }")
 	// ErrNoQueueStorage refuses a config whose queue is not on disk: a
 	// restart would lose what is queued.
 	ErrNoQueueStorage = errors.New("queue.storage: the name of a storage extension, such as file_storage, is required")
@@ -233,8 +237,8 @@ func (r RoutingKeyConfig) valid() bool {
 	return true
 }
 
-// StoreConfig says where the ring is kept: one of InMemory or Kubernetes
-// (docs/decisions/exporter.md, decision 12).
+// StoreConfig says where the ring is kept: one of InMemory, Kubernetes or
+// Redis (docs/decisions/exporter.md, decision 12; store decision 23).
 type StoreConfig struct {
 	// InMemory keeps the ring in this sender, for one sender only. The
 	// whole state is kept on disk, in the queue's storage, so a restart
@@ -243,6 +247,21 @@ type StoreConfig struct {
 	// Kubernetes keeps the ring in a ConfigMap and the proposer role in a
 	// Lease, both named after the exporter, for any number of senders.
 	Kubernetes *KubernetesStoreConfig `mapstructure:"kubernetes"`
+	// Redis keeps the ring, the proposer role and the change messages in
+	// one Redis server, named after the exporter, for any number of
+	// senders. The server needs appendonly yes.
+	Redis *RedisStoreConfig `mapstructure:"redis"`
+}
+
+// kinds counts the stores set.
+func (s StoreConfig) kinds() int {
+	n := 0
+	for _, set := range []bool{s.InMemory != nil, s.Kubernetes != nil, s.Redis != nil} {
+		if set {
+			n++
+		}
+	}
+	return n
 }
 
 // InMemoryConfig has no settings: `in_memory: {}` turns it on.
@@ -252,6 +271,28 @@ type InMemoryConfig struct{}
 type KubernetesStoreConfig struct {
 	// Namespace defaults to the sender pod's own.
 	Namespace string `mapstructure:"namespace"`
+}
+
+// RedisStoreConfig is the one Redis server that keeps the ring, named as
+// in contrib's Redis receiver.
+type RedisStoreConfig struct {
+	// Endpoint is the server's host and port, such as redis:6379.
+	Endpoint string `mapstructure:"endpoint"`
+	// Prefix starts every key, before the exporter's name, so deployments
+	// that share one Redis keep their own rings: {team-a:stateful-loadbalancing}:state.
+	// Required (Peter, 2026-12-11); no braces, which would change which
+	// Redis Cluster server holds the keys.
+	Prefix string `mapstructure:"prefix"`
+	// Username and Password sign in, when the server asks for them.
+	Username string              `mapstructure:"username"`
+	Password configopaque.String `mapstructure:"password"`
+	// TLS is the Collector's client TLS settings; insecure: true talks
+	// plain TCP.
+	TLS configtls.ClientConfig `mapstructure:"tls"`
+}
+
+func (r *RedisStoreConfig) valid() bool {
+	return r.Endpoint != "" && r.Prefix != "" && !strings.ContainsAny(r.Prefix, "{}")
 }
 
 // QueueConfig is the queue's one setting.
@@ -290,8 +331,11 @@ func (c *Config) Validate() error {
 	if c.Receivers.File != nil && !c.Receivers.File.valid() {
 		errs = append(errs, ErrFileReceivers)
 	}
-	if (c.Store.InMemory == nil) == (c.Store.Kubernetes == nil) {
+	if c.Store.kinds() != 1 {
 		errs = append(errs, ErrNoStore)
+	}
+	if c.Store.Redis != nil && !c.Store.Redis.valid() {
+		errs = append(errs, ErrRedisStore)
 	}
 	if c.Queue.Storage == (configstorage.ID{}) {
 		errs = append(errs, ErrNoQueueStorage)

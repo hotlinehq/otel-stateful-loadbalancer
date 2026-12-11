@@ -3,9 +3,12 @@ module github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbala
 go 1.26.0
 
 require (
+	github.com/alicebob/miniredis/v2 v2.41.0
 	github.com/hotlinehq/otel-stateful-loadbalancer v0.0.0-00010101000000-000000000000
+	github.com/hotlinehq/otel-stateful-loadbalancer/store/redis v0.0.0-00010101000000-000000000000
 	github.com/onsi/ginkgo/v2 v2.35.0
 	github.com/onsi/gomega v1.45.0
+	github.com/redis/go-redis/v9 v9.24.1
 	go.opentelemetry.io/collector/component v1.72.0
 	go.opentelemetry.io/collector/component/componenttest v0.166.0
 	go.opentelemetry.io/collector/config/configcompression v1.72.0
@@ -57,6 +60,8 @@ require (
 	github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2 // indirect
 	github.com/spf13/pflag v1.0.10 // indirect
 	github.com/x448/float16 v0.8.4 // indirect
+	github.com/yuin/gopher-lua v1.1.1 // indirect
+	go.uber.org/atomic v1.12.0 // indirect
 	go.yaml.in/yaml/v2 v2.4.4 // indirect
 	golang.org/x/oauth2 v0.36.0 // indirect
 	golang.org/x/term v0.48.0 // indirect
@@ -109,7 +114,7 @@ require (
 	go.opentelemetry.io/collector/config/configauth v1.72.0 // indirect
 	go.opentelemetry.io/collector/config/configmiddleware v1.72.0 // indirect
 	go.opentelemetry.io/collector/config/confignet v1.72.0 // indirect
-	go.opentelemetry.io/collector/config/configopaque v1.72.0 // indirect
+	go.opentelemetry.io/collector/config/configopaque v1.72.0
 	go.opentelemetry.io/collector/consumer/consumertest v0.166.0 // indirect
 	go.opentelemetry.io/collector/consumer/xconsumer v0.166.0 // indirect
 	go.opentelemetry.io/collector/extension v1.72.0 // indirect
@@ -150,3 +155,5 @@ replace github.com/hotlinehq/otel-stateful-loadbalancer => ../..
 replace github.com/hotlinehq/otel-stateful-loadbalancer/store/kube => ../../store/kube
 
 replace github.com/hotlinehq/otel-stateful-loadbalancer/store/storetest => ../../store/storetest
+
+replace github.com/hotlinehq/otel-stateful-loadbalancer/store/redis => ../../store/redis

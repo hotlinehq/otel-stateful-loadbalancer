@@ -6,7 +6,7 @@ OpenTelemetry Collector load balancing with one owner per routing key, safe acro
 
 Some receivers of telemetry keep state per key, such as latency percentiles per route and minute. They give right answers only when all data for one key reaches one instance, and never two at once. The Collector's `loadbalancing` exporter routes by key, but while the set of receivers changes, two receivers can get the same key. This project closes that gap. How and why: [docs/spec.md](docs/spec.md), checked with a model checker ([docs/tla/](docs/tla/README.md)).
 
-Status: the design is agreed; the code is being built step by step ([docs/work-plan.md](docs/work-plan.md)). Built: the receiver guard and its `ring_guard` extension, for HTTP and gRPC servers; the exporter for traces, metrics, logs and profiles over HTTP or gRPC, with `static`, `kubernetes`, `dns`, `dns_srv` or `file` service discovery and the `in_memory` or `kubernetes` store; and the proposer, which changes the ring when the receivers change. Next: the image's own fault tests (step 6).
+Status: the design is agreed; the code is being built step by step ([docs/work-plan.md](docs/work-plan.md)). Built: the receiver guard and its `ring_guard` extension, for HTTP and gRPC servers; the exporter for traces, metrics, logs and profiles over HTTP or gRPC, with `static`, `kubernetes`, `dns`, `dns_srv` or `file` service discovery and the `in_memory`, `kubernetes` or `redis` store; and the proposer, which changes the ring when the receivers change. Next: the image's own fault tests (step 6).
 
 ## What is here
 
@@ -178,6 +178,21 @@ store:
 ```
 
 Outside a cluster, the sender reads the kubeconfig file `KUBECONFIG` names.
+
+**`redis`**: any number of senders share the ring in one Redis server (or Valkey): a hash for the ring, a key that expires for the proposer role, and a channel that tells of changes, each named by `prefix` and the exporter's name as above, such as `{team-a:stateful-loadbalancing}:state`. Only one server for now; Redis Cluster comes next. The server needs `appendonly yes` and `appendfsync always`, so Redis writes each change to disk before anyone sees it, and a restart never puts the ring back on an older version that senders already left; the store checks both before every write and writes nothing otherwise. Do not put a replica that takes over on failure behind it (Sentinel): Redis can lose a write on takeover. `prefix` is required, so deployments that share one Redis each keep their own ring: give each its own.
+
+```yaml
+store:
+  redis:
+    endpoint: redis:6379
+    prefix: team-a                         # required; one per deployment
+    username: ""                           # optional
+    password: ${env:REDIS_PASSWORD}        # optional
+    tls:
+      insecure: true                       # plain TCP; leave out for TLS
+```
+
+Treat the right to write those keys as the right to route data, as with the ConfigMap below.
 
 ### Routing key
 
