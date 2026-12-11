@@ -33,6 +33,8 @@ Option C as first described is not safe. It is safe in this model with five extr
 | 4. Floors survive a restart: kept on disk, and the receiver still starts closed | `break-memFloor.cfg`, 18 steps | A receiver that restarts forgets its floor, so the proposer opens it at the store's old version. |
 | 5. A commit waits for a down receiver until it is back and confirmed (store decision 22 already says this) | `break-skipDown.cfg`, 16 steps | Both old receivers are down at the commit, so nobody remembers the lost version. |
 
+Rule 4 is not the floor on disk that store decision 9 turned down. There (`../break-diskFloor.cfg`), the floor on disk replaces the closed start: the receiver comes back open. Here, the receiver still starts closed and opens only with its new start token. The floor on disk is extra memory and never opens anything.
+
 With all five rules:
 
 | Check | Crashes | Highest version | Distinct states | Time on 4 cores | Result |
