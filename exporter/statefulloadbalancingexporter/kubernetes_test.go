@@ -585,7 +585,8 @@ func (s *kubernetesSUT) storeName() string {
 // WriteRing writes ring v of receivers to the store's ConfigMap before
 // the exporter starts, as an earlier sender would have.
 func (s *kubernetesSUT) WriteRing(v ring.Version, receivers ...string) {
-	value, err := json.Marshal(storedRing{Current: v, Receivers: receivers})
+	// With the exporter's default shard count, as its proposer writes it.
+	value, err := json.Marshal(map[string]any{"current": v, "receivers": receivers, "shards": 64})
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	_, err = s.client.CoreV1().ConfigMaps(s.namespace).Create(context.Background(), &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: s.storeName()}, Data: map[string]string{"state": string(value)},
@@ -641,7 +642,8 @@ func (s *kubernetesSUT) WrongOwners() []string {
 	var wrong []string
 	for _, d := range s.delivered {
 		owners, err := ring.New(s.rings[d.version])
-		if err != nil || owners.Owner(s.keys[d.label]) != d.receiver {
+		// The exporter's default shard count, 64.
+		if err != nil || owners.ShardOwner(ring.Shard(s.keys[d.label], 64)) != d.receiver {
 			wrong = append(wrong, d.label)
 		}
 	}

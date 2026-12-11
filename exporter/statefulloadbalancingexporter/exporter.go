@@ -1,6 +1,7 @@
 package statefulloadbalancingexporter
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter/internal/shardqueue"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/proposer"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store"
@@ -16,7 +18,6 @@ import (
 	goredis "github.com/redis/go-redis/v9"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/consumer/consumererror"
-	"go.opentelemetry.io/collector/consumer/consumererror/xconsumererror"
 	"go.opentelemetry.io/collector/exporter"
 	"go.opentelemetry.io/collector/extension/xextension/storage"
 	"go.opentelemetry.io/collector/pdata/plog"
@@ -41,10 +42,6 @@ var (
 	// be read: guessing could go below what the receivers hold.
 	ErrStoredVersion = errors.New("the ring kept on disk cannot be read")
 )
-
-// errNoRing keeps a batch that comes before the first ring: the queue
-// sends it again once the proposer has written one.
-var errNoRing = errors.New("no ring yet")
 
 // ringExporter sends each part of a batch to its owner in the ring. One
 // serves every pipeline that names it (decision 6): each pipeline starts
@@ -72,9 +69,33 @@ type ringExporter struct {
 	stop    context.CancelFunc
 	running sync.WaitGroup
 
+	// Each signal's lane, and all of them for the senders, the refile and
+	// the gauge (decision 32).
+	traces   *signalLane[ptrace.Traces]
+	metrics  *signalLane[pmetric.Metrics]
+	logs     *signalLane[plog.Logs]
+	profiles *signalLane[pprofile.Profiles]
+	lanes    []lane
+	// queueDisk is the storage client the shard queues live in, closed at
+	// shutdown.
+	queueDisk storage.Client
+	// filing is held to read while a batch is queued or a part is sent,
+	// and to write while the queues are refiled and the ring is swapped,
+	// so no part is sent by a ring whose shard count it was not filed by.
+	filing sync.RWMutex
+
 	ringLock sync.RWMutex
 	owners   ring.Ring
 	version  ring.Version
+	// shards is the shard count of the ring in use; 0 before the first.
+	shards int
+	// refiling says a refile started and has not finished: the queues hold
+	// parts filed by two counts, and nothing is sent.
+	refiling bool
+	// changed is closed when the ring in use changes, then replaced.
+	changed chan struct{}
+	// senders is how many shards of each lane have a sender running.
+	senders int
 }
 
 func newRingExporter(config *Config, settings exporter.Settings, forget func()) *ringExporter {
@@ -85,6 +106,7 @@ func newRingExporter(config *Config, settings exporter.Settings, forget func()) 
 		metricKeys:  ownOrDefault(routing.Metrics, routing.Default),
 		logKeys:     ownOrDefault(routing.Logs, routing.Default),
 		profileKeys: ownOrDefault(routing.Profiles, routing.Default),
+		changed:     make(chan struct{}),
 	}
 }
 
@@ -114,11 +136,14 @@ func (e *ringExporter) begin(ctx context.Context, host component.Host) error {
 			return fmt.Errorf("receivers: %w", err)
 		}
 	}
+	if err := e.openQueues(ctx, host); err != nil {
+		return err
+	}
 	run, stop := context.WithCancel(context.Background())
 	ringStore, where, err := e.open(ctx, run, host)
 	if err != nil {
 		stop()
-		return err
+		return errors.Join(err, e.closeQueues(ctx))
 	}
 	var sender transport
 	if e.config.Protocol == protocolGRPC {
@@ -131,8 +156,9 @@ func (e *ringExporter) begin(ctx context.Context, host component.Host) error {
 		if watch, err = ringStore.Watch(run); err == nil {
 			e.transport, e.stop = sender, stop
 			e.running.Add(2)
-			// uncaught: it only reads the store's states and swaps the ring.
-			go e.follow(watch, sender, where)
+			// uncaught: it only reads the store's states, refiles the queues
+			// and swaps the ring.
+			go e.follow(run, watch, sender, where)
 			// uncaught: Round only reads and writes the store and sends fence
 			// calls, as the send path does with no catcher.
 			go e.propose(run, ringStore, fencing{receivers: where, transport: sender})
@@ -141,7 +167,86 @@ func (e *ringExporter) begin(ctx context.Context, host component.Host) error {
 		err = errors.Join(err, sender.close())
 	}
 	stop()
-	return errors.Join(err, e.closeStore(ctx))
+	return errors.Join(err, e.closeStore(ctx), e.closeQueues(ctx))
+}
+
+// openQueues opens each signal's shard queues in the storage extension
+// queue.storage names (decision 32).
+func (e *ringExporter) openQueues(ctx context.Context, host component.Host) error {
+	disk, err := e.openDisk(ctx, host, "queue")
+	if err != nil {
+		return err
+	}
+	e.queueDisk = disk
+	limit := int64(e.config.Queue.ShardSizeMiB) << 20
+	e.traces = &signalLane[ptrace.Traces]{
+		signal: "traces",
+		byShard: func(batch ptrace.Traces, shardOf func([]byte) int) (map[int]ptrace.Traces, error) {
+			return splitTraces(batch, e.traceKeys, shardOf), nil
+		},
+		oldest:    oldestSpan,
+		marshal:   (&ptrace.ProtoMarshaler{}).MarshalTraces,
+		unmarshal: (&ptrace.ProtoUnmarshaler{}).UnmarshalTraces,
+		send: func(ctx context.Context, owner string, v ring.Version, part ptrace.Traces) error {
+			return e.transport.sendTraces(ctx, owner, v, part)
+		},
+	}
+	e.metrics = &signalLane[pmetric.Metrics]{
+		signal: "metrics",
+		byShard: func(batch pmetric.Metrics, shardOf func([]byte) int) (map[int]pmetric.Metrics, error) {
+			return splitMetrics(batch, e.metricKeys, shardOf), nil
+		},
+		oldest:    oldestPoint,
+		marshal:   (&pmetric.ProtoMarshaler{}).MarshalMetrics,
+		unmarshal: (&pmetric.ProtoUnmarshaler{}).UnmarshalMetrics,
+		send: func(ctx context.Context, owner string, v ring.Version, part pmetric.Metrics) error {
+			return e.transport.sendMetrics(ctx, owner, v, part)
+		},
+	}
+	e.logs = &signalLane[plog.Logs]{
+		signal: "logs",
+		byShard: func(batch plog.Logs, shardOf func([]byte) int) (map[int]plog.Logs, error) {
+			return splitLogs(batch, e.logKeys, shardOf), nil
+		},
+		oldest:    oldestLog,
+		marshal:   (&plog.ProtoMarshaler{}).MarshalLogs,
+		unmarshal: (&plog.ProtoUnmarshaler{}).UnmarshalLogs,
+		send: func(ctx context.Context, owner string, v ring.Version, part plog.Logs) error {
+			return e.transport.sendLogs(ctx, owner, v, part)
+		},
+	}
+	e.profiles = &signalLane[pprofile.Profiles]{
+		signal: "profiles",
+		// A batch that points outside its table is dropped: queueing or
+		// sending it again would fail again, for ever.
+		byShard: func(batch pprofile.Profiles, shardOf func([]byte) int) (map[int]pprofile.Profiles, error) {
+			parts, err := splitProfiles(batch, e.profileKeys, shardOf)
+			if err != nil {
+				return nil, consumererror.NewPermanent(err)
+			}
+			return parts, nil
+		},
+		oldest:    oldestProfile,
+		marshal:   (&pprofile.ProtoMarshaler{}).MarshalProfiles,
+		unmarshal: (&pprofile.ProtoUnmarshaler{}).UnmarshalProfiles,
+		send: func(ctx context.Context, owner string, v ring.Version, part pprofile.Profiles) error {
+			return e.transport.sendProfiles(ctx, owner, v, part)
+		},
+	}
+	e.lanes = []lane{e.traces, e.metrics, e.logs, e.profiles}
+	for _, l := range e.lanes {
+		if err := l.open(ctx, disk, limit); err != nil {
+			return errors.Join(err, e.closeQueues(ctx))
+		}
+	}
+	return nil
+}
+
+// closeQueues closes the shard queues' storage client.
+func (e *ringExporter) closeQueues(ctx context.Context) error {
+	disk := e.queueDisk
+	e.queueDisk = nil
+	return disk.Close(ctx)
 }
 
 // open gives the store and the receivers the config names. Kubernetes,
@@ -189,7 +294,7 @@ func (e *ringExporter) open(ctx, run context.Context, host component.Host) (ring
 		e.redis = client
 		return redisstore.New(client, e.config.Store.Redis.Prefix+":"+storeName(e.settings.ID)), where, nil
 	}
-	disk, err := e.openDisk(ctx, host)
+	disk, err := e.openDisk(ctx, host, "ring")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -201,8 +306,9 @@ func (e *ringExporter) open(ctx, run context.Context, host component.Host) (ring
 	return kept, where, nil
 }
 
-// openDisk opens the in_memory store's storage: the queue's.
-func (e *ringExporter) openDisk(ctx context.Context, host component.Host) (storage.Client, error) {
+// openDisk opens a client of the storage extension queue.storage names:
+// the shard queues' one, and the in_memory store's one.
+func (e *ringExporter) openDisk(ctx context.Context, host component.Host, name string) (storage.Client, error) {
 	id := component.ID(e.config.Queue.Storage)
 	extension, ok := host.GetExtensions()[id]
 	if !ok {
@@ -212,7 +318,7 @@ func (e *ringExporter) openDisk(ctx context.Context, host component.Host) (stora
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrNotAStorage, id)
 	}
-	return storageExtension.GetClient(ctx, component.KindExporter, e.settings.ID, "ring")
+	return storageExtension.GetClient(ctx, component.KindExporter, e.settings.ID, name)
 }
 
 // closeStore closes the in_memory store's storage or the Redis client,
@@ -232,32 +338,133 @@ func (e *ringExporter) closeStore(ctx context.Context) error {
 
 // follow uses each ring the store holds, until the watch closes. At each,
 // the transport closes what it holds for receivers in neither ring and no
-// longer wanted, which the proposer calls before they join.
-func (e *ringExporter) follow(watch <-chan store.State, sender transport, where receivers) {
+// longer wanted, which the proposer calls before they join. A ring with a
+// new shard count is used only once every queued part is refiled by it;
+// a refile the disk refuses is tried again each second.
+func (e *ringExporter) follow(run context.Context, watch <-chan store.State, sender transport, where receivers) {
 	defer e.running.Done()
 	for state := range watch {
 		sender.keepOnly(slices.Concat(state.Receivers, state.NextReceivers, where.Wanted()))
-		// A version kept alone by an older build has no receivers: no ring
-		// until the proposer writes one.
+		// A version kept alone by an older build has no receivers, and a
+		// ring an older build wrote has no shard count: no ring until the
+		// proposer writes one.
 		owners, err := ring.New(state.Receivers)
-		if err != nil {
+		if err != nil || state.Shards < 1 {
 			continue
 		}
-		e.ringLock.Lock()
-		e.owners, e.version = owners, state.Current
-		e.ringLock.Unlock()
+		for err := e.use(run, state, owners); err != nil; err = e.use(run, state, owners) {
+			e.settings.Logger.Error("the queues cannot be refiled by the new shard count; nothing is sent until they are", zap.Int("shards", state.Shards), zap.Error(err))
+			select {
+			case <-run.Done():
+				return
+			case <-time.After(time.Second):
+			}
+		}
 	}
 }
 
-// ring gives the ring in use and its version, or errNoRing before the
-// first.
-func (e *ringExporter) ring() (ring.Ring, ring.Version, error) {
-	e.ringLock.RLock()
-	defer e.ringLock.RUnlock()
-	if e.version == 0 {
-		return ring.Ring{}, 0, errNoRing
+// use refiles every lane's queues by the ring's shard count, then makes
+// the ring the one in use and starts a sender for each new shard.
+func (e *ringExporter) use(run context.Context, state store.State, owners ring.Ring) error {
+	e.filing.Lock()
+	defer e.filing.Unlock()
+	for _, l := range e.lanes {
+		filed := l.queues().FiledBy()
+		if filed == 0 || filed == state.Shards {
+			continue
+		}
+		e.setRefiling(true)
+		dropped, err := l.queues().Refile(run, state.Shards, l.split)
+		if dropped > 0 {
+			e.settings.Logger.Warn("dropped queued parts that cannot be read", zap.String("signal", l.name()), zap.Int("parts", dropped))
+		}
+		if err != nil {
+			return err
+		}
 	}
-	return e.owners, e.version, nil
+	e.ringLock.Lock()
+	defer e.ringLock.Unlock()
+	e.owners, e.version, e.shards, e.refiling = owners, state.Current, state.Shards, false
+	close(e.changed)
+	e.changed = make(chan struct{})
+	for ; e.senders < state.Shards; e.senders++ {
+		for _, l := range e.lanes {
+			e.running.Add(1)
+			// uncaught: it only reads its queue and sends, as the send path
+			// does with no catcher.
+			go e.send(run, l, e.senders)
+		}
+	}
+	return nil
+}
+
+func (e *ringExporter) setRefiling(refiling bool) {
+	e.ringLock.Lock()
+	defer e.ringLock.Unlock()
+	e.refiling = refiling
+}
+
+// send delivers a shard's queue, oldest first, to the shard's owner in the
+// ring in use, with that ring's version (spec rule 4). A part leaves the
+// disk only once its owner took it; anything else is tried again, for
+// ever, the first time soon, as a 503 during a ring change lasts about as
+// long as the change.
+func (e *ringExporter) send(run context.Context, l lane, shard int) {
+	defer e.running.Done()
+	added := l.queues().Added(shard)
+	wait := newBackoff()
+	for {
+		changed, delivered, err := e.sendHead(run, l, shard)
+		if delivered {
+			wait.reset()
+			continue
+		}
+		var retry <-chan time.Time
+		if err != nil {
+			after := wait.next()
+			e.settings.Logger.Info("sending failed; the part stays queued and is sent again", zap.String("signal", l.name()), zap.Int("shard", shard), zap.Duration("after", after), zap.Error(err))
+			retry = time.After(after)
+		}
+		select {
+		case <-run.Done():
+			return
+		case <-added:
+		case <-changed:
+		case <-retry:
+		}
+	}
+}
+
+// sendHead sends the head of a shard's queue once. delivered says the
+// owner took it; an error says to try again later; neither says there is
+// nothing to send until parts come or the ring changes. A part that cannot
+// be read is dropped, as sending it again would fail again.
+func (e *ringExporter) sendHead(ctx context.Context, l lane, shard int) (changed <-chan struct{}, delivered bool, err error) {
+	e.filing.RLock()
+	defer e.filing.RUnlock()
+	e.ringLock.RLock()
+	owners, version, shards, refiling := e.owners, e.version, e.shards, e.refiling
+	changed = e.changed
+	e.ringLock.RUnlock()
+	if shard >= shards || refiling {
+		return changed, false, nil
+	}
+	item, ok, err := l.queues().Head(ctx, shard)
+	if !ok {
+		return changed, false, err
+	}
+	if err == nil {
+		err = l.deliver(ctx, item.Data, owners.ShardOwner(shard), version)
+	}
+	if errors.Is(err, shardqueue.ErrUnreadable) {
+		e.settings.Logger.Warn("dropped a queued part that cannot be read", zap.String("signal", l.name()), zap.Int("shard", shard), zap.Error(err))
+		err = nil
+	}
+	if err != nil {
+		return changed, false, err
+	}
+	err = l.queues().Remove(ctx, shard)
+	return changed, err == nil, err
 }
 
 // propose bids for the proposer role, and while it holds it runs a round
@@ -274,7 +481,7 @@ func (e *ringExporter) propose(run context.Context, s ringStore, fenced fencing)
 		if err != nil {
 			return
 		}
-		rounds := proposer.New(s, fenced)
+		rounds := proposer.New(s, fenced, e.config.Shards)
 		for role.Err() == nil {
 			wrote, err := rounds.Round(role, time.Now())
 			if err != nil && role.Err() == nil {
@@ -307,91 +514,39 @@ func (e *ringExporter) shutdown(ctx context.Context) error {
 	e.forget()
 	e.stop()
 	e.running.Wait()
-	return errors.Join(e.transport.close(), e.closeStore(ctx))
+	return errors.Join(e.transport.close(), e.closeStore(ctx), e.closeQueues(ctx))
 }
 
+// The push functions queue a batch on disk, split by shard, before the
+// Collector answers its client: all of it, or nothing and an error the
+// client retries, such as a full shard queue.
 func (e *ringExporter) pushTraces(ctx context.Context, traces ptrace.Traces) error {
-	failed := ptrace.NewTraces()
-	var errs []error
-	owners, version, err := e.ring()
-	if err != nil {
-		return err
-	}
-	for owner, part := range splitTraces(traces, e.traceKeys, owners) {
-		if err := e.transport.sendTraces(ctx, owner, version, part); err != nil {
-			errs = append(errs, err)
-			part.ResourceSpans().MoveAndAppendTo(failed.ResourceSpans())
-		}
-	}
-	if len(errs) > 0 {
-		// Only the failed parts are retried (decision 4).
-		return consumererror.NewTraces(errors.Join(errs...), failed)
-	}
-	return nil
+	return queue(ctx, e, e.traces, traces)
 }
 
 func (e *ringExporter) pushMetrics(ctx context.Context, metrics pmetric.Metrics) error {
-	failed := pmetric.NewMetrics()
-	var errs []error
-	owners, version, err := e.ring()
-	if err != nil {
-		return err
-	}
-	for owner, part := range splitMetrics(metrics, e.metricKeys, owners) {
-		if err := e.transport.sendMetrics(ctx, owner, version, part); err != nil {
-			errs = append(errs, err)
-			part.ResourceMetrics().MoveAndAppendTo(failed.ResourceMetrics())
-		}
-	}
-	if len(errs) > 0 {
-		return consumererror.NewMetrics(errors.Join(errs...), failed)
-	}
-	return nil
+	return queue(ctx, e, e.metrics, metrics)
 }
 
 func (e *ringExporter) pushLogs(ctx context.Context, logs plog.Logs) error {
-	failed := plog.NewLogs()
-	var errs []error
-	owners, version, err := e.ring()
-	if err != nil {
-		return err
-	}
-	for owner, part := range splitLogs(logs, e.logKeys, owners) {
-		if err := e.transport.sendLogs(ctx, owner, version, part); err != nil {
-			errs = append(errs, err)
-			part.ResourceLogs().MoveAndAppendTo(failed.ResourceLogs())
-		}
-	}
-	if len(errs) > 0 {
-		return consumererror.NewLogs(errors.Join(errs...), failed)
-	}
-	return nil
+	return queue(ctx, e, e.logs, logs)
 }
 
-// pushProfiles sends each profile to its owner. A batch that cannot be
-// read is dropped: sending it again would fail again, forever.
 func (e *ringExporter) pushProfiles(ctx context.Context, profiles pprofile.Profiles) error {
-	owners, version, err := e.ring()
-	if err != nil {
-		return err
+	return queue(ctx, e, e.profiles, profiles)
+}
+
+// queue adds a batch to a lane, split by the shard count of the ring in
+// use; before the first ring, by the count the queued parts are filed by,
+// else by the shards setting. A ring with another count refiles them.
+func queue[T any](ctx context.Context, e *ringExporter, l *signalLane[T], batch T) error {
+	e.filing.RLock()
+	defer e.filing.RUnlock()
+	e.ringLock.RLock()
+	shards := e.shards
+	e.ringLock.RUnlock()
+	if shards == 0 {
+		shards = cmp.Or(l.queues().FiledBy(), e.config.Shards)
 	}
-	parts, err := splitProfiles(profiles, e.profileKeys, owners)
-	if err != nil {
-		return consumererror.NewPermanent(err)
-	}
-	failed := newProfilesTable()
-	var errs []error
-	for owner, part := range parts {
-		if err := e.transport.sendProfiles(ctx, owner, version, part); err != nil {
-			errs = append(errs, err)
-			// The failed parts share one table again. Merging cannot fail:
-			// splitProfiles built part with a table that holds all it
-			// points to.
-			_ = part.MergeTo(failed)
-		}
-	}
-	if len(errs) > 0 {
-		return xconsumererror.NewProfiles(errors.Join(errs...), failed)
-	}
-	return nil
+	return l.add(ctx, batch, shards)
 }

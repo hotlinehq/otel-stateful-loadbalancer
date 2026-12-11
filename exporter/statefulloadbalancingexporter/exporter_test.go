@@ -23,6 +23,7 @@ import (
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/config/configstorage"
+	"go.opentelemetry.io/collector/consumer/consumererror"
 	"go.opentelemetry.io/collector/exporter"
 	"go.opentelemetry.io/collector/exporter/exportertest"
 	"go.opentelemetry.io/collector/exporter/xexporter"
@@ -219,12 +220,12 @@ var _ = Describe("The exporter", func() {
 				Expect(sut.WrongOwners()).To(BeEmpty())
 			})
 
-			It("drops a batch whose profile or sample points outside its table, as sending it again cannot fix it", func() {
+			It("refuses for good a batch whose profile or sample points outside its table, as sending it again cannot fix it", func() {
 				sut = forExporterOver(protocol, "profiles", "route")
 				sut.SendProfileWithMissingAttribute()
 				sut.SendSampleWithStack(99)
 				sut.SendSampleWithStack(-1)
-				Eventually(sut.DroppedBatches).Should(Equal(3))
+				Expect(sut.RefusedForGood()).To(Equal(3))
 				sut.Send("a")
 				Eventually(sut.Delivered).Should(ConsistOf("a"))
 			})
@@ -233,7 +234,7 @@ var _ = Describe("The exporter", func() {
 				sut = forExporterOver(protocol, "profiles", "route")
 				sut.SendWithUnusedBrokenFunction("a")
 				Eventually(sut.Delivered).Should(ConsistOf("a"))
-				Expect(sut.DroppedBatches()).To(BeZero())
+				Expect(sut.RefusedForGood()).To(BeZero())
 			})
 		})
 	}
@@ -496,8 +497,10 @@ type exporterSUT struct {
 	split     []string
 	foreign   []string
 	badTables int
-	wrongCode []string
-	// logs is what the Collector logged, read by DroppedBatches.
+	// refusedForGood counts batches refused with a permanent error.
+	refusedForGood int
+	wrongCode      []string
+	// logs is what the Collector logged.
 	logCore   zapcore.Core
 	logs      *observer.ObservedLogs
 	waiting   int
@@ -969,8 +972,25 @@ func (s *exporterSUT) sendMetrics(metrics pmetric.Metrics) {
 	Expect(s.running["metrics"].(exporter.Metrics).ConsumeMetrics(context.Background(), metrics)).WithOffset(2).To(Succeed())
 }
 
+// sendProfiles sends a batch, and counts it when it is refused for good:
+// the client must not send it again.
 func (s *exporterSUT) sendProfiles(profiles pprofile.Profiles) {
-	Expect(s.running["profiles"].(xexporter.Profiles).ConsumeProfiles(context.Background(), profiles)).WithOffset(2).To(Succeed())
+	err := s.running["profiles"].(xexporter.Profiles).ConsumeProfiles(context.Background(), profiles)
+	if consumererror.IsPermanent(err) {
+		s.lock.Lock()
+		s.refusedForGood++
+		s.lock.Unlock()
+		return
+	}
+	Expect(err).WithOffset(2).NotTo(HaveOccurred())
+}
+
+// RefusedForGood counts the batches refused with an error the client must
+// not retry.
+func (s *exporterSUT) RefusedForGood() int {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	return s.refusedForGood
 }
 
 // SendProfilesOfSamples sends one profile per value of the first routing
@@ -1033,7 +1053,6 @@ func (s *exporterSUT) SendProfilesKeyedOnResource(values ...string) {
 	s.sendProfiles(profiles)
 }
 
-// DroppedBatches counts the batches the Collector logged as dropped.
 // Logged lists what the Collector logged.
 func (s *exporterSUT) Logged() []string {
 	var messages []string
@@ -1067,10 +1086,6 @@ func (s *exporterSUT) Admits(i int, v ring.Version) bool {
 		done()
 	}
 	return ok
-}
-
-func (s *exporterSUT) DroppedBatches() int {
-	return s.logs.FilterMessageSnippet("Dropping data").Len()
 }
 
 // SplitProfiles lists the profiles a receiver got with fewer samples than
@@ -1311,7 +1326,7 @@ func (s *exporterSUT) WrongOwners() []string {
 		}
 		owners, err := ring.New(receivers)
 		Expect(err).NotTo(HaveOccurred())
-		if owners.Owner(key) != d.receiver {
+		if owners.ShardOwner(ring.Shard(key, s.config.Shards)) != d.receiver {
 			wrong = append(wrong, d.label)
 		}
 	}
@@ -1934,7 +1949,7 @@ func forExporterOnSocketRing() *exporterSUT {
 	s := forExporterFoundBy("grpc", nil, func(s *exporterSUT, c *statefulloadbalancingexporter.Config) {
 		socket = s.startReceiverOnSocket()
 		s.receivers = append(s.receivers, socket)
-		state, err := json.Marshal(map[string]any{"current": 1, "receivers": []string{socket.address}})
+		state, err := json.Marshal(map[string]any{"current": 1, "receivers": []string{socket.address}, "shards": 64})
 		Expect(err).NotTo(HaveOccurred())
 		s.storage.set("state", string(state))
 		c.Receivers.Static = []string{s.receivers[0].address}

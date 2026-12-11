@@ -122,7 +122,7 @@ func forExporterBySRV(stored ...string) *exporterSUT {
 func forExporterFoundBy(protocol string, stored []string, discover func(*exporterSUT, *statefulloadbalancingexporter.Config)) *exporterSUT {
 	storage := newMemoryStorage()
 	if len(stored) > 0 {
-		state, err := json.Marshal(map[string]any{"current": 1, "receivers": stored})
+		state, err := json.Marshal(map[string]any{"current": 1, "receivers": stored, "shards": 64})
 		Expect(err).WithOffset(2).NotTo(HaveOccurred())
 		storage.set("state", string(state))
 	}
