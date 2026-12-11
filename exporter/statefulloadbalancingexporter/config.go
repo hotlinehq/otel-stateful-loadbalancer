@@ -43,8 +43,9 @@ var (
 	// ErrNoStore refuses a config that does not say where the ring is
 	// kept, or says it twice.
 	ErrNoStore = errors.New("store: one of in_memory, kubernetes or redis is required")
-	// ErrRedisStore refuses a Redis store without the server's address.
-	ErrRedisStore = errors.New("store.redis: endpoint is required")
+	// ErrRedisStore refuses a Redis store without the server's address or
+	// a prefix, or with a brace in the prefix.
+	ErrRedisStore = errors.New("store.redis: endpoint and prefix are required, and prefix may not hold { or }")
 	// ErrNoQueueStorage refuses a config whose queue is not on disk: a
 	// restart would lose what is queued.
 	ErrNoQueueStorage = errors.New("queue.storage: the name of a storage extension, such as file_storage, is required")
@@ -277,12 +278,21 @@ type KubernetesStoreConfig struct {
 type RedisStoreConfig struct {
 	// Endpoint is the server's host and port, such as redis:6379.
 	Endpoint string `mapstructure:"endpoint"`
+	// Prefix starts every key, before the exporter's name, so deployments
+	// that share one Redis keep their own rings: {team-a:stateful-loadbalancing}:state.
+	// Required (Peter, 2026-12-11); no braces, which would change which
+	// Redis Cluster server holds the keys.
+	Prefix string `mapstructure:"prefix"`
 	// Username and Password sign in, when the server asks for them.
 	Username string              `mapstructure:"username"`
 	Password configopaque.String `mapstructure:"password"`
 	// TLS is the Collector's client TLS settings; insecure: true talks
 	// plain TCP.
 	TLS configtls.ClientConfig `mapstructure:"tls"`
+}
+
+func (r *RedisStoreConfig) valid() bool {
+	return r.Endpoint != "" && r.Prefix != "" && !strings.ContainsAny(r.Prefix, "{}")
 }
 
 // QueueConfig is the queue's one setting.
@@ -324,7 +334,7 @@ func (c *Config) Validate() error {
 	if c.Store.kinds() != 1 {
 		errs = append(errs, ErrNoStore)
 	}
-	if c.Store.Redis != nil && c.Store.Redis.Endpoint == "" {
+	if c.Store.Redis != nil && !c.Store.Redis.valid() {
 		errs = append(errs, ErrRedisStore)
 	}
 	if c.Queue.Storage == (configstorage.ID{}) {

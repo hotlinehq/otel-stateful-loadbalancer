@@ -187,7 +187,7 @@ func (e *ringExporter) open(ctx, run context.Context, host component.Host) (ring
 			return nil, nil, err
 		}
 		e.redis = client
-		return redisstore.New(client, storeName(e.settings.ID)), where, nil
+		return redisstore.New(client, e.config.Store.Redis.Prefix+":"+storeName(e.settings.ID)), where, nil
 	}
 	disk, err := e.openDisk(ctx, host)
 	if err != nil {

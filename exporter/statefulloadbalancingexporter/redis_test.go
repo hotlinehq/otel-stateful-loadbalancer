@@ -69,7 +69,7 @@ func forExporterInRedis() *exporterSUT {
 func inRedis(address string) func(*statefulloadbalancingexporter.Config) {
 	return func(c *statefulloadbalancingexporter.Config) {
 		c.Store.InMemory = nil
-		c.Store.Redis = &statefulloadbalancingexporter.RedisStoreConfig{Endpoint: address}
+		c.Store.Redis = &statefulloadbalancingexporter.RedisStoreConfig{Endpoint: address, Prefix: "team-a"}
 		c.Store.Redis.TLS.Insecure = true
 	}
 }
@@ -90,11 +90,11 @@ func startRedis() *miniredis.Miniredis {
 }
 
 // ringInRedis is the version of the ring in use, as the Redis at address
-// holds it for an exporter with no name.
+// holds it for an exporter with no name and the prefix team-a.
 func ringInRedis(address string) ring.Version {
 	client := goredis.NewClient(&goredis.Options{Addr: address})
 	defer func() { _ = client.Close() }()
-	current, err := client.HGet(context.Background(), "{stateful-loadbalancing}:state", "current").Uint64()
+	current, err := client.HGet(context.Background(), "{team-a:stateful-loadbalancing}:state", "current").Uint64()
 	if err != nil {
 		return 0
 	}
