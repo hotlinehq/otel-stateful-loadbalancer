@@ -6,7 +6,7 @@ OpenTelemetry Collector load balancing with one owner per routing key, safe acro
 
 Some receivers of telemetry keep state per key, such as latency percentiles per route and minute. They give right answers only when all data for one key reaches one instance, and never two at once. The Collector's `loadbalancing` exporter routes by key, but while the set of receivers changes, two receivers can get the same key. This project closes that gap. How and why: [docs/spec.md](docs/spec.md), checked with a model checker ([docs/tla/](docs/tla/README.md)).
 
-Status: the design is agreed; the code is being built step by step ([docs/work-plan.md](docs/work-plan.md)). Built: the receiver guard and its `ring_guard` extension, for HTTP and gRPC servers; the exporter for traces, metrics, logs and profiles over HTTP or gRPC, with `static`, `kubernetes` or `dns` receivers and the `in_memory` or `kubernetes` store; and the proposer, which changes the ring when the receivers change. Next: the image's own fault tests (step 6).
+Status: the design is agreed; the code is being built step by step ([docs/work-plan.md](docs/work-plan.md)). Built: the receiver guard and its `ring_guard` extension, for HTTP and gRPC servers; the exporter for traces, metrics, logs and profiles over HTTP or gRPC, with `static`, `kubernetes`, `dns`, `dns_srv` or `file` service discovery and the `in_memory` or `kubernetes` store; and the proposer, which changes the ring when the receivers change. Next: the image's own fault tests (step 6).
 
 ## What is here
 
@@ -51,7 +51,9 @@ service:
 
 Every sender names how it reaches the receivers, where they are, where the ring is kept and the routing key; none of these has a default ([docs/decisions/exporter.md](docs/decisions/exporter.md), decisions 6 to 12). The queue is on disk, so a restart loses nothing. One exporter serves every pipeline that names it.
 
-One sender with a fixed list of receivers. The sender keeps its ring on disk, in the queue's storage, and changes it when the list changes. A static receiver can never be known to be gone, so a receiver taken off the list must still answer once at the new version before the change completes:
+### A complete config
+
+Every setting, with the defaults of the optional ones:
 
 ```yaml
 extensions:
@@ -59,16 +61,22 @@ extensions:
     directory: /var/lib/otelcol/queue
 exporters:
   stateful_loadbalancing:
-    protocol: http
-    receivers:
-      static: [http://receiver-0:4318, http://receiver-1:4318]
-    store:
-      in_memory: {}                        # one sender only
+    protocol: http                         # http or grpc
+    receivers:                             # exactly one kind, see below
+      kubernetes: {service: latency-receiver, port: 4318}
+    store:                                 # exactly one kind, see below
+      kubernetes: {}
     routing_key:
       default: [service.instance.id, domain, route]
       traces: [trace_id]                   # optional: a signal's own key
     queue:
-      storage: file_storage
+      storage: file_storage                # the queue lives on disk
+    version_header: x-ring-version         # as the receivers' ring_guard names it
+    start_token_header: x-ring-start       # as the receivers' ring_guard names it
+    timeout: 5s                            # one request to a receiver
+    compression: gzip                      # gzip or none
+    tls:
+      insecure: true                       # plain http, or grpc without TLS
 service:
   extensions: [file_storage]
   pipelines:
@@ -78,59 +86,110 @@ service:
     profiles: {receivers: [otlp], exporters: [stateful_loadbalancing]}   # needs --feature-gates=service.profilesSupport
 ```
 
-Over gRPC, the receivers are `host:port`, and `tls` is the Collector's usual client TLS settings (`insecure: true` for none), as upstream's OTLP exporter:
+`protocol: grpc` takes receivers as `host:port`; `http` takes a URL. `tls` is the Collector's usual client TLS settings, as upstream's OTLP exporter. Retries go on until the data is delivered.
+
+### Service discovery
+
+`receivers` says which receivers exist, how to reach each one, and which are gone for good: a gone receiver leaves the ring without being asked to stop first. Set exactly one kind.
+
+**`static`**: a fixed list, for a few receivers that rarely change.
 
 ```yaml
-    protocol: grpc
-    receivers:
-      static: [receiver-0:4317, receiver-1:4317]
-    tls:
-      insecure: true
+receivers:
+  static: [http://receiver-0:4318, http://receiver-1:4318]   # grpc: [receiver-0:4317, receiver-1:4317]
 ```
 
-`routing_key.default` is every signal's key; `traces`, `metrics`, `logs` or `profiles` gives that signal its own. Each name is looked up on the resource, then the scope, then the record; `trace_id`, `span.name`, `span.kind`, `log.severity`, `log.body` and `metric.name` are the record's own fields. `traces: [trace_id]` keeps each trace whole. Metrics are split per data point; a profile stays whole, and its key reads the profile's attributes. Profiles are still in development in the Collector: the pipeline needs its feature gate `service.profilesSupport`. Optional: `version_header` (default `x-ring-version`), `start_token_header` (default `x-ring-start`; both as the receivers' `ring_guard` names them), `timeout` (5s), `compression` (`gzip` or `none`), `tls`.
+A static receiver is never known to be gone, so one taken off the list must still answer once at the new ring version before the change completes.
+
+**`kubernetes`**: the pods a service's selector picks. The best choice inside a cluster.
+
+```yaml
+receivers:
+  kubernetes:
+    service: latency-receiver              # or name.namespace; default: the sender's namespace
+    port: 4318
+    address: ip                            # ip (the pod's IP) or dns (pod.service.namespace, needs a headless service)
+```
+
+The ring holds each pod's name, so a restarted pod keeps its keys. A pod is gone once its pod object is deleted or it has finished (Failed or Succeeded, as an evicted pod); a pod being deleted leaves the ring first.
+
+**`dns`**: the addresses a name resolves to, for receivers outside Kubernetes.
+
+```yaml
+receivers:
+  dns:
+    hostname: receivers.example.internal
+    port: 4318
+    interval: 5s                           # how often it looks up
+    timeout: 1s                            # how long a lookup may take
+```
+
+The ring holds each address as `host:port`. One the last good lookup no longer lists is gone at once; a failed or empty lookup keeps the last list. Use a name that returns all its addresses in every answer: a DNS service that returns only some of them, such as AWS Route 53's multivalue answers (at most 8), makes the others look gone.
+
+**`dns_srv`**: the targets of a name's SRV records, each with its own port.
+
+```yaml
+receivers:
+  dns_srv:
+    name: _otlp._tcp.receivers.example.internal
+    interval: 5s
+    timeout: 1s
+```
+
+The ring holds each target's host name and port, looked up when sending, so a receiver that restarts at a new IP keeps its keys. Records that list a target with an underscore, or port 0, fail the lookup. Gone and failed lookups work as for `dns`.
+
+**`file`**: the addresses a YAML file lists, read every `interval`.
+
+```yaml
+receivers:
+  file:
+    path: /etc/otel/receivers.yaml
+    interval: 5s
+```
+
+The file lists addresses as `static` takes them, and must end with `...` on its own line, so a file read while half written is refused and the last list stays:
+
+```yaml
+receivers:
+  - http://10.0.0.1:4318
+  - http://10.0.0.2:4318
+...
+```
+
+With `dns`, `dns_srv` and `file`, a receiver that leaves the list while it still runs counts as gone, so a key can have two owners for a while: take a receiver out only once it has stopped accepting. A Kubernetes headless service behind `dns` needs `publishNotReadyAddresses: true`, or a pod that is briefly not ready leaves DNS; `kubernetes` service discovery has neither gap.
+
+### Store
+
+`store` says where the ring is kept. Set exactly one kind.
+
+**`in_memory`**: one sender only. It keeps the ring on disk, in the queue's storage, so a restart knows the ring its queue was routed with.
+
+```yaml
+store:
+  in_memory: {}
+```
+
+**`kubernetes`**: any number of senders share the ring in a ConfigMap, and one of them at a time changes it, under a Lease. Both are named after the exporter: `stateful-loadbalancing` for `stateful_loadbalancing`, `stateful-loadbalancing-latency` for `stateful_loadbalancing/latency`.
+
+```yaml
+store:
+  kubernetes:
+    namespace: telemetry                   # default: the sender's own
+```
+
+Outside a cluster, the sender reads the kubeconfig file `KUBECONFIG` names.
+
+### Routing key
+
+`routing_key.default` is every signal's key; `traces`, `metrics`, `logs` or `profiles` gives that signal its own. Each name is looked up on the resource, then the scope, then the record; `trace_id`, `span.name`, `span.kind`, `log.severity`, `log.body` and `metric.name` are the record's own fields. `traces: [trace_id]` keeps each trace whole. Metrics are split per data point; a profile stays whole, and its key reads the profile's attributes. Profiles are still in development in the Collector: the pipeline needs its feature gate `service.profilesSupport`.
 
 ## On Kubernetes
 
-Several senders share the ring in a ConfigMap, and one of them at a time runs the proposer, under a Lease:
-
-```yaml
-exporters:
-  stateful_loadbalancing:
-    protocol: http
-    receivers:
-      kubernetes: {service: latency-receiver, port: 4318}   # the pods matching the service's selector
-    tls:
-      insecure: true                       # plain HTTP inside the cluster
-    store:
-      kubernetes: {}                       # a ConfigMap and a Lease named after the exporter
-    routing_key:
-      default: [service.instance.id, domain, route]
-    queue:
-      storage: file_storage
-```
-
-- `receivers.kubernetes`: service discovery from the pods the service's selector picks. The ring holds each pod's name, so a restarted pod keeps its keys; a pod is gone once its pod object is deleted or it has finished (Failed or Succeeded, as an evicted pod), and a pod being deleted leaves the ring first. `service` is a name, or `name.namespace` for another namespace than the sender's. `address` is `ip` (the default: the pod's IP, any service) or `dns` (`pod.service.namespace`, which needs a headless service). Over HTTP the scheme is `https`, or `http` with `tls: {insecure: true}`.
-- `receivers.dns`: service discovery from the addresses a name resolves to, for receivers outside Kubernetes: `dns: {hostname: receivers.example.internal, port: 4318}`. Inside Kubernetes, prefer `receivers.kubernetes`. The ring holds each address as `host:port`; one the last good lookup no longer lists is gone at once, and a failed or empty lookup keeps the last list. `interval` (5s) is how often it looks up, `timeout` (1s) how long a lookup may take. Over HTTP the scheme is as for `kubernetes`. A receiver that leaves DNS while it still runs counts as gone, so a key can have two owners for a while: take a receiver out of DNS only once it has stopped accepting. With a Kubernetes headless service, set `publishNotReadyAddresses: true`, or a pod that is briefly not ready leaves DNS; and a pod leaves DNS when its shutdown starts. `kubernetes` service discovery has neither gap. Use a name that returns all its addresses in every answer: a DNS service that returns only some of them, such as AWS Route 53's multivalue answers (at most 8), makes the receivers it leaves out look gone.
-- `receivers.dns_srv`: service discovery from a name's SRV records, each target with its own port: `dns_srv: {name: _otlp._tcp.receivers.example.internal}`. The ring holds each target's host name and port, looked up when sending, so a receiver that restarts at a new IP keeps its keys. Records that list a target with an underscore, or port 0, fail the lookup. Gone, failed lookups, `interval` and `timeout` work as for `dns`, with the same cautions.
-- `receivers.file`: service discovery from a YAML file the sender reads every `interval` (5s): `file: {path: /etc/otel/receivers.yaml}`. The file lists addresses as `static` takes them and must end with `...`, so a file read while half written is refused and the last list stays:
-
-  ```yaml
-  receivers:
-    - http://10.0.0.1:4318
-    - http://10.0.0.2:4318
-  ...
-  ```
-
-  An address taken out of the file is gone at the next read: take it out only once that receiver has stopped accepting.
-- `store.kubernetes`: the ConfigMap and the Lease are named after the exporter, `stateful-loadbalancing` for `stateful_loadbalancing`, `stateful-loadbalancing-latency` for `stateful_loadbalancing/latency`. `namespace` defaults to the sender's own.
-- Outside a cluster, the sender reads the kubeconfig file `KUBECONFIG` names.
-
-Receivers: each pod a Collector (or your own service) with `ring_guard` in front of its OTLP receiver, as above. The proposer opens each started receiver, so a receiver refuses data for a second or two after it starts.
+Receivers: each pod a Collector (or your own service) with `ring_guard` in front of its OTLP receiver, as above. The sender that changes the ring opens each receiver once it has started, so a receiver refuses data for a second or two after it starts.
 
 The senders' service account needs, in the store's namespace, ConfigMaps (get, list, watch, create, update) and Leases (get, create, update); in the receivers' namespace, Pods (get, list, watch) and Services (get). Limit the ConfigMap and Lease rights to the exporter's own name with `resourceNames` (all but `create`, which cannot be limited by name).
 
-Treat the right to change or delete that ConfigMap as the right to route data: someone who can write it can stop delivery. With Kubernetes service discovery a name written there can only be a pod name, so it cannot send data to another host; with `dns` it can only be an IP address and a port, which is still any host; with a `static` list, an address written there is used as written.
+Treat the right to change or delete that ConfigMap as the right to route data: someone who can write it can stop delivery. What a name written there can reach depends on the service discovery: with `kubernetes` only a pod; with `dns` an IP address and a port, and with `dns_srv` a host name and a port, which are still any host; with `static` and `file`, an address used as written.
 
 Never force-delete a receiver pod (`kubectl delete pod --force --grace-period=0`): its pod object goes while its process may still run, so the ring can change without fencing it and a key can have two owners for a while.
 
