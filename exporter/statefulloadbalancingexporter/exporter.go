@@ -438,8 +438,11 @@ func (e *ringExporter) send(run context.Context, l lane, shard int) {
 // sendHead sends the head of a shard's queue once. delivered says the
 // owner took it; an error says to try again later; neither says there is
 // nothing to send until parts come or the ring changes. A part that cannot
-// be read is dropped, as sending it again would fail again.
-func (e *ringExporter) sendHead(ctx context.Context, l lane, shard int) (changed <-chan struct{}, delivered bool, err error) {
+// be read is dropped, as sending it again would fail again. A send under
+// way when the exporter stops is let finish, within its own timeout, so
+// the owner does not get it twice after a restart.
+func (e *ringExporter) sendHead(run context.Context, l lane, shard int) (changed <-chan struct{}, delivered bool, err error) {
+	ctx := context.WithoutCancel(run)
 	e.filing.RLock()
 	defer e.filing.RUnlock()
 	e.ringLock.RLock()

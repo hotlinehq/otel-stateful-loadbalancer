@@ -320,7 +320,7 @@ func defaultConfig() component.Config {
 		Timeout:          5 * time.Second,
 		Compression:      configcompression.TypeGzip,
 		Shards:           64,
-		Queue:            QueueConfig{ShardSizeMiB: 64},
+		Queue:            QueueConfig{ShardSizeMiB: 128},
 	}
 }
 

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter"
+	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter/internal/shardqueue"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/receiver"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
 	"go.opentelemetry.io/collector/component"
@@ -87,9 +88,9 @@ var _ = Describe("The exporter", func() {
 					Eventually(sut.Refusals).Should(BeNumerically(">", 0))
 					sut.RestartWith(0, 1)
 					sut.Accept(0)
-					// The Collector's queue keeps the whole batch, not the failed
-					// part, so after a restart some records come twice.
-					Eventually(sut.Delivered).Should(ContainElements(letters()))
+					// Only the refused parts stay queued, and a send under way
+					// finishes before the sender stops, so none comes twice.
+					Eventually(sut.Delivered).Should(ConsistOf(letters()))
 					Expect(sut.WrongOwners()).To(BeEmpty())
 					Expect(sut.Versions()).To(ConsistOf(ring.Version(1)))
 				})
@@ -119,6 +120,88 @@ var _ = Describe("The exporter", func() {
 			})
 		}
 	}
+
+	Context("with a queue per shard (decision 32)", func() {
+		BeforeEach(func() { sut = forExporter("traces", "route") })
+
+		It("keeps sending the shards of a healthy receiver while another receiver is down", func() {
+			sut.Refuse(0)
+			sut.Send(letters()...)
+			Eventually(sut.DeliveredTo).WithArguments(1).Should(ConsistOf(sut.OwnedBy(1, letters()...)))
+			Expect(sut.DeliveredTo(0)).To(BeEmpty())
+		})
+
+		It("refuses a batch that would overfill a shard's queue with an error the client retries, and other shards keep taking data", func() {
+			sut.RestartWithShardLimit(1)
+			sut.Refuse(sut.OwnerOf("a"))
+			Expect(sut.TrySendLarge("a")).To(Succeed())
+			err := sut.TrySendLarge("a")
+			Expect(err).To(HaveOccurred())
+			Expect(consumererror.IsPermanent(err)).To(BeFalse())
+			Expect(sut.TrySendLarge(sut.ValueInAnotherShardThan("a"))).To(Succeed())
+		})
+
+		It("sends each key's records in the order they were queued", func() {
+			sut.Refuse(sut.OwnerOf("a"))
+			sut.SendOneByOne("a", "a-1", "a-2", "a-3", "a-4")
+			sut.Accept(sut.OwnerOf("a"))
+			Eventually(sut.Delivered).Should(Equal([]string{"a-1", "a-2", "a-3", "a-4"}))
+		})
+
+		It("refiles queued parts when the shard count changes, and sends them by the new count with the new version only", func() {
+			sut.Refuse(0)
+			sut.Send(letters()...)
+			Eventually(sut.Refusals).Should(BeNumerically(">", 0))
+			sut.RestartWithShards(8)
+			sut.Accept(0)
+			Eventually(sut.Delivered).Should(ConsistOf(letters()))
+			Expect(sut.WrongOwners()).To(BeEmpty())
+			Expect(sut.RingInUse()).To(Equal(ring.Version(2)))
+		})
+
+		It("sends the data that came before the first ring once the ring is written", func() {
+			sut = forExporterOnBrokenDisk()
+			sut.SendAs("traces", letters()...)
+			Consistently(sut.Delivered, "300ms").Should(BeEmpty())
+			sut.RepairDisk()
+			Eventually(sut.Delivered).WithTimeout(ringChange).Should(ConsistOf(letters()))
+		})
+
+		It("drops a queued part it cannot read, as sending it again would fail again, and sends the parts behind it", func() {
+			sut = forExporterWithQueued(queuedOnDisk{filedBy: 64, items: [][]byte{[]byte("not otlp"), []byte("not otlp")}, firstInUnknownFormat: true})
+			sut.Send(letters()...)
+			Eventually(sut.Delivered).Should(ConsistOf(letters()))
+			Expect(sut.Logged()).To(ContainElements("dropped a queued part that cannot be read", "dropped a queued part that cannot be read"))
+		})
+
+		It("drops a queued part it cannot read while refiling it by a new shard count, and refiles the rest", func() {
+			sut = forExporterWithQueued(queuedOnDisk{filedBy: 8, items: [][]byte{[]byte("not otlp"), tracesLabelled("q")}})
+			Eventually(sut.Delivered).Should(ConsistOf("q"))
+			Expect(sut.Logged()).To(ContainElement("dropped queued parts that cannot be read"))
+		})
+
+		It("sends nothing by a new shard count while the disk refuses the refile, and refiles once it takes writes again", func() {
+			sut = forExporterWithQueued(queuedOnDisk{filedBy: 8, items: [][]byte{tracesLabelled("q")}, refuseWrites: true})
+			Eventually(sut.Logged).Should(ContainElement("the queues cannot be refiled by the new shard count; nothing is sent until they are"))
+			Expect(sut.Delivered()).To(BeEmpty())
+			sut.RepairDisk()
+			Eventually(sut.Delivered).WithTimeout(ringChange).Should(ConsistOf("q"))
+		})
+
+		It("stops at once while the disk refuses the refile", func() {
+			sut = forExporterWithQueued(queuedOnDisk{filedBy: 8, items: [][]byte{tracesLabelled("q")}, refuseWrites: true})
+			Eventually(sut.Logged).Should(ContainElement("the queues cannot be refiled by the new shard count; nothing is sent until they are"))
+			sut.ShutDown("traces")
+		})
+
+		It("takes a ring an older build kept, with no shard count, as no ring, and writes the same receivers again with its count", func() {
+			sut.RestartAfterAnOlderBuild()
+			sut.Send(letters()...)
+			Eventually(sut.Delivered).Should(ConsistOf(letters()))
+			Expect(sut.WrongOwners()).To(BeEmpty())
+			Expect(sut.Versions()).To(ConsistOf(ring.Version(2)))
+		})
+	})
 
 	Context("over grpc", func() {
 		It("refuses to start when a receiver address is not host and port", func() {
@@ -374,6 +457,12 @@ var _ = Describe("The exporter", func() {
 			Eventually(sut.MetricShapes).Should(ConsistOf("sum cumulative"))
 		})
 
+		It("keeps the data points of one metric that fall in one shard in one copy of the metric", func() {
+			sut.SendOneMetric("a", "a-1", "a-2")
+			Eventually(sut.Delivered).Should(ConsistOf("a-1", "a-2"))
+			Expect(sut.MetricCopies()).To(Equal(1))
+		})
+
 		It("sends nothing for a metric with no type, which has no data points", func() {
 			sut.SendMetricWithoutType()
 			Consistently(sut.Requests, "300ms").Should(BeZero())
@@ -411,6 +500,8 @@ var _ = Describe("The exporter", func() {
 		It("refuses to start when the storage cannot be opened or read", func() {
 			Expect(startOn(map[component.ID]component.Component{storageID(): brokenStorage{failOn: "open"}})).To(MatchError(errBrokenStorage))
 			Expect(startOn(map[component.ID]component.Component{storageID(): brokenStorage{failOn: "read"}})).To(MatchError(errBrokenStorage))
+			Expect(startOn(map[component.ID]component.Component{storageID(): brokenStorage{failOn: "open ring"}})).To(MatchError(errBrokenStorage))
+			Expect(startOn(map[component.ID]component.Component{storageID(): brokenStorage{failOn: "read state"}})).To(MatchError(errBrokenStorage))
 		})
 
 		It("refuses to start when the ring kept on disk cannot be read, rather than guess one", func() {
@@ -485,13 +576,19 @@ type exporterSUT struct {
 	last ring.Version
 	// changeWaits says a start's ring change cannot finish.
 	changeWaits bool
+	// shards and shardLimit change the config's shard count and shard
+	// queue limit when not 0.
+	shards, shardLimit int
 
 	lock      sync.Mutex
 	rings     map[ring.Version][]string
+	shardsOf  map[ring.Version]int
 	delivered []delivery
 	shapes    []string
-	refusals  int
-	encodings map[string]bool
+	// metricCopies counts the metrics the receivers got.
+	metricCopies int
+	refusals     int
+	encodings    map[string]bool
 	// split and foreign are the profiles checks: see SplitProfiles and
 	// ForeignTableEntries.
 	split     []string
@@ -580,6 +677,51 @@ func forExporterOnBrokenDisk() *exporterSUT {
 	return forExportersOn(storage, 0, "http", []string{"traces", "metrics", "logs", "profiles"}, nil, []string{"route"})
 }
 
+// queuedOnDisk is a traces queue a crash or an older build left on disk.
+type queuedOnDisk struct {
+	// filedBy is the shard count the items are filed by.
+	filedBy int
+	// items are queued in shard 0, oldest first, as OTLP bytes.
+	items [][]byte
+	// firstInUnknownFormat writes the first item in a format no build wrote.
+	firstInUnknownFormat bool
+	// refuseWrites makes the queues' disk refuse writes until RepairDisk.
+	refuseWrites bool
+}
+
+// forExporterWithQueued runs a traces exporter over http with receivers
+// 0 and 1, whose disk already holds queued.
+func forExporterWithQueued(queued queuedOnDisk) *exporterSUT {
+	ctx := context.Background()
+	storage := newMemoryStorage()
+	disk, err := storage.GetClient(ctx, component.KindExporter, component.NewID(statefulloadbalancingexporter.NewFactory().Type()), "queue")
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	queues, err := shardqueue.Open(ctx, disk, "traces", 1<<20)
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	for _, data := range queued.items {
+		Expect(queues.Add(ctx, queued.filedBy, map[int]shardqueue.Item{0: {Data: data}})).WithOffset(1).To(Succeed())
+	}
+	client := disk.(*memoryClient)
+	if queued.firstInUnknownFormat {
+		Expect(client.Set(ctx, "traces/0/0", []byte{0xff})).WithOffset(1).To(Succeed())
+	}
+	client.failBatches = queued.refuseWrites
+	s := forExportersOn(storage, 0, "http", []string{"traces"}, nil, []string{"route"})
+	s.expect("q", "route=q|")
+	return s
+}
+
+// tracesLabelled is one span with route and label value, as OTLP bytes.
+func tracesLabelled(value string) []byte {
+	traces := ptrace.NewTraces()
+	span := traces.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+	span.Attributes().PutStr("route", value)
+	span.Attributes().PutStr("label", value)
+	data, err := (&ptrace.ProtoMarshaler{}).MarshalTraces(traces)
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	return data
+}
+
 func forExporters(protocol string, signals []string, tune func(*statefulloadbalancingexporter.Config), routingKey []string) *exporterSUT {
 	return forExportersOn(newMemoryStorage(), 0, protocol, signals, tune, routingKey)
 }
@@ -588,7 +730,7 @@ func forExportersOn(storage *memoryStorage, last ring.Version, protocol string, 
 	s := &exporterSUT{
 		storage: storage, last: last,
 		protocol: protocol, signals: signals, routingKey: routingKey, tune: tune,
-		rings: map[ring.Version][]string{}, encodings: map[string]bool{}, keys: map[string][]byte{},
+		rings: map[ring.Version][]string{}, shardsOf: map[ring.Version]int{}, encodings: map[string]bool{}, keys: map[string][]byte{},
 	}
 	s.logCore, s.logs = observer.New(zap.InfoLevel)
 	headers := validConfig(statefulloadbalancingexporter.NewFactory())
@@ -632,11 +774,18 @@ func (s *exporterSUT) startOnFactory(receivers ...int) {
 	if s.tune != nil {
 		s.tune(config)
 	}
+	if s.shards != 0 {
+		config.Shards = s.shards
+	}
+	if s.shardLimit != 0 {
+		config.Queue.ShardSizeMiB = s.shardLimit
+	}
 	s.lock.Lock()
 	s.config = config
-	if !sameMembers(config.Receivers.Static, s.rings[s.last]) {
+	if !sameMembers(config.Receivers.Static, s.rings[s.last]) || config.Shards != s.shardsOf[s.last] {
 		s.last++
 		s.rings[s.last] = config.Receivers.Static
+		s.shardsOf[s.last] = config.Shards
 	}
 	s.lock.Unlock()
 	// One name in the config across restarts, as a Collector's YAML keeps
@@ -692,6 +841,116 @@ func (s *exporterSUT) RestartWith(receivers ...int) {
 func (s *exporterSUT) RestartWithStuckChange(receivers ...int) {
 	s.changeWaits = true
 	s.RestartWith(receivers...)
+}
+
+// RestartAfterAnOlderBuild restarts with the same receivers on a disk
+// whose ring an older build wrote: one with no shard count.
+func (s *exporterSUT) RestartAfterAnOlderBuild() {
+	s.shutDownAll()
+	s.storage.rewriteRing(func(state map[string]any) { delete(state, "shards") })
+	s.lock.Lock()
+	s.shardsOf[s.last] = 0
+	s.lock.Unlock()
+	s.start(0, 1)
+}
+
+// RestartWithShards restarts with the same receivers and another shard
+// count, which the proposer writes as a ring change.
+func (s *exporterSUT) RestartWithShards(shards int) {
+	s.shards = shards
+	s.RestartWith(0, 1)
+}
+
+// RestartWithShardLimit restarts with each shard's queue limited to mib.
+func (s *exporterSUT) RestartWithShardLimit(mib int) {
+	s.shardLimit = mib
+	s.RestartWith(0, 1)
+}
+
+// RepairDisk makes the storage take writes again.
+func (s *exporterSUT) RepairDisk() { s.storage.repair() }
+
+// OwnerOf is the receiver that owns the shard of a route value in the ring
+// in use.
+func (s *exporterSUT) OwnerOf(value string) int {
+	owner := s.ownerAddress(value)
+	for i, r := range s.receivers {
+		if r.address == owner {
+			return i
+		}
+	}
+	Fail("no receiver owns " + value)
+	return -1
+}
+
+func (s *exporterSUT) ownerAddress(value string) string {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	owners, err := ring.New(s.rings[s.last])
+	Expect(err).WithOffset(2).NotTo(HaveOccurred())
+	return owners.ShardOwner(ring.Shard([]byte(s.routingKey[0]+"="+value+"|"), s.shardsOf[s.last]))
+}
+
+// OwnedBy lists the values whose shard receiver i owns.
+func (s *exporterSUT) OwnedBy(i int, values ...string) []string {
+	var owned []string
+	for _, value := range values {
+		if s.ownerAddress(value) == s.receivers[i].address {
+			owned = append(owned, value)
+		}
+	}
+	return owned
+}
+
+// ValueInAnotherShardThan gives a letter whose shard differs from value's.
+func (s *exporterSUT) ValueInAnotherShardThan(value string) string {
+	shard := func(v string) int {
+		return ring.Shard([]byte(s.routingKey[0]+"="+v+"|"), s.config.Shards)
+	}
+	for _, other := range letters() {
+		if shard(other) != shard(value) {
+			return other
+		}
+	}
+	Fail("every letter is in one shard")
+	return ""
+}
+
+// DeliveredTo lists the labels receiver i got.
+func (s *exporterSUT) DeliveredTo(i int) []string {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	var labels []string
+	for _, d := range s.delivered {
+		if d.receiver == s.receivers[i].address {
+			labels = append(labels, d.label)
+		}
+	}
+	return labels
+}
+
+// TrySendLarge sends one span of about 700 KiB keyed by value.
+func (s *exporterSUT) TrySendLarge(value string) error {
+	s.expect(value, s.routingKey[0]+"="+value+"|")
+	traces := ptrace.NewTraces()
+	span := traces.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+	span.Attributes().PutStr(s.routingKey[0], value)
+	span.Attributes().PutStr("label", value)
+	span.Attributes().PutStr("padding", strings.Repeat("x", 700<<10))
+	return s.running["traces"].(exporter.Traces).ConsumeTraces(context.Background(), traces)
+}
+
+// SendOneByOne sends one span per label, each in its own batch, all keyed
+// by value.
+func (s *exporterSUT) SendOneByOne(value string, labels ...string) {
+	for _, label := range labels {
+		s.expect(label, s.routingKey[0]+"="+value+"|")
+		traces := ptrace.NewTraces()
+		span := traces.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+		span.Attributes().PutStr(s.routingKey[0], value)
+		span.Attributes().PutStr("label", label)
+		s.sendTraces(traces)
+	}
 }
 
 // ShutDown stops the exporter of one pipeline.
@@ -948,6 +1207,20 @@ func (s *exporterSUT) SendSumWithoutPoints() {
 	sum := metrics.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
 	sum.SetName("idle")
 	sum.SetEmptySum().SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+	s.sendMetrics(metrics)
+}
+
+// SendOneMetric sends one gauge with a data point per label, each routed
+// by value.
+func (s *exporterSUT) SendOneMetric(value string, labels ...string) {
+	metrics := pmetric.NewMetrics()
+	points := metrics.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty().SetEmptyGauge().DataPoints()
+	for _, label := range labels {
+		s.expect(label, s.routingKey[0]+"="+value+"|")
+		point := points.AppendEmpty()
+		point.Attributes().PutStr(s.routingKey[0], value)
+		point.Attributes().PutStr("label", label)
+	}
 	s.sendMetrics(metrics)
 }
 
@@ -1326,7 +1599,7 @@ func (s *exporterSUT) WrongOwners() []string {
 		}
 		owners, err := ring.New(receivers)
 		Expect(err).NotTo(HaveOccurred())
-		if owners.ShardOwner(ring.Shard(key, s.config.Shards)) != d.receiver {
+		if owners.ShardOwner(ring.Shard(key, s.shardsOf[d.version])) != d.receiver {
 			wrong = append(wrong, d.label)
 		}
 	}
@@ -1372,6 +1645,12 @@ func (s *exporterSUT) MetricShapes() []string {
 		}
 	}
 	return shapes
+}
+
+func (s *exporterSUT) MetricCopies() int {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	return s.metricCopies
 }
 
 func (s *exporterSUT) Refusals() int {
@@ -1676,6 +1955,7 @@ func (s *exporterSUT) labels(path string, body []byte) []string {
 			for _, scope := range resource.ScopeMetrics().All() {
 				for _, metric := range scope.Metrics().All() {
 					s.shapes = append(s.shapes, shapeOf(metric, add))
+					s.metricCopies++
 				}
 			}
 		}
@@ -1792,23 +2072,28 @@ func (notAStorage) Start(context.Context, component.Host) error { return nil }
 func (notAStorage) Shutdown(context.Context) error              { return nil }
 
 // brokenStorage fails to open, read or write, as failOn says, or reads
-// value for every key.
+// value for every key. "open ring" fails to open the client named ring
+// alone, "read state" fails to read the key state alone.
 type brokenStorage struct {
 	notAStorage
 	failOn string
 	value  string
 }
 
-func (b brokenStorage) GetClient(context.Context, component.Kind, component.ID, string) (storage.Client, error) {
-	if b.failOn == "open" {
+func (b brokenStorage) GetClient(_ context.Context, _ component.Kind, _ component.ID, name string) (storage.Client, error) {
+	if b.failOn == "open" || b.failOn == "open "+name {
 		return nil, errBrokenStorage
 	}
 	return b, nil
 }
 
-func (b brokenStorage) Get(context.Context, string) ([]byte, error) {
-	if b.failOn == "read" {
+func (b brokenStorage) Get(_ context.Context, key string) ([]byte, error) {
+	if b.failOn == "read" || b.failOn == "read "+key {
 		return nil, errBrokenStorage
+	}
+	if b.value == "" {
+		// Nothing written, as a new disk.
+		return nil, nil
 	}
 	return []byte(b.value), nil
 }
@@ -1846,6 +2131,35 @@ func (m *memoryStorage) set(key, value string) {
 	m.seed[key] = []byte(value)
 }
 
+// repair makes every client take writes again.
+func (m *memoryStorage) repair() {
+	m.lock.Lock()
+	defer m.lock.Unlock()
+	m.failWrites = false
+	for _, client := range m.clients {
+		client.lock.Lock()
+		client.failWrites = false
+		client.failBatches = false
+		client.lock.Unlock()
+	}
+}
+
+// rewriteRing changes the state the exporter's ring client keeps.
+func (m *memoryStorage) rewriteRing(change func(state map[string]any)) {
+	m.lock.Lock()
+	defer m.lock.Unlock()
+	for name, client := range m.clients {
+		if strings.HasSuffix(name, "/ring") {
+			var state map[string]any
+			Expect(json.Unmarshal(client.values["state"], &state)).WithOffset(2).To(Succeed())
+			change(state)
+			value, err := json.Marshal(state)
+			Expect(err).WithOffset(2).NotTo(HaveOccurred())
+			client.values["state"] = value
+		}
+	}
+}
+
 // ring is the state the exporter's ring client keeps.
 func (m *memoryStorage) ring() []byte {
 	m.lock.Lock()
@@ -1879,6 +2193,9 @@ type memoryClient struct {
 	values     map[string][]byte
 	closes     int
 	failWrites bool
+	// failBatches makes every batch fail, as the shard queues write in
+	// batches.
+	failBatches bool
 }
 
 func (m *memoryStorage) closedMoreThanOnce() []string {
@@ -1921,6 +2238,9 @@ func (m *memoryClient) Delete(_ context.Context, key string) error {
 func (m *memoryClient) Batch(_ context.Context, operations ...*storage.Operation) error {
 	m.lock.Lock()
 	defer m.lock.Unlock()
+	if m.failBatches {
+		return errBrokenStorage
+	}
 	for _, operation := range operations {
 		switch operation.Type {
 		case storage.Get:

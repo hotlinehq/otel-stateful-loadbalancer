@@ -2,6 +2,7 @@ package statefulloadbalancingexporter
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter/internal/shardqueue"
@@ -86,7 +87,8 @@ func (l *signalLane[T]) split(data []byte, shards int) (map[int]shardqueue.Item,
 func (l *signalLane[T]) deliver(ctx context.Context, data []byte, owner string, version ring.Version) error {
 	part, err := l.unmarshal(data)
 	if err != nil {
-		return err
+		// Sending it again would fail again: the sender drops it.
+		return fmt.Errorf("%w: %w", shardqueue.ErrUnreadable, err)
 	}
 	return l.send(ctx, owner, version, part)
 }

@@ -128,7 +128,7 @@ func forExporterFoundBy(protocol string, stored []string, discover func(*exporte
 	}
 	s := &exporterSUT{
 		storage: storage, protocol: protocol, signals: []string{"traces"}, routingKey: []string{"route"},
-		rings: map[ring.Version][]string{}, encodings: map[string]bool{}, keys: map[string][]byte{},
+		rings: map[ring.Version][]string{}, shardsOf: map[ring.Version]int{}, encodings: map[string]bool{}, keys: map[string][]byte{},
 		versionHeader: receiver.DefaultVersionHeader, tokenHeader: receiver.DefaultStartTokenHeader,
 		// The SUT's own check of the ring is for static receivers.
 		changeWaits: true,
