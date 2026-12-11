@@ -95,7 +95,7 @@ _Avoid_: down, dead, unhealthy, removed
 ## Store
 
 **Store**:
-The one agreed place for the ring versions and their lists of receivers. Only the proposer writes it, senders read it, receivers never touch it. In Kubernetes: a ConfigMap and Leases.
+The one agreed place for the ring versions and their lists of receivers. Only the proposer writes it, senders read it, receivers never touch it. In Kubernetes: a ConfigMap and Leases. In Redis: a hash, a key that expires and a channel.
 _Avoid_: database, registry, config
 
 **Service discovery**:
@@ -107,8 +107,12 @@ The store kept inside one sender, `store.in_memory`, for a single sender only. I
 _Avoid_: none, local store
 
 **Adapter**:
-The piece that talks to one kind of store (in memory, Kubernetes first). Each part that uses a store declares the few store calls it needs; every adapter keeps the promises tested in `store/storetest`.
+The piece that talks to one kind of store (in memory, Kubernetes, Redis). Each part that uses a store declares the few store calls it needs; every adapter keeps the promises tested in `store/storetest`.
 _Avoid_: backend, driver, provider, plugin
+
+**Append-only file**:
+Redis's log of every write, kept on disk, turned on with `appendonly yes`. The Redis store counts a write only once Redis confirms it is in that file, so a restart keeps it.
+_Avoid_: AOF (spell it out), persistence
 
 **Compare-and-swap**:
 A write that happens only if the store still holds what the writer read; otherwise it fails and the writer reads again. Here "what it read" is the pair of versions, Current and Next.
