@@ -88,34 +88,40 @@ EXTENDS Naturals, FiniteSets, TLC
 \*                                 that the versions it read are still there
 \*   Proposers  = the pods that may act as proposer, as a set of names. One is
 \*                enough for most checks; two show what compare-and-swap is for.
-CONSTANTS Mode, MaxCrashes, Break, Proposers
+\*   ta, tb, a, b = the names of the two senders and their two calls, given
+\*                as plain names (ta = ta) so the checker may swap them (see
+\*                ProposerAndSenderSymmetry).
+CONSTANTS Mode, MaxCrashes, Break, Proposers, ta, tb, a, b
 
 (*****************************************************************************)
 (* THE TINY WORLD                                                            *)
 (*****************************************************************************)
 
-T1 == {"ta", "tb"}                       \* two senders
-T2 == {"c1", "c2", "c3"}                 \* three receivers
+T1 == {ta, tb}                           \* two senders
+T2 == {"c1", "c3"}                       \* two receivers
 
 \* Two calls, both on route r1, the route that moves. (A call on a route
 \* that never moves can never have two writers; it only made the model
 \* hours longer.)
-Calls == {"a", "b"}
-RouteOf == [a |-> "r1", b |-> "r1"]
+Calls == {a, b}
+RouteOf == [c \in Calls |-> "r1"]
 
 \* Which sender received each call from a client. Calls a and b are on
 \* different senders on purpose: the dangerous case is two senders that
 \* disagree about the ring for the same route.
-Home == [a |-> "ta", b |-> "tb"]
+Home == (a :> ta) @@ (b :> tb)
 
 \* The ring goes through three versions: 1, then 2, then 3.
 MaxVer == 3
 
 \* Which receivers are in the ring at each version.
-\*   version 1: c1 and c2
-\*   version 2: c1, c2 and c3   (scale up)
-\*   version 3: c1 and c2       (scale down again)
-Members == <<{"c1", "c2"}, {"c1", "c2", "c3"}, {"c1", "c2"}>>
+\*   version 1: c1
+\*   version 2: c1 and c3   (scale up)
+\*   version 3: c1          (scale down again)
+\* A receiver that owns no route can never be one of two writers, so the
+\* model has none: a third receiver that only took fence calls and crashed
+\* made the checks several times longer.
+Members == <<{"c1"}, {"c1", "c3"}, {"c1"}>>
 
 \* Who owns each route at each version. This stands in for the hash ring.
 \* Route r1 moves from c1 to c3 and back to c1.
@@ -150,7 +156,6 @@ VARIABLES
             \* the store. It may be out of date: another proposer may have
             \* written since.
   tok,       \* tok[q][p]: the start token proposer q last got from receiver p
-  tokRead,   \* tokRead[q][p]: proposer q read the store after it got tok[q][p]
 
   \* --- the network ---
   msgs,      \* requests sent and not yet handled by a receiver
@@ -169,7 +174,7 @@ VARIABLES
 \* All variables in one list, for the lines that say "nothing else changes".
 vars == <<current, next, acks, voted, up, floor, view, queue, msgs, replies,
           saved, accVer, accPod, twoWriters, crashes, seen, fmsgs,
-          closed, inc, tok, tokRead>>
+          closed, inc, tok>>
 
 Routes == {"r1"}
 
@@ -191,7 +196,6 @@ Init ==
   /\ fmsgs = {}
   /\ closed = [p \in T2 |-> FALSE] /\ inc = [p \in T2 |-> 0]
   /\ tok = [q \in Proposers |-> [p \in T2 |-> 0]]
-  /\ tokRead = [q \in Proposers |-> [p \in T2 |-> TRUE]]
   /\ up = [p \in T2 |-> TRUE]                             \* all receivers run
   /\ floor = [p \in T2 |-> 1]                             \* and accept version 1 and up
   /\ view = [t \in T1 |-> 1]                              \* all senders use ring 1
@@ -227,7 +231,7 @@ Send(t, c) ==
      IN /\ m \notin msgs
         /\ msgs' = msgs \cup {m}
   /\ UNCHANGED <<current, next, acks, voted, up, floor, view, queue, replies,
-                 saved, accVer, accPod, twoWriters, crashes, seen, fmsgs, closed, inc, tok, tokRead>>
+                 saved, accVer, accPod, twoWriters, crashes, seen, fmsgs, closed, inc, tok>>
 
 \* Sender t reads the store and takes the committed ring.
 \* WHEN: its view is older than the committed version.
@@ -238,7 +242,7 @@ Switch(t) ==
   /\ view' = [view EXCEPT ![t] = current]
   /\ voted' = voted \ {t}
   /\ UNCHANGED <<current, next, acks, up, floor, queue, msgs, replies, saved,
-                 accVer, accPod, twoWriters, crashes, seen, fmsgs, closed, inc, tok, tokRead>>
+                 accVer, accPod, twoWriters, crashes, seen, fmsgs, closed, inc, tok>>
 
 \* A "200 OK" reply reaches its sender.
 \* WHAT: the reply is used up and the call leaves the sender's disk.
@@ -248,14 +252,14 @@ GotReply(rep) ==
   /\ replies' = replies \ {rep}
   /\ queue' = [queue EXCEPT ![rep.t] = @ \ {rep.c}]
   /\ UNCHANGED <<current, next, acks, voted, up, floor, view, msgs, saved,
-                 accVer, accPod, twoWriters, crashes, seen, fmsgs, closed, inc, tok, tokRead>>
+                 accVer, accPod, twoWriters, crashes, seen, fmsgs, closed, inc, tok>>
 
 \* Only in mode "vote" (the failed draft): sender t pauses and writes its vote.
 Vote(t) ==
   /\ Mode = "vote" /\ next # 0 /\ t \notin voted
   /\ voted' = voted \cup {t}
   /\ UNCHANGED <<current, next, acks, up, floor, view, queue, msgs, replies,
-                 saved, accVer, accPod, twoWriters, crashes, seen, fmsgs, closed, inc, tok, tokRead>>
+                 saved, accVer, accPod, twoWriters, crashes, seen, fmsgs, closed, inc, tok>>
 
 (* ----------------------------- receivers -------------------------------- *)
 
@@ -285,7 +289,7 @@ Handle(m) ==
              THEN /\ accVer' = [accVer EXCEPT ![r] = m.v]
                   /\ accPod' = [accPod EXCEPT ![r] = m.d]
              ELSE UNCHANGED <<accVer, accPod>>
-  /\ UNCHANGED <<current, next, acks, voted, up, view, queue, crashes, seen, fmsgs, closed, inc, tok, tokRead>>
+  /\ UNCHANGED <<current, next, acks, voted, up, view, queue, crashes, seen, fmsgs, closed, inc, tok>>
 
 \* Only in mode "fence": receiver p handles a fence call fm from a proposer.
 \* A fence call is an empty request with the version header. The receiver
@@ -316,8 +320,7 @@ HandleFence(fm) ==
                        ELSE closed
           /\ acks' = [acks EXCEPT ![fm.q][fm.d] = Max(@, fm.v)]
   /\ UNCHANGED <<current, next, voted, up, view, queue, msgs, replies,
-                 saved, accVer, accPod, twoWriters, crashes, seen, inc, tok,
-                 tokRead>>
+                 saved, accVer, accPod, twoWriters, crashes, seen, inc, tok>>
 
 \* Receiver p crashes. It may happen at any moment, up to MaxCrashes times.
 \* What it saved stays saved. Requests on the wire to it simply wait.
@@ -326,7 +329,7 @@ Crash(p) ==
   /\ up' = [up EXCEPT ![p] = FALSE]
   /\ crashes' = crashes + 1
   /\ UNCHANGED <<current, next, acks, voted, floor, view, queue, msgs, replies,
-                 saved, accVer, accPod, twoWriters, seen, fmsgs, closed, inc, tok, tokRead>>
+                 saved, accVer, accPod, twoWriters, seen, fmsgs, closed, inc, tok>>
 
 \* Receiver p starts again. It reads nothing; its memory is gone.
 \* Mode "fence": floor 0, closed, with a new start token. It refuses every
@@ -343,8 +346,7 @@ Restart(p) ==
                   Mode = "fence" /\ Break \notin {"diskFloor", "blindRestart"}]
   /\ inc' = [inc EXCEPT ![p] = @ + 1]
   /\ UNCHANGED <<current, next, acks, voted, view, queue, msgs, replies, saved,
-                 accVer, accPod, twoWriters, crashes, seen, fmsgs, tok,
-                 tokRead>>
+                 accVer, accPod, twoWriters, crashes, seen, fmsgs, tok>>
 
 (* ------------------------------ proposer -------------------------------- *)
 
@@ -359,9 +361,8 @@ CanWrite(q) == Break = "blindWrite" \/ <<current, next>> = seen[q]
 \* Proposer q reads the store again.
 \* WHEN: what it saw is out of date.
 ReadStore(q) ==
-  /\ seen[q] # <<current, next>> \/ \E p \in T2 : ~tokRead[q][p]
+  /\ seen[q] # <<current, next>>
   /\ seen' = [seen EXCEPT ![q] = <<current, next>>]
-  /\ tokRead' = [tokRead EXCEPT ![q] = [p \in T2 |-> TRUE]]
   /\ UNCHANGED <<current, next, acks, voted, up, floor, view, queue, msgs,
                  replies, saved, accVer, accPod, twoWriters, crashes, fmsgs,
                  closed, inc, tok>>
@@ -381,31 +382,35 @@ FenceCall(q, p) ==
      IN /\ fm \notin fmsgs
         /\ fmsgs' = fmsgs \cup {fm}
   /\ UNCHANGED <<current, next, acks, voted, up, floor, view, queue, msgs,
-                 replies, saved, accVer, accPod, twoWriters, crashes, seen, closed, inc, tok, tokRead>>
+                 replies, saved, accVer, accPod, twoWriters, crashes, seen, closed, inc, tok>>
 
 \* Proposer q asks a started receiver p for its start token.
 \* WHEN: p runs, is closed ("not ready"), and q does not have its token yet.
 \* In the code: a closed receiver names its token in a reply header of every
-\* answer, such as the 200 to a fence call without a token. The proposer must read the store again afterwards.
+\* answer, such as the 200 to a fence call without a token. The proposer must
+\* read the store after it got the token, so that the version it opens with
+\* is no older than the start. In the model the read is part of this step: a
+\* later read is the same as this one followed by ReadStore when the store
+\* changed. (A separate step made the two-proposer check a fifth longer.)
 GetToken(q, p) ==
   /\ Mode = "fence" /\ up[p] /\ closed[p] /\ tok[q][p] # inc[p]
   /\ tok' = [tok EXCEPT ![q][p] = inc[p]]
-  /\ tokRead' = [tokRead EXCEPT ![q][p] = FALSE]
+  /\ seen' = [seen EXCEPT ![q] = <<current, next>>]
   /\ UNCHANGED <<current, next, acks, voted, up, floor, view, queue, msgs,
-                 replies, saved, accVer, accPod, twoWriters, crashes, seen,
+                 replies, saved, accVer, accPod, twoWriters, crashes,
                  fmsgs, closed, inc>>
 
 \* Proposer q opens receiver p: a fence call with the version it read and
 \* p's start token.
-\* WHEN: q read the store after it got the token.
+\* WHEN: q has a token for p (and read the store when it got it).
 OpenCall(q, p) ==
-  /\ Mode = "fence" /\ tok[q][p] # 0 /\ tokRead[q][p]
+  /\ Mode = "fence" /\ tok[q][p] # 0
   /\ LET fm == [q |-> q, d |-> p, v |-> FenceVersion(q), t |-> tok[q][p]]
      IN /\ fm \notin fmsgs
         /\ fmsgs' = fmsgs \cup {fm}
   /\ UNCHANGED <<current, next, acks, voted, up, floor, view, queue, msgs,
                  replies, saved, accVer, accPod, twoWriters, crashes, seen,
-                 closed, inc, tok, tokRead>>
+                 closed, inc, tok>>
 
 \* Proposer q starts a ring change.
 \* WHEN: in what it read, no change is pending and the last version is not
@@ -418,7 +423,7 @@ Propose(q) ==
   /\ current' = seen[q][1] /\ next' = seen[q][1] + 1
   /\ seen' = [seen EXCEPT ![q] = <<seen[q][1], seen[q][1] + 1>>]
   /\ UNCHANGED <<acks, voted, up, floor, view, queue, msgs, replies,
-                 saved, accVer, accPod, twoWriters, crashes, fmsgs, closed, inc, tok, tokRead>>
+                 saved, accVer, accPod, twoWriters, crashes, fmsgs, closed, inc, tok>>
 
 \* Proposer q commits the pending change it read.
 \* WHEN, mode "fence": every receiver of the ring it read as committed has
@@ -438,7 +443,7 @@ Commit(q) ==
   /\ current' = seen[q][2] /\ next' = 0
   /\ seen' = [seen EXCEPT ![q] = <<seen[q][2], 0>>]
   /\ UNCHANGED <<acks, voted, up, floor, view, queue, msgs, replies, saved,
-                 accVer, accPod, twoWriters, crashes, fmsgs, closed, inc, tok, tokRead>>
+                 accVer, accPod, twoWriters, crashes, fmsgs, closed, inc, tok>>
 
 (* ------------------- every step the world can take ---------------------- *)
 
@@ -495,10 +500,13 @@ OneMessageInFlight == Cardinality(msgs) + Cardinality(replies)
 SmallNetTwoFenceCalls == Cardinality(msgs) <= 1 /\ Cardinality(fmsgs) <= 2
 
 \* The proposers are interchangeable: nothing in the model tells pa from pb.
-\* "SYMMETRY ProposerSymmetry" in a config with two proposers lets the
-\* checker visit only one of each pair of mirror-image states, which halves
-\* the work. Safety checks only: with "in the end" rules it can miss a failure.
-ProposerSymmetry == Permutations(Proposers)
+\* The two senders are too, each with its own call: swapping ta with tb and
+\* a with b at once changes nothing. Swapping lets the checker visit only one
+\* of each group of mirror-image states, a quarter of the work with two
+\* proposers. Safety checks only: with "in the end" rules it can miss a failure.
+SenderSwap == {[x \in {ta, tb, a, b} |-> x],
+               (ta :> tb) @@ (tb :> ta) @@ (a :> b) @@ (b :> a)}
+ProposerAndSenderSymmetry == {p @@ s : p \in Permutations(Proposers), s \in SenderSwap}
 
 (*****************************************************************************)
 (* PART 3: THE RULES                                                         *)
