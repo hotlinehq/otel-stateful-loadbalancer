@@ -88,5 +88,3 @@ A load balancer pod still on ring 7 sends data to it:
 POST /v1/logs              x-ring-version: 7                    (data)
 503                        x-ring-version: 8                    (below the floor)
 ```
-
-A closed receiver answers a data call with 503 and its token, so the proposer could also learn the token from a refused data call.
