@@ -4,7 +4,7 @@
 
 ## The model
 
-`RingSwitch.tla` models [../spec.md](../spec.md) with 2 senders, 3 receivers, 2 calls on one routing key, and two ring changes (scale up from 2 to 3 receivers, then down again). One key moves to the new receiver and back.
+`RingSwitch.tla` models [../spec.md](../spec.md) with 2 senders, 2 receivers, 2 calls on one routing key, and two ring changes (scale up from 1 to 2 receivers, then down again). One key moves to the new receiver and back.
 
 Steps in the model: send and resend, switch ring, reply arrives, receiver handles a request (accept or refuse), receiver handles a fence call, receiver crash and restart, and for each proposer: read the store, propose, send fence calls, get a start token, open a started receiver, get a fence call's answer, commit.
 
@@ -52,17 +52,19 @@ Broken on purpose: all must fail on `OneWriter`.
 | What is broken | Config | Result |
 |---|---|---|
 | Earlier draft: senders vote, receivers learn the version from headers | `vote.cfg` | Fails after 8 steps |
-| A receiver answers a fence call without raising its floor | `break-ackFirst.cfg` | Fails after 11 steps |
-| A receiver restarts open, floor 0 | `break-blindRestart.cfg` | Fails after 11 steps |
-| A receiver restarts open, with the floor it had before (kept on disk) | `break-diskFloor.cfg` | Fails after 11 steps |
+| A receiver answers a fence call without raising its floor | `break-ackFirst.cfg` | Fails after 9 steps |
+| A receiver restarts open, floor 0 | `break-blindRestart.cfg` | Fails after 9 steps |
+| A receiver restarts open, with the floor it had before (kept on disk) | `break-diskFloor.cfg` | Fails after 9 steps |
 | A live receiver is reported as gone, so the commit does not wait | `break-falseGone.cfg` | Fails after 7 steps |
-| A sender puts the newest version on a request routed with an older ring | `break-mixedHeader.cfg` | Fails after 12 steps |
-| A proposer writes the store without checking the versions it read (two proposers) | `break-blindWrite.cfg` | Fails after 26 steps |
-| A started receiver opens on any start token, even an old one (one proposer, two restarts) | `break-closedStart.cfg` | Fails after 17 steps |
+| A sender puts the newest version on a request routed with an older ring | `break-mixedHeader.cfg` | Fails after 10 steps |
+| A proposer writes the store without checking the versions it read (two proposers) | `break-blindWrite.cfg` | Fails after 21 steps |
+| A started receiver opens on any start token, even an old one (one proposer, two restarts) | `break-closedStart.cfg` | Fails after 14 steps |
 
 Two broken checks limit the network so they finish in minutes: `break-blindWrite.cfg` allows one message of any kind in flight (`OneMessageInFlight`), `break-closedStart.cfg` one request and up to two fence calls (`SmallNetTwoFenceCalls`). A found failure is real either way. The real algorithm is never checked with a limit. A limit can also hide a failure: with only one fence call in flight, `break-closedStart.cfg` searched all 214 million states and found nothing, because its failure needs two on the wire at once. A broken check that finds nothing under a limit proves nothing.
 
-The two-proposer checks (`cas-safety.cfg`, `break-blindWrite.cfg`) use `SYMMETRY ProposerSymmetry`: the proposers are interchangeable, so the checker visits one of each pair of mirror-image states, half the work. Only safety checks may use it.
+The safety checks (`fence-safety.cfg`, `cas-safety.cfg`, `break-blindWrite.cfg`) use `SYMMETRY ProposerAndSenderSymmetry`: the two proposers are interchangeable, and so are the two senders with their calls, so the checker visits one of each group of mirror-image states, a quarter of the work with two proposers. Only safety checks may use it; `fence-live.cfg` does not.
+
+A receiver that owns no key in any ring can never accept a call, so the model has none: the scale up goes from 1 to 2 receivers. A proposer reads the store when it gets a start token, so the token is never paired with an older reading.
 
 ## Run it
 
@@ -77,7 +79,7 @@ java -cp tla2tools.jar tlc2.TLC -workers 4 -config vote.cfg RingSwitch.tla
 for c in break-*.cfg; do java -cp tla2tools.jar tlc2.TLC -deadlock -config $c RingSwitch.tla; done
 ```
 
-`fence-safety.cfg` takes about an hour and a half on 4 cores (210 million states). The broken ones take seconds, `break-blindWrite.cfg` about 2 minutes. `make tla-check` gives Java three quarters of the machine's memory and the parallel memory cleaner: by hand, add `-XX:+UseParallelGC -XX:MaxRAMPercentage=75` after `java`. `-lncheck final` checks the "in the end" rules once, after all states are found. `-deadlock` turns off the report for the normal end state, where everything is saved and nothing is left to do.
+`fence-safety.cfg` took about an hour and a half on 4 cores (210 million states) before the receiver that owns no key was dropped and the senders were swapped by symmetry; it is smaller now. The broken ones take seconds. `make tla-check` gives Java three quarters of the machine's memory and the parallel memory cleaner: by hand, add `-XX:+UseParallelGC -XX:MaxRAMPercentage=75` after `java`. `-lncheck final` checks the "in the end" rules once, after all states are found. `-deadlock` turns off the report for the normal end state, where everything is saved and nothing is left to do.
 
 ## What it does not cover
 

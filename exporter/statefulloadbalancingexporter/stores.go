@@ -13,6 +13,7 @@ import (
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store/kube"
+	goredis "github.com/redis/go-redis/v9"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/extension/xextension/storage"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -122,11 +123,16 @@ func kubernetesClient() (kubernetes.Interface, string, error) {
 	return client, namespace, nil
 }
 
-// kubernetesStore is the ConfigMap and the Lease named after the exporter,
-// such as stateful-loadbalancing-latency for stateful_loadbalancing/latency.
+// storeName names a store after the exporter, such as
+// stateful-loadbalancing-latency for stateful_loadbalancing/latency.
+func storeName(id component.ID) string {
+	return strings.NewReplacer("_", "-", "/", "-").Replace(id.String())
+}
+
+// kubernetesStore is the ConfigMap and the Lease named after the exporter.
 // This sender bids for the role as its pod name, its host name.
 func kubernetesStore(client kubernetes.Interface, id component.ID, namespace string) (*kube.Store, error) {
-	name := strings.NewReplacer("_", "-", "/", "-").Replace(id.String())
+	name := storeName(id)
 	if problems := validation.IsDNS1123Subdomain(name); len(problems) > 0 {
 		return nil, fmt.Errorf("%w: %s: %s", ErrStoreName, name, strings.Join(problems, "; "))
 	}
@@ -134,4 +140,19 @@ func kubernetesStore(client kubernetes.Interface, id component.ID, namespace str
 	// refuses a bid without one: this sender then never proposes.
 	identity, _ := os.Hostname()
 	return kube.New(client, namespace, name, identity), nil
+}
+
+// redisClient connects to the Redis server the config names. It dials on
+// first use, so a server that does not answer fails the store's first call.
+func redisClient(ctx context.Context, config *RedisStoreConfig) (*goredis.Client, error) {
+	tlsConfig, err := config.TLS.LoadTLSConfig(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("store.redis.tls: %w", err)
+	}
+	return goredis.NewClient(&goredis.Options{
+		Addr:      config.Endpoint,
+		Username:  config.Username,
+		Password:  string(config.Password),
+		TLSConfig: tlsConfig,
+	}), nil
 }

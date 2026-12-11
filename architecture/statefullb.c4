@@ -87,7 +87,7 @@ model {
       proposer = component 'Proposer' 'Runs inside the exporter on one sender at a time: health and fence calls every 2 seconds, proposes and commits ring changes' {
         technology 'Go, core package, built (step 5)'
       }
-      store = component 'Store' 'Holds only the ring: in_memory on the sender\'s disk, or kubernetes in a ConfigMap and a Lease' {
+      store = component 'Store' 'Holds only the ring: in_memory on the sender\'s disk, kubernetes in a ConfigMap and a Lease, or redis in one Redis server' {
         technology 'Go, built (step 4)'
       }
       discovery = component 'Service discovery' 'Which receivers exist, how to reach them, which are gone: a static list, the pods of a Kubernetes service, the addresses or SRV targets of a DNS name, or the addresses in a file' {
@@ -106,6 +106,14 @@ model {
       technology 'Go module, built (step 4)'
       description 'The ring in a ConfigMap, written with compare-and-swap on the versions; the proposer role in a Lease; the pods a service selects'
     }
+    redisAdapter = container 'Redis adapter' {
+      technology 'Go module, built'
+      description 'The ring in a hash, written with compare-and-swap on the versions by a script and confirmed on disk; the proposer role in a key that expires; changes told on a channel'
+    }
+  }
+
+  redis = system 'Redis' 'One server with appendonly yes: holds the ring, the proposer role and the change messages' {
+    style { color muted }
   }
 
   kube = system 'Kubernetes API' 'Holds the ring in a ConfigMap, the proposer role in a Lease, and the receivers\' pods' {
@@ -118,6 +126,8 @@ model {
   lb.sender.discovery -> lb.adapter 'kubernetes pods'
   lb.sender.proposer -> service.guard 'fence calls'
   lb.adapter -> kube 'compare-and-swap'
+  lb.sender.store -> lb.redisAdapter 'redis store'
+  lb.redisAdapter -> redis 'compare-and-swap, watches changes'
   lb.sender -> metrics 'own metrics, OTLP'
   operator -> lb.sender 'config'
   operator -> service 'scales'

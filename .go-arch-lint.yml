@@ -18,6 +18,7 @@ exclude:
   - extension
   - store/storetest
   - store/kube
+  - store/redis
   - distro
   - _upstream
   - .github

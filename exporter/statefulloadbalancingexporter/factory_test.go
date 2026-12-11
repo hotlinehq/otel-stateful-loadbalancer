@@ -193,7 +193,7 @@ var _ = Describe("The exporter's settings", func() {
 		}
 	})
 
-	It("needs to know where the ring is kept: in memory or in Kubernetes, not both", func() {
+	It("needs to know where the ring is kept: in memory, in Kubernetes or in Redis, only one", func() {
 		config := sut.Valid()
 		config.Store.InMemory = nil
 		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrNoStore))
@@ -201,6 +201,25 @@ var _ = Describe("The exporter's settings", func() {
 		Expect(config.Validate()).To(Succeed())
 		config.Store.InMemory = &statefulloadbalancingexporter.InMemoryConfig{}
 		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrNoStore))
+		config.Store.InMemory, config.Store.Kubernetes = nil, nil
+		config.Store.Redis = &statefulloadbalancingexporter.RedisStoreConfig{Endpoint: "redis:6379", Prefix: "team-a"}
+		Expect(config.Validate()).To(Succeed())
+		config.Store.Kubernetes = &statefulloadbalancingexporter.KubernetesStoreConfig{}
+		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrNoStore))
+	})
+
+	It("needs the Redis server's address, and a prefix so deployments sharing one Redis keep their own rings", func() {
+		config := sut.Valid()
+		config.Store.InMemory = nil
+		for _, broken := range []statefulloadbalancingexporter.RedisStoreConfig{
+			{Prefix: "team-a"},
+			{Endpoint: "redis:6379"},
+			// Braces would change which Redis Cluster server holds the keys.
+			{Endpoint: "redis:6379", Prefix: "team-{a}"},
+		} {
+			config.Store.Redis = &broken
+			Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrRedisStore))
+		}
 	})
 
 	It("needs a queue on disk, so a restart loses nothing", func() {
