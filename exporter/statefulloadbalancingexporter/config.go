@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/receiver"
+	"github.com/hotlinehq/otel-stateful-loadbalancer/store"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/config/configcompression"
 	"go.opentelemetry.io/collector/config/configopaque"
@@ -62,8 +63,8 @@ var (
 	ErrCompression = errors.New("compression: must be gzip or none")
 	// ErrTimeout refuses a timeout of zero or less.
 	ErrTimeout = errors.New("timeout: must be above zero")
-	// ErrShards refuses a shard count below 1.
-	ErrShards = errors.New("shards: must be at least 1")
+	// ErrShards refuses a shard count below 1 or above store.MaxShards.
+	ErrShards = errors.New("shards: must be from 1 to 4096")
 	// ErrShardSize refuses a shard queue limit below 1 MiB.
 	ErrShardSize = errors.New("queue.shard_size_mib: must be at least 1")
 )
@@ -369,7 +370,7 @@ func (c *Config) Validate() error {
 	if c.Timeout <= 0 {
 		errs = append(errs, ErrTimeout)
 	}
-	if c.Shards < 1 {
+	if !store.ValidShards(c.Shards) {
 		errs = append(errs, ErrShards)
 	}
 	if c.Queue.ShardSizeMiB < 1 {

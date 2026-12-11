@@ -20,6 +20,7 @@ import (
 	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter/internal/metadatatest"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/receiver"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
+	"github.com/hotlinehq/otel-stateful-loadbalancer/store"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store/kube/kubetest"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/confmap"
@@ -129,6 +130,27 @@ var _ = Describe("The exporter in Kubernetes", Ordered, func() {
 	})
 
 	Context("with a ring in its ConfigMap edited by hand", func() {
+		It("takes a ring with more shards than any sender may run as no ring, and writes its own count over it", func() {
+			sut := server.forPods("http", "r-0", "r-1")
+			sut.Start()
+			sut.EditShardsByHand(store.MaxShards + 1)
+			Eventually(sut.Ring).WithTimeout(ringChange).Should(HaveField("Current", ring.Version(3)))
+			sut.Send(letters()...)
+			Eventually(sut.Delivered).WithTimeout(ringChange).Should(ConsistOf(letters()))
+		})
+
+		It("keeps sending every shard after the shard count went down and back up while it runs (decision 32)", func() {
+			sut := server.forPods("http", "r-0", "r-1")
+			sut.Start()
+			sut.Send(letters()...)
+			Eventually(sut.Delivered).WithTimeout(ringChange).Should(ConsistOf(letters()))
+			sut.EditShardsByHand(32)
+			// The proposer writes its own count back as the next ring.
+			Eventually(sut.Ring).WithTimeout(ringChange).Should(HaveField("Current", ring.Version(3)))
+			sut.Send(letters()...)
+			Eventually(sut.Delivered).WithTimeout(ringChange).Should(ConsistOf(slices.Concat(letters(), letters())))
+		})
+
 		It("sends nothing to a name that is not one pod name, as whoever edits the ConfigMap must not choose the host", func() {
 			sut := server.forPods("http", "r-0")
 			sut.WriteRing(1, "r-0", "elsewhere.example#")
@@ -606,6 +628,23 @@ func (s *kubernetesSUT) WriteRing(v ring.Version, receivers ...string) {
 	}, metav1.CreateOptions{})
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	s.rings[v] = receivers
+}
+
+// EditShardsByHand writes the next ring version with another shard count
+// and the same receivers, as someone editing the ConfigMap would.
+func (s *kubernetesSUT) EditShardsByHand(shards int) {
+	configMaps := s.client.CoreV1().ConfigMaps(s.namespace)
+	configMap, err := configMaps.Get(context.Background(), s.storeName(), metav1.GetOptions{})
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	var state map[string]any
+	Expect(json.Unmarshal([]byte(configMap.Data["state"]), &state)).WithOffset(1).To(Succeed())
+	state["current"] = state["current"].(float64) + 1
+	state["shards"] = shards
+	value, err := json.Marshal(state)
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	configMap.Data["state"] = string(value)
+	_, err = configMaps.Update(context.Background(), configMap, metav1.UpdateOptions{})
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 }
 
 // Send sends one span per value, routed by route, labelled by value.

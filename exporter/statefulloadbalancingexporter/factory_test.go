@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter"
+	"github.com/hotlinehq/otel-stateful-loadbalancer/store"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/config/configcompression"
@@ -302,6 +303,8 @@ var _ = Describe("The exporter's settings", func() {
 	It("needs at least one shard, and room for at least 1 MiB in each shard's queue", func() {
 		config := sut.Valid()
 		config.Shards = 0
+		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrShards))
+		config.Shards = store.MaxShards + 1
 		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrShards))
 		config = sut.Valid()
 		config.Queue.ShardSizeMiB = 0

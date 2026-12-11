@@ -26,8 +26,9 @@ var (
 	// ErrSameRing refuses a proposal of the ring already in use: the same
 	// receivers and the same shard count.
 	ErrSameRing = errors.New("the proposed receivers and shard count are the ones in use")
-	// ErrNoShards refuses a shard count below 1: keys would have no shard.
-	ErrNoShards = errors.New("a ring needs at least one shard")
+	// ErrShardCount refuses a shard count below 1, where keys would have
+	// no shard, or above MaxShards.
+	ErrShardCount = errors.New("a ring needs from 1 to 4096 shards")
 	// ErrNoChange refuses a commit with no change pending.
 	ErrNoChange = errors.New("no ring change is pending")
 	// ErrNotAllFenced refuses a commit while a receiver of the ring in use
@@ -70,8 +71,8 @@ func Propose(s State, receivers []string, shards int) (State, error) {
 	if _, err := ring.New(receivers); err != nil {
 		return State{}, err
 	}
-	if shards < 1 {
-		return State{}, fmt.Errorf("%w: %d", ErrNoShards, shards)
+	if !ValidShards(shards) {
+		return State{}, fmt.Errorf("%w: %d", ErrShardCount, shards)
 	}
 	if sameMembers(s.Receivers, receivers) && s.Shards == shards {
 		return State{}, ErrSameRing
@@ -141,3 +142,12 @@ func (s State) clone() State {
 func sameMembers(a, b []string) bool {
 	return slices.Equal(slices.Sorted(slices.Values(a)), slices.Sorted(slices.Values(b)))
 }
+
+// MaxShards is the most shards a ring may have. Each shard costs every
+// sender a queue and a sender per signal, and a point of the age gauge, so
+// a count written by mistake, in a config or in the store, must not take
+// every sender down.
+const MaxShards = 4096
+
+// ValidShards says whether a ring may have shards shards.
+func ValidShards(shards int) bool { return shards >= 1 && shards <= MaxShards }

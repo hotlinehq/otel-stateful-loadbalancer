@@ -66,12 +66,18 @@ type Queues struct {
 	// filedBy is the shard count the queued items are split by; 0 before
 	// the first item.
 	filedBy int
-	queues  []*queue
+	// refilingTo is the shard count a refile under way files by; 0 when
+	// none is. While it is set the queues hold items filed by two counts.
+	refilingTo int
+	queues     []*queue
 }
 
 // queue is one shard's queue: items head to tail-1, and their bytes.
+// During a refile, the items before end are still to be refiled; the ones
+// from end on are filed by the new count already.
 type queue struct {
 	head, tail int64
+	end        int64
 	bytes      int64
 	// added has a value when items came since the sender last looked.
 	added chan struct{}
@@ -88,17 +94,29 @@ func Open(ctx context.Context, disk Storage, prefix string, limit int64) (*Queue
 	if err != nil {
 		return nil, err
 	}
-	q.filedBy = int(filedBy)
+	refilingTo, err := q.number(ctx, q.key("refiling_to"))
+	if err != nil {
+		return nil, err
+	}
+	q.filedBy, q.refilingTo = int(filedBy), int(refilingTo)
 	for shard := range int(count) {
-		var read [3]int64
-		for i, name := range []string{"head", "tail", "bytes"} {
+		var read [4]int64
+		for i, name := range []string{"head", "tail", "bytes", "end"} {
 			if read[i], err = q.number(ctx, q.shardKey(shard, name)); err != nil {
 				return nil, err
 			}
 		}
-		q.queues = append(q.queues, &queue{head: read[0], tail: read[1], bytes: read[2], added: make(chan struct{}, 1)})
+		q.queues = append(q.queues, &queue{head: read[0], tail: read[1], bytes: read[2], end: read[3], added: make(chan struct{}, 1)})
 	}
 	return q, nil
+}
+
+// Settled says whether every queued item is filed by shards, with no
+// refile under way: if not, Refile by shards before sending by them.
+func (q *Queues) Settled(shards int) bool {
+	q.lock.Lock()
+	defer q.lock.Unlock()
+	return q.refilingTo == 0 && (q.filedBy == 0 || q.filedBy == shards)
 }
 
 // FiledBy is the shard count the queued items are split by; 0 before the
@@ -111,10 +129,13 @@ func (q *Queues) FiledBy() int {
 
 // Add queues every part, each in its shard's queue, all or none: parts
 // split by shards, which must be the count FiledBy gives, or any count
-// before the first item.
+// before the first item. Nothing is added while a refile is under way.
 func (q *Queues) Add(ctx context.Context, shards int, parts map[int]Item) error {
 	q.lock.Lock()
 	defer q.lock.Unlock()
+	if q.refilingTo != 0 {
+		return fmt.Errorf("%w: a refile to %d is under way", ErrFiledByOther, q.refilingTo)
+	}
 	if q.filedBy != 0 && q.filedBy != shards {
 		return fmt.Errorf("%w: %d, not %d", ErrFiledByOther, q.filedBy, shards)
 	}
@@ -144,7 +165,8 @@ func (q *Queues) Add(ctx context.Context, shards int, parts map[int]Item) error 
 }
 
 // Added gives a channel that has a value when items came to a shard's
-// queue since the last receive. A ring change may add items too.
+// queue since the last receive, the same channel for the life of the
+// queues. A ring change may add items too.
 func (q *Queues) Added(shard int) <-chan struct{} {
 	q.lock.Lock()
 	defer q.lock.Unlock()
@@ -195,20 +217,36 @@ func (q *Queues) Remove(ctx context.Context, shard int) error {
 
 // Refile files every queued item by a new shard count: each is split by
 // split and its parts put at the end of their new shards' queues, in the
-// order they were queued, ignoring the limit. Each item moves in one batch,
-// so a crash leaves every item once, filed by one count or the other, and
-// Refile run again finishes the job. An item that cannot be read or split
-// is dropped; dropped counts them.
+// order they were queued, ignoring the limit. It first marks on disk the
+// count it files by and where each queue's items to refile end. Each item
+// then moves in one batch, so a crash leaves every item once, and Refile
+// run again by the same count goes on from where it stopped. Run by
+// another count, it refiles every item, whichever count it is filed by,
+// as the parts are split again from their records. An item that cannot be
+// read or split is dropped; dropped counts them.
 func (q *Queues) Refile(ctx context.Context, shards int, split Split) (dropped int, err error) {
 	q.lock.Lock()
 	defer q.lock.Unlock()
 	q.grow(shards)
-	if err := q.disk.Batch(ctx, storage.SetOperation(q.key("queues"), text(int64(len(q.queues))))); err != nil {
-		return 0, err
+	if q.refilingTo != shards {
+		mark := []*storage.Operation{
+			storage.SetOperation(q.key("refiling_to"), text(int64(shards))),
+			storage.SetOperation(q.key("queues"), text(int64(len(q.queues)))),
+		}
+		for shard, held := range q.queues {
+			mark = append(mark, storage.SetOperation(q.shardKey(shard, "end"), text(held.tail)))
+		}
+		if err := q.disk.Batch(ctx, mark...); err != nil {
+			return 0, err
+		}
+		q.refilingTo = shards
+		for _, held := range q.queues {
+			held.end = held.tail
+		}
 	}
 	for shard := range len(q.queues) {
 		held := q.queues[shard]
-		for end := held.tail; held.head < end; {
+		for held.head < held.end {
 			raw, err := q.disk.Get(ctx, q.itemKey(shard, held.head))
 			if err != nil {
 				return dropped, err
@@ -233,15 +271,20 @@ func (q *Queues) Refile(ctx context.Context, shards int, split Split) (dropped i
 			moved.apply()
 		}
 	}
-	// Every queue at or above the new count is now empty.
-	if err := q.disk.Batch(ctx,
+	// Every queue at or above the new count is now empty. It is kept, so
+	// its sender keeps the channel Added gave it when the shard comes back.
+	done := []*storage.Operation{
 		storage.SetOperation(q.key("filed_by"), text(int64(shards))),
-		storage.SetOperation(q.key("queues"), text(int64(shards))),
-	); err != nil {
+		storage.SetOperation(q.key("queues"), text(int64(len(q.queues)))),
+		storage.DeleteOperation(q.key("refiling_to")),
+	}
+	for shard := range q.queues {
+		done = append(done, storage.DeleteOperation(q.shardKey(shard, "end")))
+	}
+	if err := q.disk.Batch(ctx, done...); err != nil {
 		return dropped, err
 	}
-	q.filedBy = shards
-	q.queues = q.queues[:shards]
+	q.filedBy, q.refilingTo = shards, 0
 	return dropped, nil
 }
 

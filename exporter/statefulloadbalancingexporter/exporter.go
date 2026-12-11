@@ -353,10 +353,11 @@ func (e *ringExporter) follow(run context.Context, watch <-chan store.State, sen
 	for state := range watch {
 		sender.keepOnly(slices.Concat(state.Receivers, state.NextReceivers, where.Wanted()))
 		// A version kept alone by an older build has no receivers, and a
-		// ring an older build wrote has no shard count: no ring until the
+		// ring an older build wrote has no shard count; a count over
+		// store.MaxShards was written by mistake: no ring until the
 		// proposer writes one.
 		owners, err := ring.New(state.Receivers)
-		if err != nil || state.Shards < 1 {
+		if err != nil || !store.ValidShards(state.Shards) {
 			continue
 		}
 		for err := e.use(run, state, owners); err != nil; err = e.use(run, state, owners) {
@@ -376,8 +377,7 @@ func (e *ringExporter) use(run context.Context, state store.State, owners ring.R
 	e.filing.Lock()
 	defer e.filing.Unlock()
 	for _, l := range e.lanes {
-		filed := l.queues().FiledBy()
-		if filed == 0 || filed == state.Shards {
+		if l.queues().Settled(state.Shards) {
 			continue
 		}
 		e.setRefiling(true)

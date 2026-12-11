@@ -46,7 +46,8 @@ var _ = Describe("Changing the ring", func() {
 		})
 
 		It("refuses a shard count below 1, which would leave keys with no shard", func() {
-			Expect(sut.TryProposeShards(0, "r-0", "r-1", "r-2", "r-3")).To(MatchError(store.ErrNoShards))
+			Expect(sut.TryProposeShards(0, "r-0", "r-1", "r-2", "r-3")).To(MatchError(store.ErrShardCount))
+			Expect(sut.TryProposeShards(store.MaxShards+1, "r-0", "r-1", "r-2", "r-3")).To(MatchError(store.ErrShardCount))
 		})
 
 		It("refuses a proposal the ring could not be built from", func() {

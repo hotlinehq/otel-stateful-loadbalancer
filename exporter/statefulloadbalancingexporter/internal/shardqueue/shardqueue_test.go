@@ -129,6 +129,9 @@ var _ = Describe("The shard queues on disk", func() {
 		sut.BreakReadsOf("signal/queues")
 		Expect(sut.TryRestart()).To(MatchError(errBrokenDisk))
 		sut.RepairDisk()
+		sut.BreakReadsOf("signal/refiling_to")
+		Expect(sut.TryRestart()).To(MatchError(errBrokenDisk))
+		sut.RepairDisk()
 		sut.Add("a1")
 		sut.BreakReadsOf("signal/0/head")
 		Expect(sut.TryRestart()).To(MatchError(errBrokenDisk))
@@ -165,6 +168,18 @@ var _ = Describe("The shard queues on disk", func() {
 			Expect(sut.Queued(7)).To(BeEmpty())
 		})
 
+		It("keeps telling a shard's sender of new items after the shard went and came back", func() {
+			sut.AddSplitBy(8, "h1")
+			added := sut.Added(7)
+			Expect(added).To(Receive())
+			sut.Refile(4)
+			sut.Refile(8)
+			Expect(added).To(Receive())
+			sut.Remove(7)
+			sut.AddSplitBy(8, "h2")
+			Expect(added).To(Receive())
+		})
+
 		It("starts a shard that comes back afresh, over what it left on disk", func() {
 			sut.AddSplitBy(8, "h1", "h2")
 			sut.Refile(4)
@@ -183,6 +198,33 @@ var _ = Describe("The shard queues on disk", func() {
 			sut.Refile(8)
 			Expect(sut.Queued(0)).To(Equal([]string{"a1", "a2"}))
 			Expect(sut.AllQueued()).To(ConsistOf("a1", "b1", "c1", "a2", "b2"))
+		})
+
+		It("goes on from where it stopped when run again by the same count, keeping each shard's order", func() {
+			sut.Add("a1", "a2", "a3")
+			// The mark, then the first item's move.
+			sut.CrashAfterWrites(2)
+			Expect(sut.TryRefile(8)).To(MatchError(errBrokenDisk))
+			sut.RepairDisk()
+			sut.Restart()
+			sut.Refile(8)
+			Expect(sut.Queued(0)).To(Equal([]string{"a1", "a2", "a3"}))
+		})
+
+		It("is not settled by either count after it stopped, takes nothing, and refiles every item by any count it is run with", func() {
+			sut.Add("e1", "a1")
+			sut.CrashAfterWrites(2)
+			Expect(sut.TryRefile(8)).To(MatchError(errBrokenDisk))
+			sut.RepairDisk()
+			sut.Restart()
+			Expect(sut.Settled(4)).To(BeFalse())
+			Expect(sut.Settled(8)).To(BeFalse())
+			Expect(sut.TryAdd("b1")).To(MatchError(shardqueue.ErrFiledByOther))
+			// The store went back to 4 shards before the refile to 8 finished.
+			sut.Refile(4)
+			Expect(sut.Settled(4)).To(BeTrue())
+			Expect(sut.Queued(0)).To(ConsistOf("e1", "a1"))
+			Expect(sut.Queued(4)).To(BeEmpty())
 		})
 
 		It("drops an item that cannot be read or split, and counts it", func() {
@@ -266,6 +308,8 @@ func (s *queuesSUT) AddAt(oldest time.Time, record string) {
 }
 
 func (s *queuesSUT) FiledBy() int { return s.queues.FiledBy() }
+
+func (s *queuesSUT) Settled(shards int) bool { return s.queues.Settled(shards) }
 
 func (s *queuesSUT) Added(shard int) <-chan struct{} { return s.queues.Added(shard) }
 
