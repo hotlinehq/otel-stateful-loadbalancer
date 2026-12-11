@@ -36,7 +36,7 @@ _Avoid_: partition, bucket, slot
 
 **Shard queue**:
 One shard's queue of one signal on a sender's disk. A part stays in it until the shard's owner took it; one blocked owner holds up only its own shards.
-_Avoid_: lane, partition log
+_Avoid_: partition log
 
 **Refile**:
 Splitting every queued part again by a new shard count, before a ring with that count is used.
