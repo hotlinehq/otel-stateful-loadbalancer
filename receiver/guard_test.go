@@ -149,11 +149,11 @@ var _ = Describe("The receiver guard", func() {
 	})
 
 	Context("answering with its floor (decision 24)", func() {
-		It("names the floor a fence call found in the version header, so the proposer can tell a newer ring was used", func() {
+		It("names its floor in the version header of a fence answer", func() {
 			sut = forGuardOpenAt(8)
 			Expect(sut.FenceCall(9)).To(Equal(http.StatusOK))
-			Expect(sut.LastFloor()).To(Equal("8"))
-			sut.FenceCall(9)
+			Expect(sut.LastFloor()).To(Equal("9"))
+			sut.FenceCall(7)
 			Expect(sut.LastFloor()).To(Equal("9"))
 		})
 
@@ -162,6 +162,13 @@ var _ = Describe("The receiver guard", func() {
 			sut.Send(9)
 			Expect(sut.Send(7)).To(Equal(http.StatusServiceUnavailable))
 			Expect(sut.LastFloor()).To(Equal("9"))
+		})
+
+		It("names its floor when it refuses a fence call with an old start token", func() {
+			sut = forStartedGuard()
+			sut.FenceCall(8)
+			Expect(sut.FenceCallWithToken(9, "an-old-token")).To(Equal(http.StatusServiceUnavailable))
+			Expect(sut.LastFloor()).To(Equal("8"))
 		})
 
 		It("names no floor before it has seen a version, as a header carries no 0", func() {

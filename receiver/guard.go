@@ -98,12 +98,11 @@ func NewGuard(versionHeader, tokenHeader string) (*Guard, error) {
 // Fence answers a fence call at v, carrying token or "": it waits until the
 // requests already let through have finished, then raises the floor to v.
 // While closed, the start token also opens the guard; another token is
-// refused and changes nothing. False means refused. before is the floor
-// the call found, which the answer names (decision 24).
-func (g *Guard) Fence(v ring.Version, token string) (before ring.Version, ok bool) {
+// refused and changes nothing. False means refused.
+func (g *Guard) Fence(v ring.Version, token string) bool {
 	g.passing.Lock()
 	defer g.passing.Unlock()
-	return g.fence(v, token)
+	return g.fence(v, token) == http.StatusOK
 }
 
 // Floor gives the lowest version the guard accepts now.
@@ -163,13 +162,12 @@ func (g *Guard) Wrap(next http.Handler) http.Handler {
 			return
 		}
 		if empty {
-			before, ok := g.Fence(v, r.Header.Get(g.tokenHeader))
-			g.answer(w, before, ok)
+			g.answer(w, g.Fence(v, r.Header.Get(g.tokenHeader)))
 			return
 		}
 		done, ok := g.Admit(v)
 		if !ok {
-			g.answer(w, g.Floor(), false)
+			g.answer(w, false)
 			return
 		}
 		defer done()
@@ -200,22 +198,20 @@ func emptyBody(r *http.Request) (bool, error) {
 	return false, nil
 }
 
-// fence raises the floor to v and says yes, giving the floor it found.
-// While closed, a call with the start token also opens the guard, one with
-// another token is refused and changes nothing, and one with no token
-// leaves it closed.
-func (g *Guard) fence(v ring.Version, token string) (ring.Version, bool) {
+// fence raises the floor to v and answers 200. While closed, a call with
+// the start token also opens the guard, one with another token is refused
+// and changes nothing, and one with no token leaves it closed.
+func (g *Guard) fence(v ring.Version, token string) int {
 	g.lock.Lock()
 	defer g.lock.Unlock()
-	before := g.floor
 	if g.closed && token != "" && token != g.token {
-		return before, false
+		return http.StatusServiceUnavailable
 	}
 	g.floor = max(g.floor, v)
 	if token == g.token {
 		g.closed = false
 	}
-	return before, true
+	return http.StatusOK
 }
 
 // admit refuses a data request while closed or below the floor, and
@@ -231,11 +227,11 @@ func (g *Guard) admit(v ring.Version) int {
 }
 
 // answer writes the guard's own reply: 200, or 503 when refused, naming
-// floor in the version header when it has one. While closed it names the start token too,
-// so the proposer can open the guard.
-func (g *Guard) answer(w http.ResponseWriter, floor ring.Version, ok bool) {
+// its floor in the version header once it has one. While closed it names
+// the start token too, so the proposer can open the guard.
+func (g *Guard) answer(w http.ResponseWriter, ok bool) {
 	// A header carries no 0, so a guard that has seen no version names none.
-	if floor > 0 {
+	if floor := g.Floor(); floor > 0 {
 		w.Header().Set(g.versionHeader, strconv.FormatUint(uint64(floor), 10))
 	}
 	if token := g.ClosedToken(); token != "" {

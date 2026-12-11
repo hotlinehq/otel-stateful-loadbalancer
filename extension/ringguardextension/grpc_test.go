@@ -58,10 +58,14 @@ var _ = Describe("The ring guard extension on a gRPC server", func() {
 		Expect(sut.ServiceGot()).To(Equal(1))
 	})
 
-	It("names the floor a fence call found in the reply metadata, so the proposer can tell the store went back", func() {
+	It("names its floor in the reply metadata of a fence answer (store decision 24)", func() {
 		sut.OpenAt(8)
-		Expect(sut.FloorOnFence(9)).To(Equal("8"))
 		Expect(sut.FloorOnFence(9)).To(Equal("9"))
+		Expect(sut.FloorOnFence(7)).To(Equal("9"))
+	})
+
+	It("names no floor before it has seen a version, as a header carries no 0", func() {
+		Expect(sut.FloorOnRefusal(8)).To(BeEmpty())
 	})
 
 	It("names its floor when it refuses an export", func() {

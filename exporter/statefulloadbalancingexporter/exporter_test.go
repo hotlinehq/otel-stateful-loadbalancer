@@ -1605,8 +1605,7 @@ func guardInterceptor(guard *receiver.Guard, versionHeader, tokenHeader string) 
 			return nil
 		}
 		if request.(interface{ SizeProto() int }).SizeProto() == 0 {
-			_, fenced := guard.Fence(v, strings.Join(incoming.Get(tokenHeader), ","))
-			if err := answer(fenced); err != nil {
+			if err := answer(guard.Fence(v, strings.Join(incoming.Get(tokenHeader), ","))); err != nil {
 				return nil, err
 			}
 			// The service writes the empty reply in its own encoding; it

@@ -68,9 +68,9 @@ var _ = Describe("The ring guard extension", func() {
 			Expect(sut.ServiceGot()).To(Equal(1))
 		})
 
-		It("names the floor a fence call found in the version header (store decision 24)", func() {
+		It("names its floor in the version header of a fence answer (store decision 24)", func() {
 			sut.OpenAt(8)
-			Expect(sut.FloorOnFenceCall(9)).To(Equal("8"))
+			Expect(sut.FloorOnFenceCall(9)).To(Equal("9"))
 		})
 	})
 })

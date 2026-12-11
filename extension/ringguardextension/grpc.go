@@ -49,12 +49,11 @@ func (g grpcGuard) intercept(ctx context.Context, request any, _ *grpc.UnaryServ
 		if tokens := incoming.Get(g.tokenHeader); len(tokens) > 0 {
 			token = tokens[0]
 		}
-		before, ok := g.guard.Fence(v, token)
-		return g.answer(ctx, before, ok)
+		return g.answer(ctx, g.guard.Fence(v, token))
 	}
 	done, ok := g.guard.Admit(v)
 	if !ok {
-		return g.answer(ctx, g.guard.Floor(), false)
+		return g.answer(ctx, false)
 	}
 	defer done()
 	return handler(ctx, request)
@@ -68,13 +67,14 @@ func isEmpty(request any) bool {
 	return ok && sized.SizeProto() == 0
 }
 
-// answer gives the guard's own reply. It names floor under the version
-// header in the reply's metadata, when it has one, and while closed the
-// start token too, so the proposer can open the guard (store decision 24).
-func (g grpcGuard) answer(ctx context.Context, floor ring.Version, ok bool) (any, error) {
+// answer gives the guard's own reply. It names the guard's floor under the
+// version header in the reply's metadata, once it has one, and while closed
+// the start token too, so the proposer can open the guard (store decision
+// 24).
+func (g grpcGuard) answer(ctx context.Context, ok bool) (any, error) {
 	reply := metadata.MD{}
 	// A header carries no 0, so a guard that has seen no version names none.
-	if floor > 0 {
+	if floor := g.guard.Floor(); floor > 0 {
 		reply.Set(g.versionHeader, strconv.FormatUint(uint64(floor), 10))
 	}
 	if token := g.guard.ClosedToken(); token != "" {
