@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/receiver"
+	"github.com/hotlinehq/otel-stateful-loadbalancer/store"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/config/configcompression"
 	"go.opentelemetry.io/collector/config/configopaque"
@@ -62,6 +63,10 @@ var (
 	ErrCompression = errors.New("compression: must be gzip or none")
 	// ErrTimeout refuses a timeout of zero or less.
 	ErrTimeout = errors.New("timeout: must be above zero")
+	// ErrShards refuses a shard count below 1 or above store.MaxShards.
+	ErrShards = errors.New("shards: must be from 1 to 4096")
+	// ErrShardSize refuses a shard queue limit below 1 MiB.
+	ErrShardSize = errors.New("queue.shard_size_mib: must be at least 1")
 )
 
 // Config is the exporter's settings (docs/decisions/exporter.md, decisions
@@ -88,6 +93,11 @@ type Config struct {
 	TLS configtls.ClientConfig `mapstructure:"tls"`
 	// Queue holds what is not yet sent, on disk.
 	Queue QueueConfig `mapstructure:"queue"`
+	// Shards is the shard count the proposer writes with each ring: a
+	// key's shard is its hash modulo it, and each shard has one owner and
+	// one queue (decision 32). Every sender uses the count of the ring in
+	// use; a new count is a ring change, and each sender refiles its queue.
+	Shards int `mapstructure:"shards"`
 }
 
 // ReceiversConfig says where the receivers are: one of Static, Kubernetes,
@@ -295,10 +305,13 @@ func (r *RedisStoreConfig) valid() bool {
 	return r.Endpoint != "" && r.Prefix != "" && !strings.ContainsAny(r.Prefix, "{}")
 }
 
-// QueueConfig is the queue's one setting.
+// QueueConfig is the shard queues' settings.
 type QueueConfig struct {
-	// Storage is the name of the storage extension the queue lives in.
+	// Storage is the name of the storage extension the queues live in.
 	Storage configstorage.ID `mapstructure:"storage"`
+	// ShardSizeMiB is the most each shard's queue may hold, in MiB, before
+	// a batch with a part for it is refused.
+	ShardSizeMiB int `mapstructure:"shard_size_mib"`
 }
 
 func defaultConfig() component.Config {
@@ -307,6 +320,8 @@ func defaultConfig() component.Config {
 		StartTokenHeader: receiver.DefaultStartTokenHeader,
 		Timeout:          5 * time.Second,
 		Compression:      configcompression.TypeGzip,
+		Shards:           64,
+		Queue:            QueueConfig{ShardSizeMiB: 128},
 	}
 }
 
@@ -354,6 +369,12 @@ func (c *Config) Validate() error {
 	}
 	if c.Timeout <= 0 {
 		errs = append(errs, ErrTimeout)
+	}
+	if !store.ValidShards(c.Shards) {
+		errs = append(errs, ErrShards)
+	}
+	if c.Queue.ShardSizeMiB < 1 {
+		errs = append(errs, ErrShardSize)
 	}
 	return errors.Join(errs...)
 }

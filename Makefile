@@ -19,7 +19,7 @@ test:
 	for m in $(MODULES); do \
 		cover=""; \
 		if [ $$m = store/storetest ]; then cover=-coverpkg=./...,$(CORE)/store; fi; \
-		if [ $$m = store/kube ]; then cover=-coverpkg=./...; fi; \
+		if [ $$m = store/kube ] || [ $$m = exporter/statefulloadbalancingexporter ]; then cover=-coverpkg=./...; fi; \
 		(cd $$m && go test -race -count=1 -covermode=atomic -coverprofile=cover.part $$cover ./...) || exit 1; \
 		tail -n +2 $$m/cover.part >> cover.out; \
 	done

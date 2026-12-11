@@ -122,13 +122,13 @@ func forExporterBySRV(stored ...string) *exporterSUT {
 func forExporterFoundBy(protocol string, stored []string, discover func(*exporterSUT, *statefulloadbalancingexporter.Config)) *exporterSUT {
 	storage := newMemoryStorage()
 	if len(stored) > 0 {
-		state, err := json.Marshal(map[string]any{"current": 1, "receivers": stored})
+		state, err := json.Marshal(map[string]any{"current": 1, "receivers": stored, "shards": 64})
 		Expect(err).WithOffset(2).NotTo(HaveOccurred())
 		storage.set("state", string(state))
 	}
 	s := &exporterSUT{
 		storage: storage, protocol: protocol, signals: []string{"traces"}, routingKey: []string{"route"},
-		rings: map[ring.Version][]string{}, encodings: map[string]bool{}, keys: map[string][]byte{},
+		rings: map[ring.Version][]string{}, shardsOf: map[ring.Version]int{}, encodings: map[string]bool{}, keys: map[string][]byte{},
 		versionHeader: receiver.DefaultVersionHeader, tokenHeader: receiver.DefaultStartTokenHeader,
 		// The SUT's own check of the ring is for static receivers.
 		changeWaits: true,
@@ -146,8 +146,11 @@ func forExporterFoundBy(protocol string, stored []string, discover func(*exporte
 }
 
 // hostAndPort is where the fake receiver listens.
-func (s *exporterSUT) hostAndPort() (string, uint16) {
-	address := s.receivers[0].address
+func (s *exporterSUT) hostAndPort() (string, uint16) { return s.hostAndPortOf(0) }
+
+// hostAndPortOf is where fake receiver i listens.
+func (s *exporterSUT) hostAndPortOf(i int) (string, uint16) {
+	address := s.receivers[i].address
 	if s.protocol == "http" {
 		parsed, err := url.Parse(address)
 		Expect(err).WithOffset(2).NotTo(HaveOccurred())

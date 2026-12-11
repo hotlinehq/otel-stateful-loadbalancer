@@ -72,16 +72,16 @@ model {
       icon tech:opentelemetry-icon
       description 'Receives OTLP, keeps it on disk, sends each routing key to its one owner'
 
-      otlp = component 'OTLP receiver' 'Upstream; answers 503 when the queue is full' {
+      otlp = component 'OTLP receiver' 'Upstream; answers 503 when a shard queue is full' {
         style { color muted }
       }
-      queue = component 'Disk queue' 'Upstream file storage; keeps data until a receiver answers 200' {
-        style { color muted }
+      queue = component 'Shard queues' 'One disk queue per shard and signal, in the file storage extension; a part stays until its owner answers 200, and the age of the oldest record is reported' {
+        technology 'Go, built'
       }
-      router = component 'stateful_loadbalancing exporter' 'One for every pipeline: splits traces, metrics, logs and profiles by routing key, picks each owner from the ring, adds x-ring-version; retries only failed parts' {
+      router = component 'stateful_loadbalancing exporter' 'One for every pipeline: splits traces, metrics, logs and profiles by the shard of their routing key, sends each shard\'s queue to the shard\'s owner in the ring, adds x-ring-version' {
         technology 'Go, built (step 3)'
       }
-      ring = component 'Ring' 'Hash ring, same as upstream: crc32, 200 points per receiver' {
+      ring = component 'Ring' 'Hash ring, as upstream\'s: crc32, 200 points per receiver; it places whole shards' {
         technology 'Go, built (step 1)'
       }
       proposer = component 'Proposer' 'Runs inside the exporter on one sender at a time: health and fence calls every 2 seconds, proposes and commits ring changes' {
@@ -94,9 +94,9 @@ model {
         technology 'Go, built (step 4)'
       }
 
-      otlp -> queue 'batches'
-      queue -> router 'batches'
-      router -> ring 'routing key'
+      otlp -> router 'batches'
+      router -> queue 'parts, by shard'
+      router -> ring 'owner of a shard'
       router -> store 'reads, watches the ring'
       router -> discovery 'receiver addresses'
       proposer -> store 'propose, commit'
@@ -171,10 +171,11 @@ views {
     title 'Dynamic · One request through a sender'
     variant sequence
     clients -> lb.sender.otlp 'OTLP'
-    lb.sender.otlp -> lb.sender.queue 'saved to disk'
+    lb.sender.otlp -> lb.sender.router 'batch'
+    lb.sender.router -> lb.sender.queue 'parts saved to disk, by shard'
     clients <- lb.sender.otlp '200'
-    lb.sender.queue -> lb.sender.router 'batch'
-    lb.sender.router -> lb.sender.ring 'owner of each key'
+    lb.sender.router -> lb.sender.queue 'oldest part of a shard'
+    lb.sender.router -> lb.sender.ring 'owner of the shard'
     lb.sender.router -> service.guard 'part, x-ring-version N'
     service.guard -> service.app 'version at or above floor'
     lb.sender.router <- service.guard '200, or 503 below the floor'

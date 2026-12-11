@@ -53,7 +53,7 @@ service:
 
 ## Sending
 
-Every sender names how it reaches the receivers, where they are, where the ring is kept and the routing key; none of these has a default ([docs/decisions/exporter.md](docs/decisions/exporter.md), decisions 6 to 12). The queue is on disk, so a restart loses nothing. One exporter serves every pipeline that names it.
+Every sender names how it reaches the receivers, where they are, where the ring is kept and the routing key; none of these has a default ([docs/decisions/exporter.md](docs/decisions/exporter.md), decisions 6 to 12). The queue is on disk, one per shard, so a restart loses nothing and a receiver that is down holds up only its own shards. One exporter serves every pipeline that names it.
 
 ### A complete config
 
@@ -75,6 +75,8 @@ exporters:
       traces: [trace_id]                   # optional: a signal's own key
     queue:
       storage: file_storage                # the queue lives on disk
+      shard_size_mib: 128                  # the most one shard's queue holds
+    shards: 64                             # groups of keys; each has one owner
     version_header: x-ring-version         # as the receivers' ring_guard names it
     start_token_header: x-ring-start       # as the receivers' ring_guard names it
     timeout: 5s                            # one request to a receiver
@@ -91,6 +93,16 @@ service:
 ```
 
 `protocol: grpc` takes receivers as `host:port`; `http` takes a URL. `tls` is the Collector's usual client TLS settings, as upstream's OTLP exporter. Retries go on until the data is delivered.
+
+### Shards and their queues
+
+Each routing key belongs to one of `shards` shards (crc32 of the key, modulo the count), and the ring gives each shard one owner, so a ring change moves whole shards. A batch is split by shard and saved, every part in its shard's queue on disk, before the client gets 200; a shard whose queue would go over `queue.shard_size_mib` refuses the batch with an error the client retries. Each shard's queue is sent oldest first to its owner, so a key's records arrive in order ([docs/decisions/exporter.md](docs/decisions/exporter.md), decision 32).
+
+The shard count is kept in the store with the ring. Changing `shards` is a ring change: the sender splits its queued data again by the new count before it sends by it. Keys move once when switching from upstream's `loadbalancing` exporter, which places keys, not shards. For the same reason, stop every sender of a build before shards before the first sender of this build starts: an older sender would read the new ring and place keys on its own.
+
+### Telemetry
+
+`otelcol.statefulloadbalancer.oldest_record.age` (seconds) says how old the oldest record waiting in each shard's queue is, by the record's own timestamp, so data piling up for a receiver shows at once (decision 33). It has one point per shard of each signal, with the attributes `server.address` and `server.port` of the shard's owner, `otelcol.signal` and `statefulloadbalancer.shard`, and is 0 for an empty queue. It goes out with the Collector's own metrics (`service.telemetry.metrics`). Details: [documentation.md](exporter/statefulloadbalancingexporter/documentation.md).
 
 ### Service discovery
 

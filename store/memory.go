@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"slices"
 	"sync"
 )
 
@@ -59,8 +58,7 @@ func (m *Memory) Swap(_ context.Context, from, to State) error {
 	if m.state.Current != from.Current || m.state.Next != from.Next {
 		return ErrConflict
 	}
-	m.state.Current, m.state.Receivers = to.Current, slices.Clone(to.Receivers)
-	m.state.Next, m.state.NextReceivers = to.Next, slices.Clone(to.NextReceivers)
+	m.state = to.clone()
 	m.changed()
 	return nil
 }

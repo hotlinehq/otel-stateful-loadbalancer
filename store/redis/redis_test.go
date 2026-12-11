@@ -35,12 +35,12 @@ var _ = Describe("The Redis store", func() {
 		It("reads an empty state, and writes the first ring", func() {
 			Expect(sut.Read()).To(Equal(store.State{}))
 			sut.StartAtRing(1, "r-0")
-			Expect(sut.Read()).To(Equal(store.State{Current: 1, Receivers: []string{"r-0"}}))
+			Expect(sut.Read()).To(Equal(store.State{Current: 1, Receivers: []string{"r-0"}, Shards: 64}))
 		})
 
 		It("lets only one of two processes write the first ring", func() {
 			first, second := sut.Process(), sut.Process()
-			to, err := store.Propose(store.State{}, []string{"r-0"})
+			to, err := store.Propose(store.State{}, []string{"r-0"}, 64)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(first.Swap(context.Background(), store.State{}, to)).To(Succeed())
 			Expect(second.Swap(context.Background(), store.State{}, to)).To(MatchError(store.ErrConflict))
@@ -59,6 +59,16 @@ var _ = Describe("The Redis store", func() {
 		It("refuses a list of receivers that is not a list", func() {
 			sut.WriteStateByHand("current", "8", "next", "0", "receivers", "r-0", "next_receivers", "null")
 			Expect(sut.TryRead()).To(MatchError(redis.ErrUnreadable))
+		})
+
+		It("refuses a shard count that is not a number", func() {
+			sut.WriteStateByHand("current", "8", "next", "0", "receivers", `["r-0"]`, "next_receivers", "null", "shards", "many")
+			Expect(sut.TryRead()).To(MatchError(redis.ErrUnreadable))
+		})
+
+		It("reads a state an older build wrote, with no shard count, as shard count 0", func() {
+			sut.WriteStateByHand("current", "8", "next", "0", "receivers", `["r-0"]`, "next_receivers", "null")
+			Expect(sut.TryRead()).To(Succeed())
 		})
 
 		It("refuses a state with fields missing", func() {
@@ -265,7 +275,7 @@ func (s *redisSUT) StartAtRing(version ring.Version, receivers ...string) {
 		if from.Current+1 < version {
 			list = []string{fmt.Sprintf("setup-%d", from.Current)}
 		}
-		proposed, err := store.Propose(from, list)
+		proposed, err := store.Propose(from, list, 64)
 		Expect(err).WithOffset(1).NotTo(HaveOccurred())
 		Expect(writer.Swap(context.Background(), from, proposed)).WithOffset(1).To(Succeed())
 		fenced := map[string]ring.Version{}
@@ -279,7 +289,7 @@ func (s *redisSUT) StartAtRing(version ring.Version, receivers ...string) {
 }
 
 func (s *redisSUT) TryProposeFirstRing(receivers ...string) error {
-	to, err := store.Propose(store.State{}, receivers)
+	to, err := store.Propose(store.State{}, receivers, 64)
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	return s.Process().Swap(context.Background(), store.State{}, to)
 }

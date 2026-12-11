@@ -1,0 +1,47 @@
+type: stateful_loadbalancing
+display_name: Stateful Load Balancing Exporter
+github_project: hotlinehq/otel-stateful-loadbalancer
+
+status:
+  disable_codecov_badge: true
+  class: exporter
+  stability:
+    development: [traces, metrics, logs, profiles]
+  distributions: []
+
+telemetry:
+  metrics:
+    statefulloadbalancer.oldest_record.age:
+      prefix: otelcol.
+      enabled: true
+      stability: development
+      description: "Age of the oldest record queued in a shard: now minus the record's own timestamp. Zero when the shard's queue is empty."
+      unit: s
+      gauge:
+        value_type: double
+        async: true
+      attributes: [otelcol.signal, server.address, server.port, statefulloadbalancer.shard]
+
+attributes:
+  otelcol.signal:
+    description: "The signal of the queued records: traces, metrics, logs or profiles."
+    type: string
+  server.address:
+    description: "Host of the receiver that owns the shard."
+    type: string
+  server.port:
+    description: "Port of the receiver that owns the shard."
+    type: int
+  statefulloadbalancer.shard:
+    description: "The shard's number, from 0 to the shard count less one."
+    type: int
+
+tests:
+  # The exporter's own Ginkgo tests start and stop it (decision 33).
+  skip_lifecycle: true
+  skip_shutdown: true
+  goleak:
+    ignore:
+      # Ginkgo's own handler of Ctrl-C, which runs until the test binary ends.
+      top:
+        - github.com/onsi/ginkgo/v2/internal/interrupt_handler.(*InterruptHandler).registerForInterrupts.func2

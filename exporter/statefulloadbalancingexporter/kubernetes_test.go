@@ -17,13 +17,14 @@ import (
 	"time"
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter"
+	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter/internal/metadatatest"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/receiver"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
+	"github.com/hotlinehq/otel-stateful-loadbalancer/store"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store/kube/kubetest"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/confmap"
 	"go.opentelemetry.io/collector/exporter"
-	"go.opentelemetry.io/collector/exporter/exportertest"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
 	"go.uber.org/zap"
@@ -89,6 +90,13 @@ var _ = Describe("The exporter in Kubernetes", Ordered, func() {
 				}
 			})
 
+			It("names each shard's owner by its pod name in the age gauge (decision 33)", func() {
+				sut.Send(letters()...)
+				Eventually(sut.Delivered).WithTimeout(ringChange).Should(ConsistOf(letters()))
+				Eventually(sut.AgeServers).Should(HaveLen(64))
+				Expect(sut.AgeServers()).To(HaveEach(BeElementOf(owner{Address: "r-0"}, owner{Address: "r-1"})))
+			})
+
 			It("keeps a restarted pod's keys, and reaches it at its new IP", func() {
 				sut.RestartPodAtNewIP("r-0")
 				sut.Send(letters()...)
@@ -122,6 +130,27 @@ var _ = Describe("The exporter in Kubernetes", Ordered, func() {
 	})
 
 	Context("with a ring in its ConfigMap edited by hand", func() {
+		It("takes a ring with more shards than any sender may run as no ring, and writes its own count over it", func() {
+			sut := server.forPods("http", "r-0", "r-1")
+			sut.Start()
+			sut.EditShardsByHand(store.MaxShards + 1)
+			Eventually(sut.Ring).WithTimeout(ringChange).Should(HaveField("Current", ring.Version(3)))
+			sut.Send(letters()...)
+			Eventually(sut.Delivered).WithTimeout(ringChange).Should(ConsistOf(letters()))
+		})
+
+		It("keeps sending every shard after the shard count went down and back up while it runs (decision 32)", func() {
+			sut := server.forPods("http", "r-0", "r-1")
+			sut.Start()
+			sut.Send(letters()...)
+			Eventually(sut.Delivered).WithTimeout(ringChange).Should(ConsistOf(letters()))
+			sut.EditShardsByHand(32)
+			// The proposer writes its own count back as the next ring.
+			Eventually(sut.Ring).WithTimeout(ringChange).Should(HaveField("Current", ring.Version(3)))
+			sut.Send(letters()...)
+			Eventually(sut.Delivered).WithTimeout(ringChange).Should(ConsistOf(slices.Concat(letters(), letters())))
+		})
+
 		It("sends nothing to a name that is not one pod name, as whoever edits the ConfigMap must not choose the host", func() {
 			sut := server.forPods("http", "r-0")
 			sut.WriteRing(1, "r-0", "elsewhere.example#")
@@ -283,6 +312,8 @@ type kubernetesSUT struct {
 
 	lock   sync.Mutex
 	traces exporter.Traces
+	// ageReader reads the age gauge of the exporter last started.
+	ageReader *ageReader
 	// storage holds the ring when the in_memory store is used.
 	storage   *memoryStorage
 	receivers map[string]*podReceiver
@@ -364,9 +395,13 @@ func (s *kubernetesSUT) TryStartWith(tune func(*statefulloadbalancingexporter.Co
 		s.storage = storage
 	}
 	s.lock.Unlock()
-	settings := exportertest.NewNopSettings(factory.Type())
+	reader := newAgeReader()
+	settings := metadatatest.NewSettings(reader.telemetry)
 	settings.ID = component.NewIDWithName(factory.Type(), s.name)
 	settings.Logger = s.logger
+	s.lock.Lock()
+	s.ageReader = reader
+	s.lock.Unlock()
 	traces, err := factory.CreateTraces(context.Background(), settings, config)
 	Expect(err).WithOffset(2).NotTo(HaveOccurred())
 	err = traces.Start(context.Background(), hostWith(map[component.ID]component.Component{storageID(): storage}))
@@ -585,13 +620,31 @@ func (s *kubernetesSUT) storeName() string {
 // WriteRing writes ring v of receivers to the store's ConfigMap before
 // the exporter starts, as an earlier sender would have.
 func (s *kubernetesSUT) WriteRing(v ring.Version, receivers ...string) {
-	value, err := json.Marshal(storedRing{Current: v, Receivers: receivers})
+	// With the exporter's default shard count, as its proposer writes it.
+	value, err := json.Marshal(map[string]any{"current": v, "receivers": receivers, "shards": 64})
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	_, err = s.client.CoreV1().ConfigMaps(s.namespace).Create(context.Background(), &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: s.storeName()}, Data: map[string]string{"state": string(value)},
 	}, metav1.CreateOptions{})
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	s.rings[v] = receivers
+}
+
+// EditShardsByHand writes the next ring version with another shard count
+// and the same receivers, as someone editing the ConfigMap would.
+func (s *kubernetesSUT) EditShardsByHand(shards int) {
+	configMaps := s.client.CoreV1().ConfigMaps(s.namespace)
+	configMap, err := configMaps.Get(context.Background(), s.storeName(), metav1.GetOptions{})
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	var state map[string]any
+	Expect(json.Unmarshal([]byte(configMap.Data["state"]), &state)).WithOffset(1).To(Succeed())
+	state["current"] = state["current"].(float64) + 1
+	state["shards"] = shards
+	value, err := json.Marshal(state)
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	configMap.Data["state"] = string(value)
+	_, err = configMaps.Update(context.Background(), configMap, metav1.UpdateOptions{})
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 }
 
 // Send sends one span per value, routed by route, labelled by value.
@@ -641,7 +694,8 @@ func (s *kubernetesSUT) WrongOwners() []string {
 	var wrong []string
 	for _, d := range s.delivered {
 		owners, err := ring.New(s.rings[d.version])
-		if err != nil || owners.Owner(s.keys[d.label]) != d.receiver {
+		// The exporter's default shard count, 64.
+		if err != nil || owners.ShardOwner(ring.Shard(s.keys[d.label], 64)) != d.receiver {
 			wrong = append(wrong, d.label)
 		}
 	}
@@ -661,4 +715,12 @@ func (s *kubernetesSUT) Logged() []string {
 		lines = append(lines, strings.Join(parts, " "))
 	}
 	return lines
+}
+
+// AgeServers are the owners the age gauge names, one per shard.
+func (s *kubernetesSUT) AgeServers() []owner {
+	s.lock.Lock()
+	reader := s.ageReader
+	s.lock.Unlock()
+	return reader.servers("traces")
 }

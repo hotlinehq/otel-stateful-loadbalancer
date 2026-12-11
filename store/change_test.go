@@ -30,8 +30,24 @@ var _ = Describe("Changing the ring", func() {
 			Expect(sut.TryPropose("r-0", "r-1")).To(MatchError(store.ErrChangePending))
 		})
 
-		It("refuses a proposal of the list already in use", func() {
-			Expect(sut.TryPropose("r-2", "r-0", "r-1")).To(MatchError(store.ErrSameReceivers))
+		It("refuses a proposal of the ring already in use: the same list and shard count", func() {
+			Expect(sut.TryPropose("r-2", "r-0", "r-1")).To(MatchError(store.ErrSameRing))
+		})
+
+		It("proposes the shard count with the list", func() {
+			sut.Propose("r-0", "r-1", "r-2", "r-3")
+			Expect(sut.NextShards()).To(Equal(64))
+			Expect(sut.Shards()).To(Equal(64))
+		})
+
+		It("proposes a new shard count for the same list", func() {
+			Expect(sut.TryProposeShards(128, "r-0", "r-1", "r-2")).To(Succeed())
+			Expect(sut.NextShards()).To(Equal(128))
+		})
+
+		It("refuses a shard count below 1, which would leave keys with no shard", func() {
+			Expect(sut.TryProposeShards(0, "r-0", "r-1", "r-2", "r-3")).To(MatchError(store.ErrShardCount))
+			Expect(sut.TryProposeShards(store.MaxShards+1, "r-0", "r-1", "r-2", "r-3")).To(MatchError(store.ErrShardCount))
 		})
 
 		It("refuses a proposal the ring could not be built from", func() {
@@ -69,6 +85,14 @@ var _ = Describe("Changing the ring", func() {
 			Expect(sut.Receivers()).To(Equal([]string{"r-0", "r-1", "r-2", "r-3"}))
 			Expect(sut.Next()).To(BeZero())
 			Expect(sut.NextReceivers()).To(BeEmpty())
+		})
+
+		It("commits the new shard count with the ring", func() {
+			Expect(sut.TryProposeShards(128, "r-0", "r-1", "r-2")).To(Succeed())
+			sut.FenceAll(9, "r-0", "r-1", "r-2")
+			sut.Commit()
+			Expect(sut.Shards()).To(Equal(128))
+			Expect(sut.NextShards()).To(BeZero())
 		})
 
 		It("commits when a receiver that did not fence is really gone", func() {
@@ -126,13 +150,17 @@ func forNoRing() *changeSUT {
 
 func forRingInUse(version ring.Version, receivers ...string) *changeSUT {
 	return &changeSUT{
-		state:    store.State{Current: version, Receivers: receivers},
+		state:    store.State{Current: version, Receivers: receivers, Shards: 64},
 		fencedAt: map[string]ring.Version{},
 	}
 }
 
 func (s *changeSUT) TryPropose(receivers ...string) error {
-	next, err := store.Propose(s.state, receivers)
+	return s.TryProposeShards(64, receivers...)
+}
+
+func (s *changeSUT) TryProposeShards(shards int, receivers ...string) error {
+	next, err := store.Propose(s.state, receivers, shards)
 	if err == nil {
 		s.state = next
 	}
@@ -195,3 +223,5 @@ func (s *changeSUT) Current() ring.Version   { return s.state.Current }
 func (s *changeSUT) Next() ring.Version      { return s.state.Next }
 func (s *changeSUT) Receivers() []string     { return s.state.Receivers }
 func (s *changeSUT) NextReceivers() []string { return s.state.NextReceivers }
+func (s *changeSUT) Shards() int             { return s.state.Shards }
+func (s *changeSUT) NextShards() int         { return s.state.NextShards }

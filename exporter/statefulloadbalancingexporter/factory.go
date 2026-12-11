@@ -6,11 +6,9 @@ package statefulloadbalancingexporter
 import (
 	"context"
 	"sync"
-	"time"
 
+	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter/internal/metadata"
 	"go.opentelemetry.io/collector/component"
-	"go.opentelemetry.io/collector/config/configoptional"
-	"go.opentelemetry.io/collector/config/configretry"
 	"go.opentelemetry.io/collector/consumer"
 	"go.opentelemetry.io/collector/exporter"
 	"go.opentelemetry.io/collector/exporter/exporterhelper"
@@ -24,25 +22,25 @@ import (
 func NewFactory() exporter.Factory {
 	shared := &sharedExporters{byID: map[component.ID]*ringExporter{}}
 	return xexporter.NewFactory(
-		component.MustNewType("stateful_loadbalancing"),
+		metadata.Type,
 		defaultConfig,
 		xexporter.WithTraces(func(ctx context.Context, settings exporter.Settings, config component.Config) (exporter.Traces, error) {
 			e := shared.get(settings, config.(*Config))
 			return exporterhelper.NewTraces(ctx, settings, config, e.pushTraces, e.options()...)
-		}, component.StabilityLevelDevelopment),
+		}, metadata.TracesStability),
 		xexporter.WithMetrics(func(ctx context.Context, settings exporter.Settings, config component.Config) (exporter.Metrics, error) {
 			e := shared.get(settings, config.(*Config))
 			return exporterhelper.NewMetrics(ctx, settings, config, e.pushMetrics, e.options()...)
-		}, component.StabilityLevelDevelopment),
+		}, metadata.MetricsStability),
 		xexporter.WithLogs(func(ctx context.Context, settings exporter.Settings, config component.Config) (exporter.Logs, error) {
 			e := shared.get(settings, config.(*Config))
 			return exporterhelper.NewLogs(ctx, settings, config, e.pushLogs, e.options()...)
-		}, component.StabilityLevelDevelopment),
+		}, metadata.LogsStability),
 		// Profiles need the Collector's feature gate service.profilesSupport.
 		xexporter.WithProfiles(func(ctx context.Context, settings exporter.Settings, config component.Config) (xexporter.Profiles, error) {
 			e := shared.get(settings, config.(*Config))
 			return xexporterhelper.NewProfiles(ctx, settings, config, e.pushProfiles, e.options()...)
-		}, component.StabilityLevelDevelopment),
+		}, metadata.ProfilesStability),
 	)
 }
 
@@ -69,25 +67,13 @@ func (s *sharedExporters) forget(id component.ID) {
 	delete(s.byID, id)
 }
 
-// options wrap the exporter in the Collector's queue on disk and its retry,
-// which never gives up (spec rule 1). The first retry comes soon, as a 503
-// during a ring change lasts about as long as the change.
+// options start and stop the exporter with each pipeline. The exporter
+// keeps its own queue per shard and retries for ever (decision 32), so it
+// takes neither the Collector's queue nor its retry.
 func (e *ringExporter) options() []exporterhelper.Option {
-	queue := exporterhelper.NewDefaultQueueConfig()
-	queue.StorageID = configoptional.Some(e.config.Queue.Storage)
-	retry := configretry.BackOffConfig{
-		Enabled:             true,
-		InitialInterval:     100 * time.Millisecond,
-		RandomizationFactor: 0.5,
-		Multiplier:          1.5,
-		MaxInterval:         5 * time.Second,
-		MaxElapsedTime:      0,
-	}
 	return []exporterhelper.Option{
 		exporterhelper.WithStart(e.start),
 		exporterhelper.WithShutdown(e.shutdown),
-		exporterhelper.WithQueue(configoptional.Some(queue)),
-		exporterhelper.WithRetry(retry),
 		// Each request has its own timeout (Config.Timeout); a push sends
 		// several, so it has none of its own.
 		exporterhelper.WithTimeout(exporterhelper.TimeoutConfig{}),

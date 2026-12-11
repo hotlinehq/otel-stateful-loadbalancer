@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter"
+	"github.com/hotlinehq/otel-stateful-loadbalancer/store"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/config/configcompression"
@@ -282,6 +283,32 @@ var _ = Describe("The exporter's settings", func() {
 		config := sut.Valid()
 		config.Timeout = 0
 		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrTimeout))
+	})
+
+	It("splits keys into 64 shards, each queue holding up to 128 MiB, by default (decision 32)", func() {
+		Expect(sut.Default().Shards).To(Equal(64))
+		Expect(sut.Default().Queue.ShardSizeMiB).To(Equal(128))
+	})
+
+	It("reads the shard count and the shard queue size from YAML", func() {
+		config := sut.FromYAML(map[string]any{
+			"routing_key": map[string]any{"default": []any{"route"}},
+			"shards":      16,
+			"queue":       map[string]any{"storage": "file_storage", "shard_size_mib": 32},
+		})
+		Expect(config.Shards).To(Equal(16))
+		Expect(config.Queue.ShardSizeMiB).To(Equal(32))
+	})
+
+	It("needs at least one shard, and room for at least 1 MiB in each shard's queue", func() {
+		config := sut.Valid()
+		config.Shards = 0
+		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrShards))
+		config.Shards = store.MaxShards + 1
+		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrShards))
+		config = sut.Valid()
+		config.Queue.ShardSizeMiB = 0
+		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrShardSize))
 	})
 })
 

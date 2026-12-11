@@ -60,10 +60,10 @@ Store (Kubernetes adapter: ConfigMap + Leases)
 ## Normal work
 
 **Sender**
-1. Receives OTLP, saves it to its disk queue, then answers 200. Queue full: answers 503 and the client keeps the data.
-2. Takes a batch, splits it by routing key, finds each owner in the ring.
+1. Receives OTLP, splits it by the shard of each routing key, saves every part to its shard's disk queue, then answers 200. A shard's queue full: answers 503 and the client keeps the data.
+2. Each shard's queue is sent oldest first to the shard's owner in the ring in use (exporter decision 32).
 3. Sends each part with the version of the ring that picked its owner. Ring and header are bound per request, never mixed.
-4. 200: done. Anything else: keep and retry, forever. A retry is routed again with the ring current at that moment.
+4. 200: done. Anything else: keep and retry, forever. A retry goes to the owner in the ring current at that moment.
 
 **Receiver**
 1. On start it is closed: floor 0, a new start token, not ready. It refuses every request with a version header and puts its token in a reply header of every answer while closed. The proposer sees it is not ready, gets the token, reads the store fresh, and sends a fence call with the version (`next` if a change is pending, else `current`) and the token. Only the current token opens it. The receiver never reads the store.
@@ -119,7 +119,7 @@ The cost is always time, never lost data or a second owner.
 ## Open points
 
 1. **What triggers a change:** only a change of the wanted number of receivers, or also a receiver that is down. The spec assumes the number only: a crashed receiver returns under the same name and its keys wait.
-2. **Whole-batch retries.** Upstream resends a whole batch when one part fails, so healthy keys get repeats while another receiver is down, and a long outage can fill the queue. Measure; consider splitting before queueing.
+2. **Whole-batch retries.** Closed by a queue per shard (exporter decision 32): a batch is split before it is queued, so a receiver that is down holds up only its own shards.
 3. **Sender drain on removal.**
 4. **HTTP/2 without TLS** between senders and receivers (Go falls back to HTTP/1.1 unless told otherwise).
 5. **Scale-down order.** Kubernetes removes the pod before the ring changes, so its keys wait for a few seconds.
