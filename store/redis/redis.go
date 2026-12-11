@@ -35,7 +35,8 @@ var ErrNotOnDisk = errors.New("redis did not confirm the write is on its disk; i
 var errNoField = errors.New("a field of the state is missing")
 
 // The hash's fields: the versions as decimal text, so the swap script
-// compares them exactly, and the lists as JSON.
+// compares them exactly, and the lists as JSON. swapScript names them too,
+// as Lua cannot read Go's constants: change both together.
 const (
 	fieldCurrent       = "current"
 	fieldNext          = "next"
