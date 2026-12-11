@@ -2,6 +2,8 @@
 
 [TLA+](https://lamport.azurewebsites.net/tla/tla.html) is a language for describing an algorithm as states and steps. Its checker, TLC, tries every possible order of steps in a small model and reports any order that breaks a rule.
 
+For a plain explanation with diagrams of what fencing protects and how each part recovers from a crash, read [fencing.md](fencing.md).
+
 ## The model
 
 `RingSwitch.tla` models [../spec.md](../spec.md) with 2 senders, 2 receivers, 2 calls on one routing key, and two ring changes (scale up from 1 to 2 receivers, then down again). One key moves to the new receiver and back.
