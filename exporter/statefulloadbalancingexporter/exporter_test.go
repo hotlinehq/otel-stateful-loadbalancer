@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter"
+	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter/internal/metadatatest"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter/internal/shardqueue"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/receiver"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
@@ -38,6 +39,8 @@ import (
 	"go.opentelemetry.io/collector/pdata/pprofile/pprofileotlp"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
+	"go.opentelemetry.io/otel/metric"
+	noopmetric "go.opentelemetry.io/otel/metric/noop"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -504,6 +507,10 @@ var _ = Describe("The exporter", func() {
 			Expect(startOn(map[component.ID]component.Component{storageID(): brokenStorage{failOn: "read state"}})).To(MatchError(errBrokenStorage))
 		})
 
+		It("refuses to start when the Collector's telemetry refuses its age gauge (decision 33)", func() {
+			Expect(startMeasuredBy(refusingMeters{}, func(*statefulloadbalancingexporter.Config) {}, map[component.ID]component.Component{storageID(): newMemoryStorage()})).To(MatchError(errRefusedGauge))
+		})
+
 		It("refuses to start when the ring kept on disk cannot be read, rather than guess one", func() {
 			Expect(startOn(storedOnDisk("state", "seven"))).To(MatchError(statefulloadbalancingexporter.ErrStoredVersion))
 			Expect(startOn(storedOnDisk("version", "seven"))).To(MatchError(statefulloadbalancingexporter.ErrStoredVersion))
@@ -540,6 +547,19 @@ var _ = Describe("The exporter", func() {
 })
 
 var errBrokenStorage = errors.New("broken storage")
+
+var errRefusedGauge = errors.New("the telemetry refuses the gauge")
+
+// refusingMeters are telemetry that refuses every gauge callback.
+type refusingMeters struct{ noopmetric.MeterProvider }
+
+func (refusingMeters) Meter(string, ...metric.MeterOption) metric.Meter { return refusingMeter{} }
+
+type refusingMeter struct{ noopmetric.Meter }
+
+func (refusingMeter) RegisterCallback(metric.Callback, ...metric.Observable) (metric.Registration, error) {
+	return nil, errRefusedGauge
+}
 
 // letters are 26 routing key values.
 // storedOnDisk is a storage holding value under key.
@@ -585,6 +605,8 @@ type exporterSUT struct {
 	shardsOf  map[ring.Version]int
 	delivered []delivery
 	shapes    []string
+	// ageReader reads the age gauge of the exporter last started.
+	ageReader *ageReader
 	// metricCopies counts the metrics the receivers got.
 	metricCopies int
 	refusals     int
@@ -790,9 +812,13 @@ func (s *exporterSUT) startOnFactory(receivers ...int) {
 	s.lock.Unlock()
 	// One name in the config across restarts, as a Collector's YAML keeps
 	// it: the test settings would make a new random one each time.
-	settings := exportertest.NewNopSettings(factory.Type())
+	reader := newAgeReader()
+	settings := metadatatest.NewSettings(reader.telemetry)
 	settings.ID = component.NewID(factory.Type())
 	settings.Logger = zap.New(s.logCore)
+	s.lock.Lock()
+	s.ageReader = reader
+	s.lock.Unlock()
 	host := hostWith(map[component.ID]component.Component{storageID(): s.storage})
 	s.running = map[string]component.Component{}
 	for _, signal := range s.signals {
@@ -1024,10 +1050,18 @@ func startTwiceOnOneFactory(first, second func(*statefulloadbalancingexporter.Co
 }
 
 func startTuned(tune func(*statefulloadbalancingexporter.Config), extensions map[component.ID]component.Component) error {
+	return startMeasuredBy(noopmetric.NewMeterProvider(), tune, extensions)
+}
+
+// startMeasuredBy is startTuned with the Collector's own telemetry going
+// to meters.
+func startMeasuredBy(meters metric.MeterProvider, tune func(*statefulloadbalancingexporter.Config), extensions map[component.ID]component.Component) error {
 	factory := statefulloadbalancingexporter.NewFactory()
 	config := validConfig(factory)
 	tune(config)
-	traces, err := factory.CreateTraces(context.Background(), exportertest.NewNopSettings(factory.Type()), config)
+	settings := exportertest.NewNopSettings(factory.Type())
+	settings.MeterProvider = meters
+	traces, err := factory.CreateTraces(context.Background(), settings, config)
 	Expect(err).WithOffset(2).NotTo(HaveOccurred())
 	err = traces.Start(context.Background(), hostWith(extensions))
 	DeferCleanup(traces.Shutdown, context.Background())

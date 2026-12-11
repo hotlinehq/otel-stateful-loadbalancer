@@ -146,8 +146,11 @@ func forExporterFoundBy(protocol string, stored []string, discover func(*exporte
 }
 
 // hostAndPort is where the fake receiver listens.
-func (s *exporterSUT) hostAndPort() (string, uint16) {
-	address := s.receivers[0].address
+func (s *exporterSUT) hostAndPort() (string, uint16) { return s.hostAndPortOf(0) }
+
+// hostAndPortOf is where fake receiver i listens.
+func (s *exporterSUT) hostAndPortOf(i int) (string, uint16) {
+	address := s.receivers[i].address
 	if s.protocol == "http" {
 		parsed, err := url.Parse(address)
 		Expect(err).WithOffset(2).NotTo(HaveOccurred())

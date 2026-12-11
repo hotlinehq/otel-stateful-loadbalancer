@@ -17,13 +17,13 @@ import (
 	"time"
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter"
+	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter/internal/metadatatest"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/receiver"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store/kube/kubetest"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/confmap"
 	"go.opentelemetry.io/collector/exporter"
-	"go.opentelemetry.io/collector/exporter/exportertest"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
 	"go.uber.org/zap"
@@ -87,6 +87,13 @@ var _ = Describe("The exporter in Kubernetes", Ordered, func() {
 				if protocol == "grpc" {
 					Eventually(sut.OpenConnections).WithArguments("r-1").Should(BeZero())
 				}
+			})
+
+			It("names each shard's owner by its pod name in the age gauge (decision 33)", func() {
+				sut.Send(letters()...)
+				Eventually(sut.Delivered).WithTimeout(ringChange).Should(ConsistOf(letters()))
+				Eventually(sut.AgeServers).Should(HaveLen(64))
+				Expect(sut.AgeServers()).To(HaveEach(BeElementOf(owner{Address: "r-0"}, owner{Address: "r-1"})))
 			})
 
 			It("keeps a restarted pod's keys, and reaches it at its new IP", func() {
@@ -283,6 +290,8 @@ type kubernetesSUT struct {
 
 	lock   sync.Mutex
 	traces exporter.Traces
+	// ageReader reads the age gauge of the exporter last started.
+	ageReader *ageReader
 	// storage holds the ring when the in_memory store is used.
 	storage   *memoryStorage
 	receivers map[string]*podReceiver
@@ -364,9 +373,13 @@ func (s *kubernetesSUT) TryStartWith(tune func(*statefulloadbalancingexporter.Co
 		s.storage = storage
 	}
 	s.lock.Unlock()
-	settings := exportertest.NewNopSettings(factory.Type())
+	reader := newAgeReader()
+	settings := metadatatest.NewSettings(reader.telemetry)
 	settings.ID = component.NewIDWithName(factory.Type(), s.name)
 	settings.Logger = s.logger
+	s.lock.Lock()
+	s.ageReader = reader
+	s.lock.Unlock()
 	traces, err := factory.CreateTraces(context.Background(), settings, config)
 	Expect(err).WithOffset(2).NotTo(HaveOccurred())
 	err = traces.Start(context.Background(), hostWith(map[component.ID]component.Component{storageID(): storage}))
@@ -663,4 +676,12 @@ func (s *kubernetesSUT) Logged() []string {
 		lines = append(lines, strings.Join(parts, " "))
 	}
 	return lines
+}
+
+// AgeServers are the owners the age gauge names, one per shard.
+func (s *kubernetesSUT) AgeServers() []owner {
+	s.lock.Lock()
+	reader := s.ageReader
+	s.lock.Unlock()
+	return reader.servers("traces")
 }

@@ -7,6 +7,7 @@ import (
 	"context"
 	"sync"
 
+	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter/internal/metadata"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/consumer"
 	"go.opentelemetry.io/collector/exporter"
@@ -21,25 +22,25 @@ import (
 func NewFactory() exporter.Factory {
 	shared := &sharedExporters{byID: map[component.ID]*ringExporter{}}
 	return xexporter.NewFactory(
-		component.MustNewType("stateful_loadbalancing"),
+		metadata.Type,
 		defaultConfig,
 		xexporter.WithTraces(func(ctx context.Context, settings exporter.Settings, config component.Config) (exporter.Traces, error) {
 			e := shared.get(settings, config.(*Config))
 			return exporterhelper.NewTraces(ctx, settings, config, e.pushTraces, e.options()...)
-		}, component.StabilityLevelDevelopment),
+		}, metadata.TracesStability),
 		xexporter.WithMetrics(func(ctx context.Context, settings exporter.Settings, config component.Config) (exporter.Metrics, error) {
 			e := shared.get(settings, config.(*Config))
 			return exporterhelper.NewMetrics(ctx, settings, config, e.pushMetrics, e.options()...)
-		}, component.StabilityLevelDevelopment),
+		}, metadata.MetricsStability),
 		xexporter.WithLogs(func(ctx context.Context, settings exporter.Settings, config component.Config) (exporter.Logs, error) {
 			e := shared.get(settings, config.(*Config))
 			return exporterhelper.NewLogs(ctx, settings, config, e.pushLogs, e.options()...)
-		}, component.StabilityLevelDevelopment),
+		}, metadata.LogsStability),
 		// Profiles need the Collector's feature gate service.profilesSupport.
 		xexporter.WithProfiles(func(ctx context.Context, settings exporter.Settings, config component.Config) (xexporter.Profiles, error) {
 			e := shared.get(settings, config.(*Config))
 			return xexporterhelper.NewProfiles(ctx, settings, config, e.pushProfiles, e.options()...)
-		}, component.StabilityLevelDevelopment),
+		}, metadata.ProfilesStability),
 	)
 }
 

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter/internal/metadata"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter/internal/shardqueue"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/proposer"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
@@ -96,6 +97,9 @@ type ringExporter struct {
 	changed chan struct{}
 	// senders is how many shards of each lane have a sender running.
 	senders int
+
+	// telemetry reports the age of the oldest queued records (decision 33).
+	telemetry *metadata.TelemetryBuilder
 }
 
 func newRingExporter(config *Config, settings exporter.Settings, forget func()) *ringExporter {
@@ -154,6 +158,9 @@ func (e *ringExporter) begin(ctx context.Context, host component.Host) error {
 	if err == nil {
 		var watch <-chan store.State
 		if watch, err = ringStore.Watch(run); err == nil {
+			err = e.startGauge()
+		}
+		if err == nil {
 			e.transport, e.stop = sender, stop
 			e.running.Add(2)
 			// uncaught: it only reads the store's states, refiles the queues
@@ -515,6 +522,7 @@ func (e *ringExporter) shutdown(ctx context.Context) error {
 		return nil
 	}
 	e.forget()
+	e.telemetry.Shutdown()
 	e.stop()
 	e.running.Wait()
 	return errors.Join(e.transport.close(), e.closeStore(ctx), e.closeQueues(ctx))
