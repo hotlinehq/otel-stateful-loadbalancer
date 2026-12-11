@@ -43,6 +43,8 @@ const (
 	fieldNext          = "next"
 	fieldReceivers     = "receivers"
 	fieldNextReceivers = "next_receivers"
+	fieldShards        = "shards"
+	fieldNextShards    = "next_shards"
 )
 
 // swapScript writes the new state only if the stored versions are still
@@ -53,7 +55,7 @@ local stored = redis.call('HMGET', KEYS[1], 'current', 'next')
 if (stored[1] or '0') ~= ARGV[1] or (stored[2] or '0') ~= ARGV[2] then
   return 0
 end
-redis.call('HSET', KEYS[1], 'current', ARGV[3], 'next', ARGV[4], 'receivers', ARGV[5], 'next_receivers', ARGV[6])
+redis.call('HSET', KEYS[1], 'current', ARGV[3], 'next', ARGV[4], 'receivers', ARGV[5], 'next_receivers', ARGV[6], 'shards', ARGV[8], 'next_shards', ARGV[9])
 redis.call('PUBLISH', ARGV[7], ARGV[3] .. '/' .. ARGV[4])
 return 1
 `
@@ -122,6 +124,8 @@ func (s *Store) Read(ctx context.Context) (store.State, error) {
 		parseVersion(fields, fieldNext, &state.Next),
 		parseList(fields, fieldReceivers, &state.Receivers),
 		parseList(fields, fieldNextReceivers, &state.NextReceivers),
+		parseCount(fields, fieldShards, &state.Shards),
+		parseCount(fields, fieldNextShards, &state.NextShards),
 	}
 	if err := errors.Join(errs...); err != nil {
 		return store.State{}, fmt.Errorf("%w: %w", ErrUnreadable, err)
@@ -136,6 +140,18 @@ func parseVersion(fields map[string]string, name string, version *ring.Version) 
 	}
 	parsed, err := strconv.ParseUint(text, 10, 64)
 	*version = ring.Version(parsed)
+	return err
+}
+
+// parseCount reads a shard count. A hash an older build wrote has none,
+// which reads as 0: no shard count yet.
+func parseCount(fields map[string]string, name string, count *int) error {
+	text, ok := fields[name]
+	if !ok {
+		return nil
+	}
+	parsed, err := strconv.Atoi(text)
+	*count = parsed
 	return err
 }
 
@@ -161,7 +177,8 @@ func (s *Store) Swap(ctx context.Context, from, to store.State) error {
 	}
 	written, err := s.swap.Run(ctx, s.client, []string{s.stateKey},
 		text(from.Current), text(from.Next), text(to.Current), text(to.Next),
-		string(receivers), string(nextReceivers), s.changes).Int()
+		string(receivers), string(nextReceivers), s.changes,
+		strconv.Itoa(to.Shards), strconv.Itoa(to.NextShards)).Int()
 	if err == nil && written == 0 {
 		return store.ErrConflict
 	}
@@ -235,7 +252,7 @@ func (s *Store) Watch(ctx context.Context) (<-chan store.State, error) {
 }
 
 func equal(a, b store.State) bool {
-	return a.Current == b.Current && a.Next == b.Next &&
+	return a.Current == b.Current && a.Next == b.Next && a.Shards == b.Shards && a.NextShards == b.NextShards &&
 		slices.Equal(a.Receivers, b.Receivers) && slices.Equal(a.NextReceivers, b.NextReceivers)
 }
 

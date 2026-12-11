@@ -52,6 +52,28 @@ var _ = Describe("The hash ring that picks one owner per routing key", func() {
 		Expect(crowded.OwnersOf(sut.SampleKeys())).To(HaveEach(BeElementOf(manyReceivers(660))))
 	})
 
+	It("puts a key in the same shard whatever the receivers, since a shard is a fixed group of keys", func() {
+		Expect(ring.Shard([]byte("checkout|shop|/orders"), 64)).To(Equal(ring.Shard([]byte("checkout|shop|/orders"), 64)))
+		Expect(sut.ShardsOf(sut.SampleKeys(), 64)).To(HaveEach(BeNumerically("<", 64)))
+		Expect(sut.ShardsOf(sut.SampleKeys(), 64)).To(ContainElements(0, 63))
+	})
+
+	It("gives every shard one owner from the list, picked the same way by every sender", func() {
+		shuffled := forReceivers("r-2:4318", "r-0:4318", "r-1:4318")
+		Expect(shuffled.ShardOwners(64)).To(Equal(sut.ShardOwners(64)))
+		Expect(sut.ShardOwners(64)).To(HaveEach(BeElementOf("r-0:4318", "r-1:4318", "r-2:4318")))
+	})
+
+	It("spreads the shards over every receiver", func() {
+		Expect(sut.ShardOwners(64)).To(ContainElements("r-0:4318", "r-1:4318", "r-2:4318"))
+	})
+
+	It("moves whole shards only to the new receiver when one is added", func() {
+		grown := forReceivers("r-0:4318", "r-1:4318", "r-2:4318", "r-3:4318")
+		Expect(grown.ShardsMovedTo(sut, 64, "r-0:4318", "r-1:4318", "r-2:4318")).To(BeZero())
+		Expect(grown.ShardOwners(64)).To(ContainElement("r-3:4318"))
+	})
+
 	It("owns nothing when it was not built from a list", func() {
 		Expect(ring.Ring{}.Owner([]byte("checkout|shop|/orders"))).To(BeEmpty())
 	})
@@ -121,6 +143,36 @@ func (s ringSUT) KeysMovedTo(before ringSUT, old ...string) int {
 	for _, key := range s.SampleKeys() {
 		now := s.Owner(key)
 		if now != before.Owner(key) && slices.Contains(old, now) {
+			moved++
+		}
+	}
+	return moved
+}
+
+func (s ringSUT) ShardsOf(keys []string, shards int) []int {
+	of := make([]int, 0, len(keys))
+	for _, key := range keys {
+		of = append(of, ring.Shard([]byte(key), shards))
+	}
+	return of
+}
+
+// ShardOwners lists the owner of each shard, in shard order.
+func (s ringSUT) ShardOwners(shards int) []string {
+	owners := make([]string, 0, shards)
+	for shard := range shards {
+		owners = append(owners, s.ring.ShardOwner(shard))
+	}
+	return owners
+}
+
+// ShardsMovedTo counts the shards that moved from one old receiver to
+// another old receiver.
+func (s ringSUT) ShardsMovedTo(before ringSUT, shards int, old ...string) int {
+	moved := 0
+	for shard := range shards {
+		now := s.ring.ShardOwner(shard)
+		if now != before.ring.ShardOwner(shard) && slices.Contains(old, now) {
 			moved++
 		}
 	}

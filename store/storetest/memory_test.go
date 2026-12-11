@@ -12,7 +12,7 @@ import (
 // one value, as only one process can hold it.
 var _ = Describe("The in-memory store", func() {
 	storetest.ItKeepsTheStorePromises(func() storetest.Subject {
-		memory := store.NewMemory(store.State{Current: 8, Receivers: []string{"r-0", "r-1", "r-2"}})
+		memory := store.NewMemory(store.State{Current: 8, Receivers: []string{"r-0", "r-1", "r-2"}, Shards: 64})
 		return storetest.Subject{Store: memory, SecondProcess: memory}
 	})
 })

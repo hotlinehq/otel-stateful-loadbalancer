@@ -47,12 +47,12 @@ var _ = Describe("The Kubernetes store", Ordered, func() {
 		It("reads an empty state, and writes the first ring", func() {
 			Expect(sut.Read()).To(Equal(store.State{}))
 			sut.StartAtRing(1, "r-0")
-			Expect(sut.Read()).To(Equal(store.State{Current: 1, Receivers: []string{"r-0"}}))
+			Expect(sut.Read()).To(Equal(store.State{Current: 1, Receivers: []string{"r-0"}, Shards: 64}))
 		})
 
 		It("lets only one of two processes write the first ring", func() {
 			first, second := sut.Process("first"), sut.Process("second")
-			to, err := store.Propose(store.State{}, []string{"r-0"})
+			to, err := store.Propose(store.State{}, []string{"r-0"}, 64)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(first.Swap(context.Background(), store.State{}, to)).To(Succeed())
 			Expect(second.Swap(context.Background(), store.State{}, to)).To(MatchError(store.ErrConflict))
@@ -154,7 +154,7 @@ func (s *kubeSUT) StartAtRing(version ring.Version, receivers ...string) {
 		if from.Current+1 < version {
 			list = []string{fmt.Sprintf("setup-%d", from.Current)}
 		}
-		proposed, err := store.Propose(from, list)
+		proposed, err := store.Propose(from, list, 64)
 		Expect(err).WithOffset(1).NotTo(HaveOccurred())
 		Expect(writer.Swap(context.Background(), from, proposed)).WithOffset(1).To(Succeed())
 		fenced := map[string]ring.Version{}

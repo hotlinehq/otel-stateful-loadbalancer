@@ -23,8 +23,11 @@ var (
 	// ErrChangePending refuses a proposal while another change is under
 	// way: one change at a time.
 	ErrChangePending = errors.New("a ring change is already pending")
-	// ErrSameReceivers refuses a proposal of the list already in use.
-	ErrSameReceivers = errors.New("the proposed receivers are the ones in use")
+	// ErrSameRing refuses a proposal of the ring already in use: the same
+	// receivers and the same shard count.
+	ErrSameRing = errors.New("the proposed receivers and shard count are the ones in use")
+	// ErrNoShards refuses a shard count below 1: keys would have no shard.
+	ErrNoShards = errors.New("a ring needs at least one shard")
 	// ErrNoChange refuses a commit with no change pending.
 	ErrNoChange = errors.New("no ring change is pending")
 	// ErrNotAllFenced refuses a commit while a receiver of the ring in use
@@ -48,23 +51,35 @@ type State struct {
 	Next ring.Version `json:"next"`
 	// NextReceivers are the receivers of ring Next.
 	NextReceivers []string `json:"next_receivers"`
+	// Shards is the shard count of ring Current: every key's shard is its
+	// hash modulo Shards (decision 32 of docs/decisions/exporter.md). 0
+	// before the first ring, or when an older build wrote the state.
+	Shards int `json:"shards"`
+	// NextShards is the shard count of ring Next; 0 when no change is
+	// pending.
+	NextShards int `json:"next_shards"`
 }
 
-// Propose starts a change to a new list of receivers: Next becomes
-// Current + 1. The proposer writes the result with its store's Swap.
-func Propose(s State, receivers []string) (State, error) {
+// Propose starts a change to a new list of receivers or a new shard
+// count: Next becomes Current + 1. The proposer writes the result with its
+// store's Swap.
+func Propose(s State, receivers []string, shards int) (State, error) {
 	if s.Next != 0 {
 		return State{}, fmt.Errorf("%w: version %d", ErrChangePending, s.Next)
 	}
 	if _, err := ring.New(receivers); err != nil {
 		return State{}, err
 	}
-	if sameMembers(s.Receivers, receivers) {
-		return State{}, ErrSameReceivers
+	if shards < 1 {
+		return State{}, fmt.Errorf("%w: %d", ErrNoShards, shards)
+	}
+	if sameMembers(s.Receivers, receivers) && s.Shards == shards {
+		return State{}, ErrSameRing
 	}
 	next := s.clone()
 	next.Next = s.Current + 1
 	next.NextReceivers = slices.Clone(receivers)
+	next.NextShards = shards
 	// At the largest version, Next would wrap to 0, which reads as no
 	// change: refused, rather than written again and again.
 	if err := CheckStep(s, next); err != nil {
@@ -93,8 +108,8 @@ func Commit(s State, fencedAt map[string]ring.Version, gone []string) (State, er
 		return State{}, fmt.Errorf("%w at version %d: %v", ErrNotAllFenced, s.Next, waiting)
 	}
 	next := s.clone()
-	next.Current, next.Receivers = s.Next, slices.Clone(s.NextReceivers)
-	next.Next, next.NextReceivers = 0, nil
+	next.Current, next.Receivers, next.Shards = s.Next, slices.Clone(s.NextReceivers), s.NextShards
+	next.Next, next.NextReceivers, next.NextShards = 0, nil, 0
 	return next, nil
 }
 
@@ -118,6 +133,8 @@ func (s State) clone() State {
 		Receivers:     slices.Clone(s.Receivers),
 		Next:          s.Next,
 		NextReceivers: slices.Clone(s.NextReceivers),
+		Shards:        s.Shards,
+		NextShards:    s.NextShards,
 	}
 }
 

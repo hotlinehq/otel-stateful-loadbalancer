@@ -190,7 +190,7 @@ func (s *Store) Watch(ctx context.Context) (<-chan store.State, error) {
 }
 
 func equal(a, b store.State) bool {
-	return a.Current == b.Current && a.Next == b.Next &&
+	return a.Current == b.Current && a.Next == b.Next && a.Shards == b.Shards && a.NextShards == b.NextShards &&
 		slices.Equal(a.Receivers, b.Receivers) && slices.Equal(a.NextReceivers, b.NextReceivers)
 }
 

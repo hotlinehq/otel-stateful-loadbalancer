@@ -8,6 +8,7 @@ import (
 	"hash/crc32"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -75,6 +76,21 @@ func (r Ring) Owner(key []byte) string {
 		i = 0
 	}
 	return r.points[i].receiver
+}
+
+// Shard gives a routing key's shard: its hash modulo shards. It depends
+// only on the key and the count, never on the receivers, so a shard is a
+// fixed group of keys, as a Kafka partition is (docs/decisions/exporter.md,
+// decision 32). shards must be at least 1.
+func Shard(key []byte, shards int) int {
+	return int(crc32.ChecksumIEEE(key) % uint32(shards))
+}
+
+// ShardOwner returns the receiver that owns a shard, and so every key in
+// it: the owner of the shard's number, written in decimal, on the ring.
+// A ring change moves whole shards, with as few moves as it moves keys.
+func (r Ring) ShardOwner(shard int) string {
+	return r.Owner([]byte(strconv.Itoa(shard)))
 }
 
 // candidate is a point before collisions are settled.

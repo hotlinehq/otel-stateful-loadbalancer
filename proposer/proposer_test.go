@@ -33,6 +33,11 @@ var _ = Describe("The proposer", func() {
 			Expect(sut.Accepts("r-1", 1)).To(BeTrue())
 		})
 
+		It("writes its shard count with the first ring", func() {
+			sut.WaitUntilRing(1)
+			Expect(sut.Stored().Shards).To(Equal(64))
+		})
+
 		It("waits for the first ring while a wanted receiver does not answer", func() {
 			sut.Stop("r-1")
 			sut.Wait(30 * time.Second)
@@ -55,12 +60,20 @@ var _ = Describe("The proposer", func() {
 	Context("with ring 8 of r-0, r-1 and r-2", func() {
 		BeforeEach(func() { sut = forRing(8, "r-0", "r-1", "r-2") })
 
+		It("changes the shard count for the same receivers as a ring change, fenced like any other", func() {
+			sut.WantShards(128)
+			sut.WaitUntilRing(9)
+			Expect(sut.Stored().Shards).To(Equal(128))
+			Expect(sut.Receivers()).To(Equal([]string{"r-0", "r-1", "r-2"}))
+			Expect(sut.Accepts("r-0", 8)).To(BeFalse())
+		})
+
 		It("opens every receiver at 8 and keeps the ring while the wanted receivers stay", func() {
 			sut.Wait(10 * time.Second)
 			Expect(sut.Accepts("r-0", 8)).To(BeTrue())
 			Expect(sut.Accepts("r-2", 8)).To(BeTrue())
 			Expect(sut.Accepts("r-1", 7)).To(BeFalse())
-			Expect(sut.Stored()).To(Equal(store.State{Current: 8, Receivers: []string{"r-0", "r-1", "r-2"}}))
+			Expect(sut.Stored()).To(Equal(store.State{Current: 8, Receivers: []string{"r-0", "r-1", "r-2"}, Shards: 64}))
 		})
 
 		It("scales up: proposes 9 once the new receiver answers, and commits once the old ones fenced at 9", func() {
@@ -210,6 +223,8 @@ type proposerSUT struct {
 	twoOwners []string
 	// writes counts the rounds that said they wrote the store.
 	writes int
+	// wantedShards is the proposer's shard count; 0 for the default, 64.
+	wantedShards int
 }
 
 func forNoRing(wanted ...string) *proposerSUT {
@@ -217,7 +232,7 @@ func forNoRing(wanted ...string) *proposerSUT {
 }
 
 func forRing(v ring.Version, receivers ...string) *proposerSUT {
-	return forState(store.State{Current: v, Receivers: receivers}, receivers)
+	return forState(store.State{Current: v, Receivers: receivers, Shards: 64}, receivers)
 }
 
 func forState(start store.State, wanted []string) *proposerSUT {
@@ -233,7 +248,7 @@ func forState(start store.State, wanted []string) *proposerSUT {
 		s.receivers.start(name)
 	}
 	s.receivers.want(wanted)
-	s.proposer = proposer.New(s.store, s.receivers)
+	s.proposer = proposer.New(s.store, s.receivers, s.shards())
 	return s
 }
 
@@ -261,7 +276,21 @@ func (s *proposerSUT) Delete(name string) { s.receivers.delete(name) }
 
 // ReplaceProposer starts a new proposer that knows nothing, as when the
 // role moves to another sender.
-func (s *proposerSUT) ReplaceProposer() { s.proposer = proposer.New(s.store, s.receivers) }
+func (s *proposerSUT) ReplaceProposer() { s.proposer = proposer.New(s.store, s.receivers, s.shards()) }
+
+// WantShards replaces the proposer by one configured with another shard
+// count, as a sender restarted with a new setting.
+func (s *proposerSUT) WantShards(shards int) {
+	s.wantedShards = shards
+	s.ReplaceProposer()
+}
+
+func (s *proposerSUT) shards() int {
+	if s.wantedShards == 0 {
+		return 64
+	}
+	return s.wantedShards
+}
 
 // Wait runs a round every 2 seconds for d.
 func (s *proposerSUT) Wait(d time.Duration) {
@@ -362,7 +391,7 @@ func (b *breakableStore) Swap(ctx context.Context, from, to store.State) error {
 	b.race = false
 	b.lock.Unlock()
 	if race {
-		other, err := store.Propose(from, []string{"r-0"})
+		other, err := store.Propose(from, []string{"r-0"}, 64)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(b.Memory.Swap(ctx, from, other)).To(Succeed())
 	}

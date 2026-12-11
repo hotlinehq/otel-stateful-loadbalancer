@@ -41,7 +41,7 @@ type Subject struct {
 
 // ItKeepsTheStorePromises adds the promises as tests to the Describe or
 // Context it is called in. start makes a store holding ring 8 of r-0, r-1
-// and r-2, with no change pending.
+// and r-2 with 64 shards, with no change pending.
 func ItKeepsTheStorePromises(start func() Subject) {
 	var sut *storeSUT
 	BeforeEach(func() {
@@ -50,7 +50,7 @@ func ItKeepsTheStorePromises(start func() Subject) {
 	})
 
 	It("reads the ring it was started with", func() {
-		Expect(sut.Read()).To(Equal(store.State{Current: 8, Receivers: []string{"r-0", "r-1", "r-2"}}))
+		Expect(sut.Read()).To(Equal(store.State{Current: 8, Receivers: []string{"r-0", "r-1", "r-2"}, Shards: 64}))
 	})
 
 	It("reads what another process wrote, never a cached copy", func() {
@@ -85,7 +85,15 @@ func ItKeepsTheStorePromises(start func() Subject) {
 	It("commits what was proposed", func() {
 		sut.ProposeFrom(sut.Read(), "r-0", "r-1", "r-2", "r-3")
 		sut.CommitFrom(sut.Read())
-		Expect(sut.Read()).To(Equal(store.State{Current: 9, Receivers: []string{"r-0", "r-1", "r-2", "r-3"}}))
+		Expect(sut.Read()).To(Equal(store.State{Current: 9, Receivers: []string{"r-0", "r-1", "r-2", "r-3"}, Shards: 64}))
+	})
+
+	It("keeps the shard count of the pending ring and of the ring in use", func() {
+		sut.ProposeFrom(sut.Read(), "r-0", "r-1", "r-2", "r-3")
+		Expect(sut.Read().NextShards).To(Equal(64))
+		sut.CommitFrom(sut.Read())
+		Expect(sut.Read().Shards).To(Equal(64))
+		Expect(sut.Read().NextShards).To(BeZero())
 	})
 
 	It("hands out copies, so a reader cannot change the store", func() {
@@ -174,7 +182,7 @@ func (s *storeSUT) Read() store.State {
 }
 
 func (s *storeSUT) TryProposeFrom(from store.State, receivers ...string) error {
-	to, err := store.Propose(from, receivers)
+	to, err := store.Propose(from, receivers, 64)
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	return s.subject.Store.Swap(context.Background(), from, to)
 }
@@ -187,7 +195,7 @@ func (s *storeSUT) ProposeFrom(from store.State, receivers ...string) {
 func (s *storeSUT) ProposeInSecondProcess(receivers ...string) {
 	from, err := s.subject.SecondProcess.Read(context.Background())
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
-	to, err := store.Propose(from, receivers)
+	to, err := store.Propose(from, receivers, 64)
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	Expect(s.subject.SecondProcess.Swap(context.Background(), from, to)).WithOffset(1).To(Succeed())
 }
@@ -223,7 +231,7 @@ func (s *storeSUT) RaceProposers(n int) int {
 			Expect(err).NotTo(HaveOccurred())
 			// A proposer that reads after the winner wrote sees the change
 			// pending and stops there; that is a loss too.
-			to, err := store.Propose(from, []string{"r-0", "r-1", "r-2", fmt.Sprintf("x-%d", i)})
+			to, err := store.Propose(from, []string{"r-0", "r-1", "r-2", fmt.Sprintf("x-%d", i)}, 64)
 			if err == nil && process.Swap(context.Background(), from, to) == nil {
 				lock.Lock()
 				won++

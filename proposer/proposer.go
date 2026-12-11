@@ -58,7 +58,9 @@ type Receivers interface {
 type Proposer struct {
 	store     Store
 	receivers Receivers
-	health    map[string]*health
+	// shards is the shard count this proposer writes with each ring.
+	shards int
+	health map[string]*health
 
 	lock sync.Mutex
 	// fencedAt holds, per receiver, the highest version whose fence call
@@ -66,9 +68,10 @@ type Proposer struct {
 	fencedAt map[string]ring.Version
 }
 
-// New makes a proposer for a store and its receivers.
-func New(s Store, receivers Receivers) *Proposer {
-	return &Proposer{store: s, receivers: receivers, health: map[string]*health{}, fencedAt: map[string]ring.Version{}}
+// New makes a proposer for a store and its receivers, which writes shards
+// as the shard count of each ring it proposes.
+func New(s Store, receivers Receivers, shards int) *Proposer {
+	return &Proposer{store: s, receivers: receivers, shards: shards, health: map[string]*health{}, fencedAt: map[string]ring.Version{}}
 }
 
 // Round does one round at time now: it fences every receiver that is due,
@@ -175,10 +178,11 @@ func (p *Proposer) commit(ctx context.Context, state store.State) (bool, error) 
 	return p.swap(ctx, state, next)
 }
 
-// propose writes a change to the wanted receivers once each of them
-// answers. An empty list keeps the ring: no receivers is never a ring.
+// propose writes a change to the wanted receivers or to its shard count
+// once each wanted receiver answers. An empty list keeps the ring: no
+// receivers is never a ring.
 func (p *Proposer) propose(ctx context.Context, now time.Time, state store.State, wanted []string) (bool, error) {
-	if len(wanted) == 0 || sameMembers(wanted, state.Receivers) {
+	if len(wanted) == 0 || (sameMembers(wanted, state.Receivers) && state.Shards == p.shards) {
 		return false, nil
 	}
 	for _, receiver := range wanted {
@@ -186,7 +190,7 @@ func (p *Proposer) propose(ctx context.Context, now time.Time, state store.State
 			return false, nil
 		}
 	}
-	next, err := store.Propose(state, wanted)
+	next, err := store.Propose(state, wanted, p.shards)
 	if err != nil {
 		return false, err
 	}
