@@ -67,7 +67,7 @@ Store (Kubernetes adapter: ConfigMap + Leases)
 
 **Receiver**
 1. On start it is closed: floor 0, a new start token, not ready. It refuses every request with a version header and puts its token in a reply header of every answer while closed. The proposer sees it is not ready, gets the token, reads the store fresh, and sends a fence call with the version (`next` if a change is pending, else `current`) and the token. Only the current token opens it. The receiver never reads the store.
-2. Request with a version below the floor: 503. Request with a higher version: accept and raise the floor. No header: accept. Fence call: wait until the requests already let through are saved, raise the floor, then answer 200. Every answer of its own names its floor in the version header (store decision 24).
+2. Request with a version below the floor: 503. Request with a higher version: accept and raise the floor. No header: accept. Fence call: wait until the requests already let through are saved, raise the floor, then answer 200. Every answer names its floor in the version header (store decision 24).
 3. Saves the data, then answers 200. Repeats are possible (a lost reply is retried), so the receiver must be able to drop them, for example by trace ID.
 
 ## Changing the ring, for example 8 to 9

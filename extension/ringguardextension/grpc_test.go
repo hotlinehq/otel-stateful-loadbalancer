@@ -64,6 +64,14 @@ var _ = Describe("The ring guard extension on a gRPC server", func() {
 		Expect(sut.FloorOnFence(7)).To(Equal("9"))
 	})
 
+	It("names its floor on every answer: an export let through, one without the version, and a bad version (store decision 24)", func() {
+		sut.OpenAt(8)
+		Expect(sut.FloorOnSend("9")).To(Equal("9"))
+		Expect(sut.FloorOnSend()).To(Equal("9"))
+		Expect(sut.FloorOnSend("nine")).To(Equal("9"))
+		Expect(sut.FloorOnSend("8", "9")).To(Equal("9"))
+	})
+
 	It("names no floor before it has seen a version, as a header carries no 0", func() {
 		Expect(sut.FloorOnRefusal(8)).To(BeEmpty())
 	})
@@ -246,6 +254,17 @@ func (s *grpcGuardSUT) TokenOnRefusal(v int) string {
 // names.
 func (s *grpcGuardSUT) FloorOnFence(v int) string {
 	_, answer := s.export(ptraceotlp.NewExportRequest(), []string{s.versionHeader, strconv.Itoa(v)})
+	return firstValue(answer, s.versionHeader)
+}
+
+// FloorOnSend exports one span with these version header values, none
+// for an export without the header, and gives the floor the answer names.
+func (s *grpcGuardSUT) FloorOnSend(versions ...string) string {
+	var pairs []string
+	for _, version := range versions {
+		pairs = append(pairs, s.versionHeader, version)
+	}
+	_, answer := s.export(oneSpan(), pairs)
 	return firstValue(answer, s.versionHeader)
 }
 

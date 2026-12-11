@@ -2,8 +2,7 @@
 // OTLP handler (docs/spec.md, "Normal work"; decisions 8 and 9 in
 // docs/decisions/store.md). It refuses versions below its floor, answers
 // fence calls from the proposer, and starts closed until a fence call with
-// its start token opens it. Every answer of its own names its floor
-// (decision 24). It never reads the store, and uses only Go's standard
+// its start token opens it. Every answer names its floor (decision 24). It never reads the store, and uses only Go's standard
 // library.
 package receiver
 
@@ -144,21 +143,22 @@ func (g *Guard) Wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		values := r.Header.Values(g.versionHeader)
 		if len(values) == 0 {
+			g.nameFloor(w.Header())
 			next.ServeHTTP(w, r)
 			return
 		}
 		if len(values) > 1 {
-			http.Error(w, "more than one "+g.versionHeader+" header", http.StatusBadRequest)
+			g.refuseBadRequest(w, "more than one "+g.versionHeader+" header")
 			return
 		}
 		v, err := ring.ParseVersion(values[0])
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			g.refuseBadRequest(w, err.Error())
 			return
 		}
 		empty, err := emptyBody(r)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			g.refuseBadRequest(w, err.Error())
 			return
 		}
 		if empty {
@@ -171,8 +171,24 @@ func (g *Guard) Wrap(next http.Handler) http.Handler {
 			return
 		}
 		defer done()
+		g.nameFloor(w.Header())
 		next.ServeHTTP(w, r)
 	})
+}
+
+// nameFloor puts the floor in the version header of an answer, so every
+// answer says how far the receiver has gone (decision 24). A header
+// carries no 0, so a guard that has seen no version names none.
+func (g *Guard) nameFloor(header http.Header) {
+	if floor := g.Floor(); floor > 0 {
+		header.Set(g.versionHeader, strconv.FormatUint(uint64(floor), 10))
+	}
+}
+
+// refuseBadRequest answers 400, naming the floor.
+func (g *Guard) refuseBadRequest(w http.ResponseWriter, why string) {
+	g.nameFloor(w.Header())
+	http.Error(w, why, http.StatusBadRequest)
 }
 
 // emptyBody reports whether the request has no body. A request the
@@ -227,13 +243,10 @@ func (g *Guard) admit(v ring.Version) int {
 }
 
 // answer writes the guard's own reply: 200, or 503 when refused, naming
-// its floor in the version header once it has one. While closed it names
-// the start token too, so the proposer can open the guard.
+// its floor. While closed it names the start token too, so the proposer
+// can open the guard.
 func (g *Guard) answer(w http.ResponseWriter, ok bool) {
-	// A header carries no 0, so a guard that has seen no version names none.
-	if floor := g.Floor(); floor > 0 {
-		w.Header().Set(g.versionHeader, strconv.FormatUint(uint64(floor), 10))
-	}
+	g.nameFloor(w.Header())
 	if token := g.ClosedToken(); token != "" {
 		w.Header().Set(g.tokenHeader, token)
 	}

@@ -35,13 +35,16 @@ func (g grpcGuard) intercept(ctx context.Context, request any, _ *grpc.UnaryServ
 	incoming, _ := metadata.FromIncomingContext(ctx)
 	values := incoming.Get(g.versionHeader)
 	if len(values) == 0 {
+		g.setHeader(ctx, g.floorMetadata())
 		return handler(ctx, request)
 	}
 	if len(values) > 1 {
+		g.setHeader(ctx, g.floorMetadata())
 		return nil, status.Error(codes.InvalidArgument, "more than one "+g.versionHeader)
 	}
 	v, err := ring.ParseVersion(values[0])
 	if err != nil {
+		g.setHeader(ctx, g.floorMetadata())
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	if isEmpty(request) {
@@ -56,7 +59,27 @@ func (g grpcGuard) intercept(ctx context.Context, request any, _ *grpc.UnaryServ
 		return g.answer(ctx, false)
 	}
 	defer done()
+	g.setHeader(ctx, g.floorMetadata())
 	return handler(ctx, request)
+}
+
+// floorMetadata names the floor under the version header, so every answer
+// says how far the receiver has gone (store decision 24). A header carries
+// no 0, so a guard that has seen no version names none.
+func (g grpcGuard) floorMetadata() metadata.MD {
+	reply := metadata.MD{}
+	if floor := g.guard.Floor(); floor > 0 {
+		reply.Set(g.versionHeader, strconv.FormatUint(uint64(floor), 10))
+	}
+	return reply
+}
+
+// setHeader adds reply to the answer's metadata. It fails only for a name
+// gRPC refuses, which the config check rules out (receiver.ValidHeaderName),
+// or after the answer has gone, which cannot be: the guard sets it before
+// the service runs or answers.
+func (grpcGuard) setHeader(ctx context.Context, reply metadata.MD) {
+	_ = grpc.SetHeader(ctx, reply)
 }
 
 // isEmpty says whether an export carries nothing: a fence call. The OTLP
@@ -67,23 +90,14 @@ func isEmpty(request any) bool {
 	return ok && sized.SizeProto() == 0
 }
 
-// answer gives the guard's own reply. It names the guard's floor under the
-// version header in the reply's metadata, once it has one, and while closed
-// the start token too, so the proposer can open the guard (store decision
-// 24).
+// answer gives the guard's own reply. It names the floor, and while closed
+// the start token too, so the proposer can open the guard.
 func (g grpcGuard) answer(ctx context.Context, ok bool) (any, error) {
-	reply := metadata.MD{}
-	// A header carries no 0, so a guard that has seen no version names none.
-	if floor := g.guard.Floor(); floor > 0 {
-		reply.Set(g.versionHeader, strconv.FormatUint(uint64(floor), 10))
-	}
+	reply := g.floorMetadata()
 	if token := g.guard.ClosedToken(); token != "" {
 		reply.Set(g.tokenHeader, token)
 	}
-	// Setting metadata fails only for a name gRPC refuses, which the config
-	// check rules out (receiver.ValidHeaderName), or after the reply has
-	// gone, which cannot be: the guard answers before the service.
-	_ = grpc.SetHeader(ctx, reply)
+	g.setHeader(ctx, reply)
 	if !ok {
 		return nil, status.Error(codes.Unavailable, "refused by the ring guard")
 	}

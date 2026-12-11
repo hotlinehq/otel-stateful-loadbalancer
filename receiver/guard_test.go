@@ -171,6 +171,24 @@ var _ = Describe("The receiver guard", func() {
 			Expect(sut.LastFloor()).To(Equal("8"))
 		})
 
+		It("names its floor on a data request it lets through, so every answer says how far the receiver has gone", func() {
+			sut = forGuardOpenAt(8)
+			Expect(sut.Send(9)).To(Equal(http.StatusOK))
+			Expect(sut.LastFloor()).To(Equal("9"))
+		})
+
+		It("names its floor on a request without the version header too", func() {
+			sut = forGuardOpenAt(8)
+			Expect(sut.SendWithoutVersion()).To(Equal(http.StatusOK))
+			Expect(sut.LastFloor()).To(Equal("8"))
+		})
+
+		It("names its floor when it refuses a bad version header with 400", func() {
+			sut = forGuardOpenAt(8)
+			Expect(sut.SendWithVersionHeader("nine")).To(Equal(http.StatusBadRequest))
+			Expect(sut.LastFloor()).To(Equal("8"))
+		})
+
 		It("names no floor before it has seen a version, as a header carries no 0", func() {
 			sut = forStartedGuard()
 			sut.Send(1)

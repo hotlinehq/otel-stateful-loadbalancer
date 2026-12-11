@@ -26,7 +26,7 @@ Plain OTLP, over HTTP or gRPC, as the exporter's `protocol` says. There is no pr
 
 | Header (default name) | On a call from the load balancer | On the receiver's answer |
 |---|---|---|
-| `x-ring-version` | Always. The version of the ring that picked this receiver as the owner. A whole number from 1 up, with no sign, spaces or leading zero. | The receiver's floor, but only on the answers the guard gives itself: fence calls and refusals (503). Not on an accepted data call, which the service answers; not on a 400; and not while the floor is 0. |
+| `x-ring-version` | Always. The version of the ring that picked this receiver as the owner. A whole number from 1 up, with no sign, spaces or leading zero. | The receiver's floor, on every answer: accepted, refused or bad, data call or fence call, and on calls without the header too. Left out only while the floor is 0, as a header carries no 0. The load balancer does not rely on it today; it is there so a later algorithm can. |
 | `x-ring-start` | Only on the fence call that opens a receiver: the start token the receiver named. | The receiver's start token, on every answer of its own while it is closed. |
 
 Both names can be changed (`version_header` and `start_token_header`), and both sides must use the same names. A name starts with `x-`, has only letters, digits, `-`, `_` and `.`, doesn't end in `-bin`, and the two names differ.
@@ -43,9 +43,9 @@ A call without `x-ring-version` doesn't come from the load balancer. The receive
 
 | Answer | HTTP | gRPC | When | Headers in the answer |
 |---|---|---|---|---|
-| Accepted | 200 | OK | A data call at or above the floor, once the data is saved. A fence call, once the floor is raised. | On a fence call: the floor; the start token while closed. |
+| Accepted | 200 | OK | A data call at or above the floor, once the data is saved. A fence call, once the floor is raised. | The floor; on a fence call, the start token while closed. |
 | Refused, try again later | 503 | `Unavailable` | Closed; below the floor; an opening call with a wrong start token. | The floor; the start token while closed. |
-| Bad call | 400 | `InvalidArgument` | `x-ring-version` sent twice, or not a whole number from 1 up. | None. |
+| Bad call | 400 | `InvalidArgument` | `x-ring-version` sent twice, or not a whole number from 1 up. | The floor. |
 
 The load balancer keeps every call it hasn't got a 200 for, and sends it again later, routed with the ring of that moment. A 503 loses nothing.
 
@@ -60,8 +60,9 @@ The load balancer keeps every call it hasn't got a 200 for, and sends it again l
 7. **Answer 200 only after saving.** The load balancer deletes a call only after a 200.
 8. **Drop repeats.** A lost answer makes the load balancer send the same data again, to the same owner. The service must handle that, for example by trace ID.
 9. **One floor per receiver.** If a receiver listens on both HTTP and gRPC, one floor and one start token serve both.
-10. **Never read the ring store.** The receiver learns versions only from calls. It needs no store access and no Kubernetes rights.
-11. **Stay reachable while closed.** The proposer must reach a closed receiver to open it. Don't take it out of service discovery while it is closed (for example, don't mark the pod not ready).
+10. **Name the floor in every answer.** Put the floor in the version header of every answer, once it is above 0, so the load balancer can always see how far the receiver has gone.
+11. **Never read the ring store.** The receiver learns versions only from calls. It needs no store access and no Kubernetes rights.
+12. **Stay reachable while closed.** The proposer must reach a closed receiver to open it. Don't take it out of service discovery while it is closed (for example, don't mark the pod not ready).
 
 ## What the load balancer promises in return
 
