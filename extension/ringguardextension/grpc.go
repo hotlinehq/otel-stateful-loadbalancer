@@ -2,6 +2,7 @@ package ringguardextension
 
 import (
 	"context"
+	"strconv"
 	"strings"
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/receiver"
@@ -48,11 +49,12 @@ func (g grpcGuard) intercept(ctx context.Context, request any, _ *grpc.UnaryServ
 		if tokens := incoming.Get(g.tokenHeader); len(tokens) > 0 {
 			token = tokens[0]
 		}
-		return g.answer(ctx, g.guard.Fence(v, token))
+		before, ok := g.guard.Fence(v, token)
+		return g.answer(ctx, before, ok)
 	}
 	done, ok := g.guard.Admit(v)
 	if !ok {
-		return g.answer(ctx, false)
+		return g.answer(ctx, g.guard.Floor(), false)
 	}
 	defer done()
 	return handler(ctx, request)
@@ -66,16 +68,22 @@ func isEmpty(request any) bool {
 	return ok && sized.SizeProto() == 0
 }
 
-// answer gives the guard's own reply. While closed it names the start
-// token in the reply's metadata, so the proposer can open the guard.
-func (g grpcGuard) answer(ctx context.Context, ok bool) (any, error) {
-	if token := g.guard.ClosedToken(); token != "" {
-		// Setting metadata fails only for a name gRPC refuses, which the
-		// config check rules out (receiver.ValidHeaderName), or after the
-		// reply has gone, which cannot be: the guard answers before the
-		// service.
-		_ = grpc.SetHeader(ctx, metadata.Pairs(g.tokenHeader, token))
+// answer gives the guard's own reply. It names floor under the version
+// header in the reply's metadata, when it has one, and while closed the
+// start token too, so the proposer can open the guard (store decision 24).
+func (g grpcGuard) answer(ctx context.Context, floor ring.Version, ok bool) (any, error) {
+	reply := metadata.MD{}
+	// A header carries no 0, so a guard that has seen no version names none.
+	if floor > 0 {
+		reply.Set(g.versionHeader, strconv.FormatUint(uint64(floor), 10))
 	}
+	if token := g.guard.ClosedToken(); token != "" {
+		reply.Set(g.tokenHeader, token)
+	}
+	// Setting metadata fails only for a name gRPC refuses, which the config
+	// check rules out (receiver.ValidHeaderName), or after the reply has
+	// gone, which cannot be: the guard answers before the service.
+	_ = grpc.SetHeader(ctx, reply)
 	if !ok {
 		return nil, status.Error(codes.Unavailable, "refused by the ring guard")
 	}

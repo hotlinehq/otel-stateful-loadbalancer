@@ -67,6 +67,11 @@ var _ = Describe("The ring guard extension", func() {
 			Expect(sut.Send(7)).To(Equal(http.StatusServiceUnavailable))
 			Expect(sut.ServiceGot()).To(Equal(1))
 		})
+
+		It("names the floor a fence call found in the version header (store decision 24)", func() {
+			sut.OpenAt(8)
+			Expect(sut.FloorOnFenceCall(9)).To(Equal("8"))
+		})
 	})
 })
 
@@ -139,7 +144,8 @@ func (s *extensionSUT) Send(v int) int {
 // OpenAt opens the receiver as the proposer does: a fence call without a
 // token to learn it, then one with it.
 func (s *extensionSUT) OpenAt(v int) int {
-	_, token := s.post("", map[string]string{receiver.DefaultVersionHeader: itoa(v)})
+	_, reply := s.post("", map[string]string{receiver.DefaultVersionHeader: itoa(v)})
+	token := reply.Get(receiver.DefaultStartTokenHeader)
 	Expect(token).WithOffset(1).NotTo(BeEmpty())
 	code, _ := s.post("", map[string]string{receiver.DefaultVersionHeader: itoa(v), receiver.DefaultStartTokenHeader: token})
 	return code
@@ -149,7 +155,8 @@ func (s *extensionSUT) OpenAt(v int) int {
 // gzip, which the Collector unpacks before the guard sees them.
 func (s *extensionSUT) OpenAtCompressed(v int) int {
 	compressed := map[string]string{receiver.DefaultVersionHeader: itoa(v), "Content-Encoding": "gzip"}
-	_, token := s.post(gzipped(""), compressed)
+	_, reply := s.post(gzipped(""), compressed)
+	token := reply.Get(receiver.DefaultStartTokenHeader)
 	Expect(token).WithOffset(1).NotTo(BeEmpty())
 	compressed[receiver.DefaultStartTokenHeader] = token
 	code, _ := s.post(gzipped(""), compressed)
@@ -162,7 +169,14 @@ func (s *extensionSUT) Close() {
 	Expect(s.server.Close()).To(Succeed())
 }
 
-func (s *extensionSUT) post(body string, headers map[string]string) (int, string) {
+// FloorOnFenceCall sends a fence call at v and gives the floor its answer
+// names.
+func (s *extensionSUT) FloorOnFenceCall(v int) string {
+	_, reply := s.post("", map[string]string{receiver.DefaultVersionHeader: itoa(v)})
+	return reply.Get(receiver.DefaultVersionHeader)
+}
+
+func (s *extensionSUT) post(body string, headers map[string]string) (int, http.Header) {
 	request, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://"+s.address+"/v1/traces", strings.NewReader(body))
 	Expect(err).WithOffset(2).NotTo(HaveOccurred())
 	for name, value := range headers {
@@ -171,7 +185,7 @@ func (s *extensionSUT) post(body string, headers map[string]string) (int, string
 	reply, err := http.DefaultClient.Do(request)
 	Expect(err).WithOffset(2).NotTo(HaveOccurred())
 	Expect(reply.Body.Close()).WithOffset(2).To(Succeed())
-	return reply.StatusCode, reply.Header.Get(receiver.DefaultStartTokenHeader)
+	return reply.StatusCode, reply.Header
 }
 
 func gzipped(body string) string {

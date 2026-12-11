@@ -58,6 +58,17 @@ var _ = Describe("The ring guard extension on a gRPC server", func() {
 		Expect(sut.ServiceGot()).To(Equal(1))
 	})
 
+	It("names the floor a fence call found in the reply metadata, so the proposer can tell the store went back", func() {
+		sut.OpenAt(8)
+		Expect(sut.FloorOnFence(9)).To(Equal("8"))
+		Expect(sut.FloorOnFence(9)).To(Equal("9"))
+	})
+
+	It("names its floor when it refuses an export", func() {
+		sut.OpenAt(8)
+		Expect(sut.FloorOnRefusal(7)).To(Equal("8"))
+	})
+
 	It("names the start token when it refuses an export while closed", func() {
 		Expect(sut.TokenOnRefusal(8)).To(Equal(sut.FenceWithoutToken(8)))
 	})
@@ -225,6 +236,21 @@ func (s *grpcGuardSUT) TokenOnRefusal(v int) string {
 	code, answer := s.export(oneSpan(), []string{s.versionHeader, strconv.Itoa(v)})
 	Expect(code).WithOffset(1).To(Equal(codes.Unavailable))
 	return firstValue(answer, s.tokenHeader)
+}
+
+// FloorOnFence sends a fence call at v and gives the floor the answer
+// names.
+func (s *grpcGuardSUT) FloorOnFence(v int) string {
+	_, answer := s.export(ptraceotlp.NewExportRequest(), []string{s.versionHeader, strconv.Itoa(v)})
+	return firstValue(answer, s.versionHeader)
+}
+
+// FloorOnRefusal exports one span at v, which the guard must refuse, and
+// gives the floor the refusal names.
+func (s *grpcGuardSUT) FloorOnRefusal(v int) string {
+	code, answer := s.export(oneSpan(), []string{s.versionHeader, strconv.Itoa(v)})
+	Expect(code).WithOffset(1).To(Equal(codes.Unavailable))
+	return firstValue(answer, s.versionHeader)
 }
 
 // HoldService keeps every export the service gets busy until

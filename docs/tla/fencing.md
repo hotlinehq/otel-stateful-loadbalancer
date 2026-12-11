@@ -1,8 +1,8 @@
 # What fencing protects, and how the ring recovers
 
-Fencing exists for one reason: so that a key never has two owners, even while the ring changes, pods freeze or crash, or the ring store loses a write. The floor file is the one new piece needed for the last case.
+Fencing exists for one reason: so that a key never has two owners, even while the ring changes or pods freeze or crash. It relies on one thing from the ring store: it never loses a write it confirmed.
 
-The rules here are checked by the model in this folder ([README.md](README.md)) and by the repair model ([repair/README.md](repair/README.md)).
+The rules here are checked by the model in this folder ([README.md](README.md)).
 
 ## Words
 
@@ -19,7 +19,6 @@ The system has three main parts: senders, the load balancer and receivers. The l
 - **Floor**: the lowest version a receiver still accepts. A call with an older version gets a 503, and the pod tries again later.
 - **Fence call**: an empty call from the proposer that raises a receiver's floor. The receiver answers 200 once its floor is raised.
 - **Closed**: a receiver that just started refuses every call until the proposer opens it, with a fence call that carries its new **start token**.
-- **Floor file** (proposed): a small file where a receiver keeps its floor, so a restart does not forget it.
 
 ## The problem: two owners for one key
 
@@ -42,47 +41,38 @@ Each row is a way to get two owners for one key. For each one, the model check b
 | Service discovery reports a running receiver as gone | The commit skips it, so it is never fenced | The commit waits for every receiver that is not really gone | [`break-falseGone.cfg`](break-falseGone.cfg) |
 | A pod puts the newest version on a call it routed with an older ring | The old owner accepts it | A call carries the version of the ring that picked its owner | [`break-mixedHeader.cfg`](break-mixedHeader.cfg) |
 | Two proposers write at once | Two different rings get the same version | Compare-and-swap: a write goes through only if the ring store still holds what the proposer read | [`break-blindWrite.cfg`](break-blindWrite.cfg) |
-| The ring store loses a write it confirmed | The proposer reuses a version with other receivers | The proposer sees a floor above the ring store and repairs the ring (next section) | [`repair/break-*.cfg`](repair/) |
+| The ring store loses a write it confirmed | The proposer reuses a version with other receivers | Only a ring store that never loses a confirmed write is allowed (next section) | [`repair/break-noRepair.cfg`](repair/break-noRepair.cfg) |
 
-## When the store loses a write: how the floor file helps
+## Why the ring store must never lose a confirmed write
 
-A ring store such as Redis can lose a write it already confirmed, when a copy takes over from a server that died. The ring store then holds an older ring than some load balancer pods and receivers have seen. The only place that still remembers the newer version is the receivers' floors. A floor kept in memory dies with a restart. A floor kept in a file survives it.
+Some stores can confirm a write and then lose it: Redis when a copy takes over from a server that died, or a database restored from an old backup. The ring store would then hold an older ring than some load balancer pods and receivers have seen, and the next change would reuse a version number with other receivers. Two load balancer pods would send the same key, at the same version, to two owners.
 
-![After a lost write: Receiver 1 restarts with floor 2 from its file, the proposer sees the store went back, and repairs the ring at version 3](fencing/lost-write-repair.svg)
+We studied repairing this on its own: the proposer notices a receiver's floor above the store and writes a fresh ring above it ([repair/README.md](repair/README.md)). It needs five extra rules, a floor file on every receiver, and every removed receiver stopped at once, and it still fails if the proposer restarts during a repair. So the ring store must never lose a confirmed write instead (store decision 27):
 
-Without the file, the restart erases the last trace of ring 2, so the proposer can't know anything is wrong. With the file, the receiver's own answer shows a floor above the store. The proposer then repairs the ring on its own, and nobody has to step in.
-
-The repair is safe only with five rules. The model check found two owners whenever one of them was left out:
-
-1. The repair fences every receiver that service discovery does not report gone, not only the ones it wants. This includes a receiver that the lost ring added and that was scaled down later.
-2. A fence answer says the receiver's floor. If any floor is at or above the new ring's version, the proposer picks a higher version.
-3. A fence answer counts only for the ring it was sent for, because a lost write can bring a version number back with other receivers.
-4. Each receiver keeps its floor in a file. It still starts closed, and only its new start token opens it.
-5. A commit waits for a receiver that is down until it is back. It moves on without it only when the receiver is really gone.
+- **Allowed:** Kubernetes (etcd); one Redis server that writes to disk before it answers; later a database that confirms only once its standby has the write, such as Postgres with a synchronous standby.
+- **Refused:** Redis Cluster, Sentinel and hosted Redis with failover.
 
 ## When each part crashes
 
 A crash only ever costs time. Calls wait in the app or on a load balancer pod's disk until a receiver saves them, and no key gets a second owner.
 
-![Where state lives and what survives a crash: senders, the load balancer with its pods and proposer, receivers with the floor file, the ring store and service discovery](fencing/crash-recovery.svg)
+![Where state lives and what survives a crash: senders, the load balancer with its pods and proposer, receivers, the ring store and service discovery](fencing/crash-recovery.svg)
 
 | What crashes | What it loses | Recovery path | What waits meanwhile |
 |---|---|---|---|
 | A sender (an app) | Calls it had not handed over | Its own retry. The load balancer answers 503 while it can't save a call, so the sender keeps the data | That sender's calls |
 | A load balancer pod | Its memory, not its disk | It restarts with its disk queue, reads the ring store, and sends the queue again. A receiver may get a call twice, always from the same owner's ring | Only that pod's calls |
 | The proposer (a load balancer pod) | Its role | The role runs out after 15 seconds and another pod takes it. It reads the pending change from the ring store, fences again and finishes. If the old one wakes up, its writes fail the compare-and-swap | Ring changes only |
-| A receiver | Its memory; its floor too, unless it has a floor file | It starts closed and answers 503 with its new start token. The proposer reads the ring store and opens it with the version and that token | Its keys, in the pods' queues; ring changes wait for it unless service discovery says it is gone |
+| A receiver | Its memory and its floor | It starts closed and answers 503 with its new start token. The proposer reads the ring store and opens it with the version and that token | Its keys, in the pods' queues; ring changes wait for it unless service discovery says it is gone |
 | The ring store, no data lost | Nothing | Pods keep the ring they have and keep sending. The proposer retries its writes | Ring changes only |
-| The ring store loses a write (failover, old backup) | The newest ring | The proposer hears a floor above the ring store, writes a new ring above every floor, fences every receiver that service discovery does not report gone, then commits. Needs the floor file | Ring changes, and calls refused during the repair |
 | Service discovery | Its answers, for a while | The proposer keeps the receivers it knows and changes nothing until discovery answers again | Ring changes only |
 | A reply on the network | One answer | The pod sends the call again. The proposer sends a fence call again | That call |
 | Everything at once | All memory | Pods come back with their disks, the proposer opens the receivers, the queues drain | Everything, until the receivers are open |
 
 ## Not covered yet
 
-- The repair model checks one proposer and one lost write. Two proposers during a repair, and a second loss during the repair, are not checked.
-- If every receiver that remembers the lost version is gone for good, nothing remembers it. The model never reports a receiver gone, so it does not test this case.
+- The design trusts the ring store to keep every confirmed write. A store restored from an old backup breaks that, so restoring one needs a person: stop the load balancer pods, and give the restored ring a version above every receiver's floor.
 - Whether a usual change must also fence the receivers of the new ring is still open.
 - A receiver frozen or cut off from the proposer stops ring changes until someone deletes its pod. That is safe but stuck, so it needs an alert.
 
-Sources: [../spec.md](../spec.md), [README.md](README.md), [repair/README.md](repair/README.md).
+Sources: [../spec.md](../spec.md), [README.md](README.md), [repair/README.md](repair/README.md), [../decisions/store.md](../decisions/store.md).

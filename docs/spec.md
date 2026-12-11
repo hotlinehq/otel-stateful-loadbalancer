@@ -67,7 +67,7 @@ Store (Kubernetes adapter: ConfigMap + Leases)
 
 **Receiver**
 1. On start it is closed: floor 0, a new start token, not ready. It refuses every request with a version header and puts its token in a reply header of every answer while closed. The proposer sees it is not ready, gets the token, reads the store fresh, and sends a fence call with the version (`next` if a change is pending, else `current`) and the token. Only the current token opens it. The receiver never reads the store.
-2. Request with a version below the floor: 503. Request with a higher version: accept and raise the floor. No header: accept. Fence call: wait until the requests already let through are saved, raise the floor, then answer 200.
+2. Request with a version below the floor: 503. Request with a higher version: accept and raise the floor. No header: accept. Fence call: wait until the requests already let through are saved, raise the floor, then answer 200. Every answer of its own names its floor in the version header: on a fence call the floor the call found, on a refusal the floor now (store decision 24).
 3. Saves the data, then answers 200. Repeats are possible (a lost reply is retried), so the receiver must be able to drop them, for example by trace ID.
 
 ## Changing the ring, for example 8 to 9
@@ -89,6 +89,8 @@ All keys pause from the first fence to the switch: a few seconds when all pods a
 - **Same ring everywhere.** Senders build the ring only from the list stored with the version, never from what each of them observes.
 
 One assumption: the adapter never reports a receiver as gone while it can still accept requests. In Kubernetes: "gone" means the pod object is deleted, not "not ready". With DNS, DNS SRV or file service discovery, "gone" means the last good lookup or read no longer lists it (Peter, 2026-12-10): this trusts DNS to drop only receivers that have stopped, and a receiver that left DNS while still running, as a Kubernetes pod shutting down or not ready, can break the assumption ([decisions/exporter.md](decisions/exporter.md), decisions 30 and 31).
+
+A second assumption: the store never loses a write it confirmed. A store that goes back lets the next change reuse a version with other receivers. So Kubernetes and one Redis server that writes to disk before it answers are allowed; Redis Cluster, Sentinel and Redis with failover are not (store decision 27, and [tla/fencing.md](tla/fencing.md)).
 
 ## Changes in senders
 

@@ -429,7 +429,7 @@ func (f *fakeReceivers) Fence(_ context.Context, name string, v ring.Version, to
 	if v == 0 {
 		return false, guard.ClosedToken(), nil
 	}
-	fenced := guard.Fence(v, token)
+	_, fenced := guard.Fence(v, token)
 	return fenced, guard.ClosedToken(), nil
 }
 
