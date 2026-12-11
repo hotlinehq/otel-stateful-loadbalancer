@@ -20,6 +20,7 @@ updates:
       - /extension/ringguardextension
       - /store/storetest
       - /store/kube
+      - /store/redis
     schedule:
       interval: weekly
     ignore:
