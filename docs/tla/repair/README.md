@@ -2,6 +2,8 @@
 
 `RingRepair.tla` asks one question: if the store loses a write it already confirmed, can the proposer repair the ring on its own and still never give a key two owners? A store can lose a write when Redis fails over to a replica, or when a database is restored from a backup. The model treats that as any store going back, not only Redis.
 
+**Outcome (2026-12-11): not used.** The ring store must never lose a confirmed write instead (store decision 27 in [../../decisions/store.md](../../decisions/store.md)). The results below are kept for a store that can lose writes, should one ever be needed.
+
 It is kept apart from `../RingSwitch.tla`, so the full checks there stay as they are, and it is not part of `make tla-safety` or the `tla` workflow.
 
 ## Words
@@ -45,6 +47,15 @@ With all five rules:
 `fenceOldOnly.cfg` asks whether a usual change must also fence the new ring's receivers. It was stopped after 25 million states with no error found, so the question is still open. Rules 4 and 5 rely on at least one receiver that is not gone still remembering the lost version. If every receiver of the lost ring and of the ring before it is gone, nothing remembers it. This model never reports a receiver gone, so it does not test that case.
 
 Rules 4 and 5 matter for option B too, the option that stops and waits for a person. B finds a lost write by the same floors, so B also needs floors that survive a restart.
+
+## Removed receivers that keep running (2026-12-11)
+
+In the model a receiver removed from service discovery keeps running, and rule 1 fences it. Real code cannot list such a receiver with a file, DNS or a fixed list, so two weaker forms were checked by hand (the model changes were not kept):
+
+- The jump fences only the receivers in the store and in service discovery, and a removed receiver stops for good some time after no ring in the store holds it: **two owners in 21 steps.** The jump's own ring is the change that removes the receiver, and a slow sender on the lost ring reaches it before it stops.
+- The same, and the jump also fences every receiver the proposer has called before, from its memory: no error in 41 million states before the run was stopped. It still fails if the proposer restarts during a repair, as its memory goes with it.
+
+That is why the repair was dropped in favour of a store that never loses a confirmed write.
 
 ## Run it
 

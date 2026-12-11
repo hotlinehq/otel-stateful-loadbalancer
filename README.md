@@ -18,6 +18,10 @@ Status: the design is agreed; the code is being built step by step ([docs/work-p
 | `.../store/kube` | The Kubernetes store (a ConfigMap and a Lease) and the receivers' pods: a plain module that the exporter uses inside. |
 | `.../store/storetest` | The promises every store keeps, as shared tests. |
 
+## Contract with the receivers
+
+What the load balancer sends a receiver (two headers, three kinds of call) and the rules a receiver must keep: [docs/receiver-contract.md](docs/receiver-contract.md). The `ring_guard` extension, or `receiver.Guard` in a Go service, keeps them for you.
+
 ## In your own Collector build
 
 Add the exporter (senders) and the extension (receivers) to your [Collector builder](https://opentelemetry.io/docs/collector/custom-collector/) config. Both are built against Collector v0.166.0:

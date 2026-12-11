@@ -48,6 +48,7 @@ Build: `receiver.Guard` wrapping an `http.Handler` (core module, standard librar
 - Data request: no version header, pass on (spec rule 6); closed or below the floor, 503; else pass on and raise the floor.
 - Fence call (an empty request with the version header, also when the Collector unpacked it and its length is unknown): wait until the requests already let through have finished, raise the floor, then answer 200. While closed: with no token, raise the floor, stay closed, answer 200; with a token that is not the current one, refuse; with the current token, open.
 - A closed receiver puts its start token in a reply header, so the proposer can open it.
+- Every answer names the receiver's floor in the version header (store decision 24).
 - The header names are configurable; the version header defaults to `x-ring-version`.
 
 Build: a Collector extension (its own module) that offers the guard as an HTTP server middleware, so a Collector's OTLP receiver turns it on in YAML (`middlewares:` in `protocols: http:`). Added to `distro/manifest.yaml`.

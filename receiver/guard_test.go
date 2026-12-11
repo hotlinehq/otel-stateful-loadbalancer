@@ -148,6 +148,54 @@ var _ = Describe("The receiver guard", func() {
 		})
 	})
 
+	Context("answering with its floor (decision 24)", func() {
+		It("names its floor in the version header of a fence answer", func() {
+			sut = forGuardOpenAt(8)
+			Expect(sut.FenceCall(9)).To(Equal(http.StatusOK))
+			Expect(sut.LastFloor()).To(Equal("9"))
+			sut.FenceCall(7)
+			Expect(sut.LastFloor()).To(Equal("9"))
+		})
+
+		It("names its floor when it refuses a request", func() {
+			sut = forGuardOpenAt(8)
+			sut.Send(9)
+			Expect(sut.Send(7)).To(Equal(http.StatusServiceUnavailable))
+			Expect(sut.LastFloor()).To(Equal("9"))
+		})
+
+		It("names its floor when it refuses a fence call with an old start token", func() {
+			sut = forStartedGuard()
+			sut.FenceCall(8)
+			Expect(sut.FenceCallWithToken(9, "an-old-token")).To(Equal(http.StatusServiceUnavailable))
+			Expect(sut.LastFloor()).To(Equal("8"))
+		})
+
+		It("names its floor on a data request it lets through, so every answer says how far the receiver has gone", func() {
+			sut = forGuardOpenAt(8)
+			Expect(sut.Send(9)).To(Equal(http.StatusOK))
+			Expect(sut.LastFloor()).To(Equal("9"))
+		})
+
+		It("names its floor on a request without the version header too", func() {
+			sut = forGuardOpenAt(8)
+			Expect(sut.SendWithoutVersion()).To(Equal(http.StatusOK))
+			Expect(sut.LastFloor()).To(Equal("8"))
+		})
+
+		It("names its floor when it refuses a bad version header with 400", func() {
+			sut = forGuardOpenAt(8)
+			Expect(sut.SendWithVersionHeader("nine")).To(Equal(http.StatusBadRequest))
+			Expect(sut.LastFloor()).To(Equal("8"))
+		})
+
+		It("names no floor before it has seen a version, as a header carries no 0", func() {
+			sut = forStartedGuard()
+			sut.Send(1)
+			Expect(sut.LastFloor()).To(BeEmpty())
+		})
+	})
+
 	Context("with its header names", func() {
 		It("uses the names it is given", func() {
 			sut = forStartedGuardWithHeaders("x-version", "x-start")
@@ -209,6 +257,7 @@ type guardSUT struct {
 	tokenHeader   string
 	served        atomic.Int64
 	lastToken     string
+	lastFloor     string
 	// held, when set, keeps the service busy until it is closed.
 	held     chan struct{}
 	bodyLock sync.Mutex
@@ -294,6 +343,9 @@ func (s *guardSUT) Token() string {
 }
 
 func (s *guardSUT) LastToken() string { return s.lastToken }
+
+// LastFloor is the version header of the last reply: the guard's floor.
+func (s *guardSUT) LastFloor() string { return s.lastFloor }
 
 // HoldService keeps every request the service gets busy until
 // ReleaseService, as a slow save to disk would.
@@ -388,14 +440,15 @@ func (s *guardSUT) OlderPassedAfterFence(n int) int64 {
 }
 
 func (s *guardSUT) do(body *strings.Reader, headers map[string][]string) int {
-	code, token := s.serve(body, body.Size(), headers)
-	s.lastToken = token
+	code, reply := s.serve(body, body.Size(), headers)
+	s.lastToken = reply.Get(s.tokenHeader)
+	s.lastFloor = reply.Get(s.versionHeader)
 	return code
 }
 
 // serve sends one request with the given length (-1: unknown, as after the
-// Collector unpacks a compressed body) and gives the reply code and token.
-func (s *guardSUT) serve(body *strings.Reader, length int64, headers map[string][]string) (int, string) {
+// Collector unpacks a compressed body) and gives the reply code and headers.
+func (s *guardSUT) serve(body *strings.Reader, length int64, headers map[string][]string) (int, http.Header) {
 	request := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/v1/traces", body)
 	request.ContentLength = length
 	for name, values := range headers {
@@ -405,7 +458,7 @@ func (s *guardSUT) serve(body *strings.Reader, length int64, headers map[string]
 	}
 	reply := httptest.NewRecorder()
 	s.handler.ServeHTTP(reply, request)
-	return reply.Code, reply.Header().Get(s.tokenHeader)
+	return reply.Code, reply.Header()
 }
 
 // data is the body of a data request; a fence call has none.

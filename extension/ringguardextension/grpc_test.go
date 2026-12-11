@@ -58,6 +58,29 @@ var _ = Describe("The ring guard extension on a gRPC server", func() {
 		Expect(sut.ServiceGot()).To(Equal(1))
 	})
 
+	It("names its floor in the reply metadata of a fence answer (store decision 24)", func() {
+		sut.OpenAt(8)
+		Expect(sut.FloorOnFence(9)).To(Equal("9"))
+		Expect(sut.FloorOnFence(7)).To(Equal("9"))
+	})
+
+	It("names its floor on every answer: an export let through, one without the version, and a bad version (store decision 24)", func() {
+		sut.OpenAt(8)
+		Expect(sut.FloorOnSend("9")).To(Equal("9"))
+		Expect(sut.FloorOnSend()).To(Equal("9"))
+		Expect(sut.FloorOnSend("nine")).To(Equal("9"))
+		Expect(sut.FloorOnSend("8", "9")).To(Equal("9"))
+	})
+
+	It("names no floor before it has seen a version, as a header carries no 0", func() {
+		Expect(sut.FloorOnRefusal(8)).To(BeEmpty())
+	})
+
+	It("names its floor when it refuses an export", func() {
+		sut.OpenAt(8)
+		Expect(sut.FloorOnRefusal(7)).To(Equal("8"))
+	})
+
 	It("names the start token when it refuses an export while closed", func() {
 		Expect(sut.TokenOnRefusal(8)).To(Equal(sut.FenceWithoutToken(8)))
 	})
@@ -225,6 +248,32 @@ func (s *grpcGuardSUT) TokenOnRefusal(v int) string {
 	code, answer := s.export(oneSpan(), []string{s.versionHeader, strconv.Itoa(v)})
 	Expect(code).WithOffset(1).To(Equal(codes.Unavailable))
 	return firstValue(answer, s.tokenHeader)
+}
+
+// FloorOnFence sends a fence call at v and gives the floor the answer
+// names.
+func (s *grpcGuardSUT) FloorOnFence(v int) string {
+	_, answer := s.export(ptraceotlp.NewExportRequest(), []string{s.versionHeader, strconv.Itoa(v)})
+	return firstValue(answer, s.versionHeader)
+}
+
+// FloorOnSend exports one span with these version header values, none
+// for an export without the header, and gives the floor the answer names.
+func (s *grpcGuardSUT) FloorOnSend(versions ...string) string {
+	var pairs []string
+	for _, version := range versions {
+		pairs = append(pairs, s.versionHeader, version)
+	}
+	_, answer := s.export(oneSpan(), pairs)
+	return firstValue(answer, s.versionHeader)
+}
+
+// FloorOnRefusal exports one span at v, which the guard must refuse, and
+// gives the floor the refusal names.
+func (s *grpcGuardSUT) FloorOnRefusal(v int) string {
+	code, answer := s.export(oneSpan(), []string{s.versionHeader, strconv.Itoa(v)})
+	Expect(code).WithOffset(1).To(Equal(codes.Unavailable))
+	return firstValue(answer, s.versionHeader)
 }
 
 // HoldService keeps every export the service gets busy until

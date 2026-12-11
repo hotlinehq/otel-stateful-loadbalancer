@@ -139,6 +139,27 @@ jobs:
           echo "digest=$(cat digest)" >> "$GITHUB_OUTPUT"
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         if: github.ref == 'refs/heads/main'
+      # The public transparency log (Rekor) sometimes answers 500 for a
+      # while (2026-12-11: three pushes to main failed here), so signing
+      # tries 5 times over about 8 minutes before it fails the job. A
+      # signature that never lands still fails: the image is not trusted
+      # unsigned.
       - name: sign the image
         if: github.ref == 'refs/heads/main'
-        run: cosign sign --yes "${IMAGE}@${{ steps.push.outputs.digest }}"
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -u
+          wait=30
+          for attempt in 1 2 3 4 5; do
+            if cosign sign --yes "${IMAGE}@${DIGEST}"; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 5 ]; then
+              echo "signing failed (attempt $attempt of 5), trying again in ${wait}s"
+              sleep "$wait"
+              wait=$((wait * 2))
+            fi
+          done
+          echo "::error::signing failed 5 times; the transparency log may be down"
+          exit 1
