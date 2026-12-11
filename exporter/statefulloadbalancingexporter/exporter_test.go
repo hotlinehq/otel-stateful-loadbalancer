@@ -661,9 +661,10 @@ func (s *exporterSUT) startOnFactory(receivers ...int) {
 		s.running[signal] = running
 	}
 	// The proposer writes the ring the list asks for, unless the disk
-	// takes no writes or the change waits on purpose.
+	// takes no writes or the change waits on purpose. A shared store may
+	// first wait for the stopped sender's role to be given up.
 	if !s.storage.failWrites && !s.changeWaits {
-		Eventually(s.RingInUse).WithOffset(2).Should(Equal(s.last))
+		Eventually(s.RingInUse).WithOffset(2).WithTimeout(ringChange).Should(Equal(s.last))
 	}
 }
 
@@ -1044,6 +1045,12 @@ func (s *exporterSUT) Logged() []string {
 
 // RingInUse is the version of the ring the in_memory store keeps on disk.
 func (s *exporterSUT) RingInUse() ring.Version {
+	s.lock.Lock()
+	inRedis := s.config.Store.Redis
+	s.lock.Unlock()
+	if inRedis != nil {
+		return ringInRedis(inRedis.Endpoint)
+	}
 	var state struct {
 		Current ring.Version `json:"current"`
 	}

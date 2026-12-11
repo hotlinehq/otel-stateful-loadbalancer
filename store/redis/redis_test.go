@@ -140,6 +140,13 @@ var _ = Describe("The Redis store", func() {
 			Eventually(held.Done()).WithTimeout(5 * time.Second).Should(BeClosed())
 		})
 
+		It("has given the role up by the time it tells the holder the role ended, so the client can close", func() {
+			held, resign := sut.BecomeProposerUntilResigned(sut.Process())
+			resign()
+			Eventually(held.Done()).Should(BeClosed())
+			Expect(sut.RoleIsFree()).To(BeTrue())
+		})
+
 		It("passes the role on once a holder that died stops renewing it", func() {
 			first, second := sut.Process(), sut.Process()
 			sut.BecomeProposer(first)
@@ -190,7 +197,7 @@ func forRedis() *redisSUT {
 			peer.WriteLen(2)
 			peer.WriteInt(0)
 			peer.WriteInt(0)
-		default:
+		case diskOn:
 			peer.WriteLen(2)
 			peer.WriteInt(1)
 			peer.WriteInt(0)
@@ -318,6 +325,19 @@ func (s *redisSUT) BecomeProposer(process *redis.Store) context.Context {
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	return held
 }
+
+// BecomeProposerUntilResigned waits until process holds the role, and
+// gives the function that resigns it.
+func (s *redisSUT) BecomeProposerUntilResigned(process *redis.Store) (context.Context, context.CancelFunc) {
+	ctx, resign := context.WithCancel(context.Background())
+	DeferCleanup(resign)
+	held, err := process.BecomeProposer(ctx)
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	return held, resign
+}
+
+// RoleIsFree says no process holds the role.
+func (s *redisSUT) RoleIsFree() bool { return !s.server.Exists(roleKey) }
 
 // StartBecomingProposer waits for the role in the background; the channel
 // closes once process holds it.

@@ -30,6 +30,10 @@ var ErrUnreadable = errors.New("the store's Redis hash does not hold a state")
 // needs `appendonly yes`.
 var ErrNotOnDisk = errors.New("redis did not confirm the write is on its disk; it needs appendonly yes")
 
+// errNoField is part of ErrUnreadable: the hash lacks one of the state's
+// fields.
+var errNoField = errors.New("a field of the state is missing")
+
 // The hash's fields: the versions as decimal text, so the swap script
 // compares them exactly, and the lists as JSON.
 const (
@@ -42,7 +46,7 @@ const (
 // swapScript writes the new state only if the stored versions are still
 // the ones read, and tells the change on the channel. Redis runs a script
 // with nothing in between. A missing hash holds versions 0.
-var swapScript = goredis.NewScript(`
+const swapScript = `
 local stored = redis.call('HMGET', KEYS[1], 'current', 'next')
 if (stored[1] or '0') ~= ARGV[1] or (stored[2] or '0') ~= ARGV[2] then
   return 0
@@ -50,23 +54,23 @@ end
 redis.call('HSET', KEYS[1], 'current', ARGV[3], 'next', ARGV[4], 'receivers', ARGV[5], 'next_receivers', ARGV[6])
 redis.call('PUBLISH', ARGV[7], ARGV[3] .. '/' .. ARGV[4])
 return 1
-`)
+`
 
 // renewScript extends the role only while this process's token holds it.
-var renewScript = goredis.NewScript(`
+const renewScript = `
 if redis.call('GET', KEYS[1]) == ARGV[1] then
   return redis.call('PEXPIRE', KEYS[1], ARGV[2])
 end
 return 0
-`)
+`
 
 // releaseScript gives the role up only while this process's token holds it.
-var releaseScript = goredis.NewScript(`
+const releaseScript = `
 if redis.call('GET', KEYS[1]) == ARGV[1] then
   return redis.call('DEL', KEYS[1])
 end
 return 0
-`)
+`
 
 // How the proposer role is held: the times of a Kubernetes Lease. A lost
 // role only slows a ring change; the store's compare-and-swap, not the
@@ -93,12 +97,19 @@ type Store struct {
 	stateKey string
 	roleKey  string
 	changes  string
+	// swap, renew and release are the scripts above. renew and release
+	// are run by their hash once Redis has them; swap is sent whole, as it
+	// goes in a pipeline, which cannot send it again when Redis lacks it.
+	swap, renew, release *goredis.Script
 }
 
 // New gives the store named name, through client.
 func New(client goredis.UniversalClient, name string) *Store {
 	prefix := "{" + name + "}:"
-	return &Store{client: client, stateKey: prefix + "state", roleKey: prefix + "proposer", changes: prefix + "changes"}
+	return &Store{
+		client: client, stateKey: prefix + "state", roleKey: prefix + "proposer", changes: prefix + "changes",
+		swap: goredis.NewScript(swapScript), renew: goredis.NewScript(renewScript), release: goredis.NewScript(releaseScript),
+	}
 }
 
 // Read returns the state as stored now; no hash yet is the empty state,
@@ -124,7 +135,7 @@ func (s *Store) Read(ctx context.Context) (store.State, error) {
 func parseVersion(fields map[string]string, name string, version *ring.Version) error {
 	text, ok := fields[name]
 	if !ok {
-		return fmt.Errorf("no %s", name)
+		return fmt.Errorf("%w: %s", errNoField, name)
 	}
 	parsed, err := strconv.ParseUint(text, 10, 64)
 	*version = ring.Version(parsed)
@@ -134,7 +145,7 @@ func parseVersion(fields map[string]string, name string, version *ring.Version) 
 func parseList(fields map[string]string, name string, list *[]string) error {
 	text, ok := fields[name]
 	if !ok {
-		return fmt.Errorf("no %s", name)
+		return fmt.Errorf("%w: %s", errNoField, name)
 	}
 	return json.Unmarshal([]byte(text), list)
 }
@@ -143,16 +154,15 @@ func parseList(fields map[string]string, name string, list *[]string) error {
 // reports it done only once Redis has it on disk. The script and the wait
 // go on one connection, as Redis waits for that connection's writes.
 func (s *Store) Swap(ctx context.Context, from, to store.State) error {
-	if err := store.CheckStep(from, to); err != nil {
+	receivers, err := json.Marshal(to.Receivers)
+	nextReceivers, nextErr := json.Marshal(to.NextReceivers)
+	if err := errors.Join(store.CheckStep(from, to), err, nextErr); err != nil {
 		return err
 	}
-	// A list of strings always turns into JSON.
-	receivers, _ := json.Marshal(to.Receivers)
-	nextReceivers, _ := json.Marshal(to.NextReceivers)
 	var swapped *goredis.Cmd
 	var onDisk *goredis.Cmd
-	_, err := s.client.Pipelined(ctx, func(pipe goredis.Pipeliner) error {
-		swapped = swapScript.Eval(ctx, pipe, []string{s.stateKey},
+	_, err = s.client.Pipelined(ctx, func(pipe goredis.Pipeliner) error {
+		swapped = s.swap.Eval(ctx, pipe, []string{s.stateKey},
 			text(from.Current), text(from.Next), text(to.Current), text(to.Next),
 			string(receivers), string(nextReceivers), s.changes)
 		onDisk = pipe.Do(ctx, "WAITAOF", 1, 0, diskWait.Milliseconds())
@@ -245,15 +255,17 @@ func (s *Store) BecomeProposer(ctx context.Context) (context.Context, error) {
 		case <-time.After(retryPeriod):
 		}
 	}
-	held, lose := context.WithCancel(ctx)
+	// held ends only once the role is given up, so a caller that waits for
+	// it can close the client after.
+	held, lose := context.WithCancel(context.WithoutCancel(ctx))
 	// uncaught: it only renews and releases one Redis key.
 	go func() {
 		defer lose()
-		// The role is given up even when ctx has ended.
+		// The role is given up, even when ctx has ended, before held ends.
 		defer func() {
 			release, done := context.WithTimeout(context.WithoutCancel(ctx), retryPeriod)
 			defer done()
-			_ = releaseScript.Run(release, s.client, []string{s.roleKey}, token).Err()
+			_ = s.release.Run(release, s.client, []string{s.roleKey}, token).Err()
 		}()
 		renew := time.NewTicker(retryPeriod)
 		defer renew.Stop()
@@ -265,7 +277,7 @@ func (s *Store) BecomeProposer(ctx context.Context) (context.Context, error) {
 			}
 			// A failed renewal ends the role at once: the next round of
 			// bidding takes 2 seconds, and safety never rests on the role.
-			renewed, err := renewScript.Run(ctx, s.client, []string{s.roleKey}, token, roleDuration.Milliseconds()).Int()
+			renewed, err := s.renew.Run(ctx, s.client, []string{s.roleKey}, token, roleDuration.Milliseconds()).Int()
 			if err != nil || renewed == 0 {
 				return
 			}

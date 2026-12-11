@@ -12,6 +12,8 @@ import (
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store/kube"
+	redisstore "github.com/hotlinehq/otel-stateful-loadbalancer/store/redis"
+	goredis "github.com/redis/go-redis/v9"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/consumer/consumererror"
 	"go.opentelemetry.io/collector/consumer/consumererror/xconsumererror"
@@ -64,6 +66,8 @@ type ringExporter struct {
 	transport transport
 	// disk is the in_memory store's storage, closed at shutdown.
 	disk storage.Client
+	// redis is the Redis store's client, closed at shutdown.
+	redis *goredis.Client
 	// stop ends the ring watch and the proposer; running waits for them.
 	stop    context.CancelFunc
 	running sync.WaitGroup
@@ -137,7 +141,7 @@ func (e *ringExporter) begin(ctx context.Context, host component.Host) error {
 		err = errors.Join(err, sender.close())
 	}
 	stop()
-	return errors.Join(err, e.closeDisk(ctx))
+	return errors.Join(err, e.closeStore(ctx))
 }
 
 // open gives the store and the receivers the config names. Kubernetes,
@@ -177,6 +181,14 @@ func (e *ringExporter) open(ctx, run context.Context, host component.Host) (ring
 		kept, err := kubernetesStore(client, e.settings.ID, namespace)
 		return kept, where, err
 	}
+	if e.config.Store.Redis != nil {
+		client, err := redisClient(ctx, e.config.Store.Redis)
+		if err != nil {
+			return nil, nil, err
+		}
+		e.redis = client
+		return redisstore.New(client, storeName(e.settings.ID)), where, nil
+	}
 	disk, err := e.openDisk(ctx, host)
 	if err != nil {
 		return nil, nil, err
@@ -203,12 +215,18 @@ func (e *ringExporter) openDisk(ctx context.Context, host component.Host) (stora
 	return storageExtension.GetClient(ctx, component.KindExporter, e.settings.ID, "ring")
 }
 
-func (e *ringExporter) closeDisk(ctx context.Context) error {
-	if e.disk == nil {
-		return nil
+// closeStore closes the in_memory store's storage or the Redis client,
+// whichever is open.
+func (e *ringExporter) closeStore(ctx context.Context) error {
+	var err error
+	if e.disk != nil {
+		err = e.disk.Close(ctx)
+		e.disk = nil
 	}
-	err := e.disk.Close(ctx)
-	e.disk = nil
+	if e.redis != nil {
+		err = e.redis.Close()
+		e.redis = nil
+	}
 	return err
 }
 
@@ -274,7 +292,7 @@ func (e *ringExporter) propose(run context.Context, s ringStore, fenced fencing)
 }
 
 // shutdown, the last time, stops following the ring and proposing, closes
-// the client and the in_memory store's storage, and lets the factory
+// the client and the store's storage or Redis client, and lets the factory
 // forget this exporter.
 func (e *ringExporter) shutdown(ctx context.Context) error {
 	e.lock.Lock()
@@ -289,7 +307,7 @@ func (e *ringExporter) shutdown(ctx context.Context) error {
 	e.forget()
 	e.stop()
 	e.running.Wait()
-	return errors.Join(e.transport.close(), e.closeDisk(ctx))
+	return errors.Join(e.transport.close(), e.closeStore(ctx))
 }
 
 func (e *ringExporter) pushTraces(ctx context.Context, traces ptrace.Traces) error {
