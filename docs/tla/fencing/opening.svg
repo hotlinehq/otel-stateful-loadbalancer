@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 660 566" role="img" aria-label="A restarted receiver makes its own token, names it in its answers, and the proposer sends it back after reading the store">
+<style>
+text{font:12.5px system-ui,-apple-system,"Segoe UI",Helvetica,Arial,sans-serif;fill:#11151f}
+.bg{fill:#fff}.life{stroke:#d5dbec;stroke-width:2}
+.head{fill:#fff;stroke:#11151f;stroke-width:1.5}.headt{font-weight:600}
+.time{fill:#5b6275;font-size:11px}.timea{stroke:#5b6275;fill:none}
+.m{fill:none;stroke:#11151f;stroke-width:1.8}.m.fence{stroke:#1240e0;stroke-width:2.2}.m.reply{stroke:#5b6275}.m.refuse{stroke:#5b6275;stroke-dasharray:2 3}.m.store{stroke:#5b6275;stroke-dasharray:6 4}.m.dash{stroke-dasharray:7 5}
+.ml,.nt,.bandt{paint-order:stroke;stroke:#fff;stroke-width:5px;stroke-linejoin:round}
+.ml.fence{fill:#1240e0;font-weight:600}.ml.reply,.ml.refuse,.ml.store{fill:#5b6275}
+.ah{fill:#11151f}.ah.fence{fill:#1240e0}.ah.mute{fill:#5b6275}
+.dot{fill:#11151f}.dot.bad,.nt.bad{fill:#c8102e}.dot.fencec,.nt.fencec{fill:#1240e0}.nt.bad,.nt.good{font-weight:600}
+.band{fill:#c8102e;opacity:.1}.bandt{fill:#c8102e;font-weight:600}
+</style><rect class="bg" width="100%" height="100%"/><defs><marker id="a-ink" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="ah ink" d="M0 0L10 5L0 10z"/></marker><marker id="a-fence" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="ah fence" d="M0 0L10 5L0 10z"/></marker><marker id="a-mute" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="ah mute" d="M0 0L10 5L0 10z"/></marker></defs>
+<line class="life" x1="90" y1="44" x2="90" y2="556"/>
+<rect class="head" x="24" y="8" width="132" height="30" rx="5"/>
+<text class="headt" x="90" y="28" text-anchor="middle">LB pod 1 (slow)</text>
+<line class="life" x1="250" y1="44" x2="250" y2="556"/>
+<rect class="head" x="184" y="8" width="132" height="30" rx="5"/>
+<text class="headt" x="250" y="28" text-anchor="middle">Receiver A</text>
+<line class="life" x1="410" y1="44" x2="410" y2="556"/>
+<rect class="head" x="344" y="8" width="132" height="30" rx="5"/>
+<text class="headt" x="410" y="28" text-anchor="middle">Proposer</text>
+<line class="life" x1="570" y1="44" x2="570" y2="556"/>
+<rect class="head" x="504" y="8" width="132" height="30" rx="5"/>
+<text class="headt" x="570" y="28" text-anchor="middle">Ring store</text>
+<text class="time" x="12" y="64">time</text><path class="timea" d="M24 72V126" marker-end="url(#a-mute)"/>
+<circle class="dot fencec" cx="250" cy="86" r="4.5"/>
+<text class="nt fencec" x="260" y="90" text-anchor="start">restart: closed, floor 0,</text>
+<text class="nt fencec" x="260" y="105" text-anchor="start">makes token T2</text>
+<path class="m data" d="M90 146L245 176" marker-end="url(#a-ink)"/>
+<text class="ml data" x="170.0" y="153.0" text-anchor="middle">K @1</text>
+<path class="m refuse" d="M250 185.0L95 215.0" marker-end="url(#a-mute)"/>
+<text class="ml refuse" x="170.0" y="192.0" text-anchor="middle">503, token T2</text>
+<circle class="dot " cx="90" cy="236" r="4.5"/>
+<text class="nt " x="100" y="240" text-anchor="start">keeps K, tries later</text>
+<path class="m fence" d="M410 266L255 296" marker-end="url(#a-fence)"/>
+<text class="ml fence" x="330.0" y="273.0" text-anchor="middle">fence @2 (every 2 s)</text>
+<circle class="dot fencec" cx="250" cy="296" r="4.5"/>
+<text class="nt fencec" x="240" y="300" text-anchor="end">floor := 2, still closed</text>
+<path class="m reply" d="M250 314.0L405 344.0" marker-end="url(#a-mute)"/>
+<text class="ml reply" x="330.0" y="321.0" text-anchor="middle">200, token T2</text>
+<path class="m store" d="M410 356L565 380.0" marker-end="url(#a-mute)"/>
+<text class="ml store" x="490.0" y="360.0" text-anchor="middle">read</text>
+<path class="m store" d="M570 386L415 410.0" marker-end="url(#a-mute)"/>
+<text class="ml store" x="490.0" y="390.0" text-anchor="middle">current = 2</text>
+<path class="m fence" d="M410 431.0L255 461.0" marker-end="url(#a-fence)"/>
+<text class="ml fence" x="330.0" y="438.0" text-anchor="middle">open: fence @2 + T2</text>
+<circle class="dot good" cx="250" cy="461.0" r="4.5"/>
+<text class="nt good" x="240" y="465.0" text-anchor="end">T2 is my token: open</text>
+<path class="m reply" d="M250 476L405 506" marker-end="url(#a-mute)"/>
+<text class="ml reply" x="330.0" y="483.0" text-anchor="middle">200</text>
+</svg>
