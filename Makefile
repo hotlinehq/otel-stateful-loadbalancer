@@ -10,7 +10,7 @@ MODULES = . exporter/statefulloadbalancingexporter extension/ringguardextension 
 CORE = github.com/hotlinehq/otel-stateful-loadbalancer
 BUILDER = $(shell go env GOPATH)/bin/builder
 
-.PHONY: test cover lint ocb-check contrib image upstream builder manifest-check tla-break tla-safety tla-check
+.PHONY: test cover lint ocb-check contrib image upstream builder manifest-check tla-break tla-safety tla-check load load-build load-collector load-k6 load-runner load-test load-compare
 
 # test runs every module's tests with the race detector, on every pull
 # request (Peter, 2026-12-09, Q2), and gathers coverage in cover.out.
@@ -105,3 +105,48 @@ tla-check: docs/tla/tla2tools.jar
 TLA_TOOLS_VERSION = 1.8.0
 docs/tla/tla2tools.jar:
 	curl -fsSL -o $@ https://github.com/tlaplus/tlaplus/releases/download/v$(TLA_TOOLS_VERSION)/tla2tools.jar
+
+# The load test (load/README.md, docs/decisions/load-test.md). load-build
+# builds what it runs: the Collector it measures (load/otelcol.yaml), k6
+# with load/k6otlp added, and the runner. The load module and its k6
+# extension are kept out of go.work and of MODULES: they are test tools,
+# and k6's modules must never change the Collector's.
+LOAD_K6_VERSION = v1.3.0
+LOAD_XK6_VERSION = v1.5.1
+LOAD_COMMIT ?= $(shell git rev-parse HEAD)
+
+load-build: load-collector load-k6 load-runner
+
+load-collector: builder
+	mkdir -p load/out
+	cd load && GOWORK=off $(BUILDER) --config otelcol.yaml
+
+load-k6:
+	mkdir -p load/out
+	GOBIN=$(CURDIR)/load/out GOWORK=off go install go.k6.io/xk6/cmd/xk6@$(LOAD_XK6_VERSION)
+	GOWORK=off load/out/xk6 build $(LOAD_K6_VERSION) \
+		--with github.com/hotlinehq/otel-stateful-loadbalancer/load/k6otlp=./load/k6otlp \
+		--replace github.com/hotlinehq/otel-stateful-loadbalancer/load=./load \
+		--replace github.com/hotlinehq/otel-stateful-loadbalancer=. \
+		--output load/out/k6
+
+load-runner:
+	cd load && GOWORK=off go build -o out/load ./cmd/load
+
+# load-test runs the load tools' own tests. With the Collector and k6
+# built (make load-build), it also runs one tiny line through them.
+load-test:
+	cd load && GOWORK=off go test -race -count=1 ./...
+	cd load/k6otlp && GOWORK=off go vet ./...
+
+# load runs every line, or only LINES (comma separated, see
+# load/out/load -list), and writes load/results/run-NNN.
+load: load-build
+	load/out/load -commit $(LOAD_COMMIT) $(if $(LINES),-lines $(LINES))
+
+# load-compare measures BASE_COLLECTOR (another build's
+# load/out/otelcol/otelcol-load) and this checkout in turn, a repeat of
+# each, so a change can be judged on the same computer in the same job.
+load-compare: load-build
+	test -n "$(BASE_COLLECTOR)" || { echo "BASE_COLLECTOR=<the other build's otelcol-load> is required"; exit 1; }
+	load/out/load -commit $(LOAD_COMMIT) -base-collector $(BASE_COLLECTOR) -base-commit $(BASE_COMMIT) $(if $(LINES),-lines $(LINES))

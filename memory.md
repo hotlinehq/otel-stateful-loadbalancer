@@ -18,6 +18,7 @@ Decisions already made, so a new session does not dig through old threads and pu
 - Store: where the change rules live, compare-and-swap by versions, fences, the ring's parity with upstream: [docs/decisions/store.md](docs/decisions/store.md).
 - Protocol: `protocol` required, `grpc` or `http`; gRPC comes after the one-component rework: exporter decision 10.
 - Exporter: one component for every signal, its settings (`protocol`, `receivers`, `store`, `routing_key` map with `default` and per-signal lists, disk queue; profiles routed per profile) and how it builds keys: [docs/decisions/exporter.md](docs/decisions/exporter.md).
+- Load test: `load/`, k6 with our own extension, fakes behind the real guard, runs on every push to main and builds on pull requests: [docs/decisions/load-test.md](docs/decisions/load-test.md).
 - Shards: a queue on disk per shard and signal, one owner per shard, `shards` (64) saved with the ring, refiled locally at a count change (exporter decision 32); the oldest record age gauge (decision 33). Requirements talk: `data-lag-telemetry/requirements.md` in the project files.
 
 ## Status
