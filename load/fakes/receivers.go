@@ -8,6 +8,7 @@ package fakes
 
 import (
 	"compress/gzip"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -64,7 +65,7 @@ type fake struct {
 func StartReceivers(n int, versionHeader, tokenHeader string) (*Receivers, error) {
 	r := &Receivers{versionHeader: versionHeader, tokenHeader: tokenHeader, ledger: newLedger()}
 	for range n {
-		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		listener, err := listen("127.0.0.1:0")
 		if err != nil {
 			r.Close()
 			return nil, err
@@ -97,6 +98,11 @@ func (r *Receivers) serve(f *fake, listener net.Listener) error {
 	// uncaught: a test tool; a panic here should stop the run loudly.
 	go func() { _ = server.Serve(listener) }()
 	return nil
+}
+
+func listen(address string) (net.Listener, error) {
+	var config net.ListenConfig
+	return config.Listen(context.Background(), "tcp", address)
 }
 
 // Addresses are the receivers' URLs, as the exporter's static list takes
@@ -141,7 +147,7 @@ func (r *Receivers) Stop(i int) {
 // token, as a restarted process.
 func (r *Receivers) Restart(i int) error {
 	f := r.fakes[i]
-	listener, err := net.Listen("tcp", f.address)
+	listener, err := listen(f.address)
 	if err != nil {
 		return fmt.Errorf("restart receiver %d on %s: %w", i, f.address, err)
 	}

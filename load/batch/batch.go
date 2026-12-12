@@ -63,19 +63,23 @@ type Maker struct {
 	signal Signal
 	size   int
 	keys   int
-	next   atomic.Int64
+	// perBatch is how many different keys one batch holds.
+	perBatch int
+	next     atomic.Int64
 }
 
-// NewMaker builds batches of size records, spread over keys routing keys:
-// record n has key n modulo keys.
-func NewMaker(signal Signal, size, keys int) (*Maker, error) {
+// NewMaker builds batches of size records over keys routing keys, each
+// batch holding perBatch of them in turn: as many as size spreads a batch
+// over every shard, 1 gives each batch one key, as from one app.
+func NewMaker(signal Signal, size, keys, perBatch int) (*Maker, error) {
 	if _, err := ParseSignal(string(signal)); err != nil {
 		return nil, err
 	}
-	if size < 1 || keys < 1 {
-		return nil, fmt.Errorf("batch: size %d and keys %d must be at least 1: %w", size, keys, ErrRecord)
+	if size < 1 || keys < 1 || perBatch < 1 || perBatch > size {
+		return nil, fmt.Errorf("batch: size %d, keys %d and keys per batch %d must be at least 1, keys per batch at most size: %w",
+			size, keys, perBatch, ErrRecord)
 	}
-	return &Maker{signal: signal, size: size, keys: keys}, nil
+	return &Maker{signal: signal, size: size, keys: keys, perBatch: perBatch}, nil
 }
 
 // Make builds the next batch as an OTLP protobuf request body, every record
@@ -98,7 +102,11 @@ func (m *Maker) Make(now time.Time) (body []byte, first int64) {
 // Size is the number of records in each batch.
 func (m *Maker) Size() int { return m.size }
 
-func (m *Maker) key(seq int64) int64 { return seq % int64(m.keys) }
+// key is the key of record seq: batch b holds keys b*perBatch on, in turn.
+func (m *Maker) key(seq int64) int64 {
+	b, j := seq/int64(m.size), seq%int64(m.size)
+	return (b*int64(m.perBatch) + j%int64(m.perBatch)) % int64(m.keys)
+}
 
 func (m *Maker) logs(first int64, stamp pcommon.Timestamp) []byte {
 	logs := plog.NewLogs()

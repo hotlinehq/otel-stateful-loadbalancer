@@ -33,6 +33,17 @@ var _ = Describe("Batches the load test sends", func() {
 		})
 	}
 
+	It("gives each batch one key, in turn, when asked to, as from one app", func() {
+		maker, err := batch.NewMaker(batch.Logs, 3, 5, 1)
+		Expect(err).NotTo(HaveOccurred())
+		var keys []int64
+		for range 2 {
+			body, _ := maker.Make(time.Now())
+			Expect(batch.Read(batch.Logs, body, func(_, key int64) { keys = append(keys, key) })).To(Succeed())
+		}
+		Expect(keys).To(Equal([]int64{0, 0, 0, 1, 1, 1}))
+	})
+
 	It("puts a key's spans in one trace, so routing by trace_id routes by key", func() {
 		Expect(batch.TraceIDOf(7)).To(Equal(batch.TraceIDOf(7)))
 		Expect(batch.TraceIDOf(7)).NotTo(Equal(batch.TraceIDOf(8)))
@@ -50,16 +61,16 @@ var _ = Describe("Batches the load test sends", func() {
 	It("refuses profiles and unknown signals", func() {
 		_, err := batch.ParseSignal("profiles")
 		Expect(err).To(MatchError(batch.ErrSignal))
-		_, err = batch.NewMaker("profiles", 1, 1)
+		_, err = batch.NewMaker("profiles", 1, 1, 1)
 		Expect(err).To(MatchError(batch.ErrSignal))
 		Expect(batch.Read("profiles", nil, func(int64, int64) {})).To(MatchError(batch.ErrSignal))
 	})
 
-	It("refuses an empty batch or no keys", func() {
-		_, err := batch.NewMaker(batch.Logs, 0, 1)
-		Expect(err).To(HaveOccurred())
-		_, err = batch.NewMaker(batch.Logs, 1, 0)
-		Expect(err).To(HaveOccurred())
+	It("refuses an empty batch, no keys, or more keys a batch than records", func() {
+		for _, wrong := range [][3]int{{0, 1, 1}, {1, 0, 1}, {1, 1, 0}, {2, 5, 3}} {
+			_, err := batch.NewMaker(batch.Logs, wrong[0], wrong[1], wrong[2])
+			Expect(err).To(MatchError(batch.ErrRecord), "%v", wrong)
+		}
 	})
 
 	It("refuses a body that is not OTLP, and a record without its number", func() {
@@ -78,7 +89,7 @@ type batchSUT struct {
 }
 
 func forBatches(signal batch.Signal) batchSUT {
-	maker, err := batch.NewMaker(signal, 4, 3)
+	maker, err := batch.NewMaker(signal, 4, 3, 4)
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	return batchSUT{signal: signal, size: 4, maker: maker}
 }

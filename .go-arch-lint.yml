@@ -20,6 +20,7 @@ exclude:
   - store/kube
   - store/redis
   - distro
+  - load
   - _upstream
   - .github
 

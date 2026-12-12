@@ -107,7 +107,6 @@ var _ = Describe("Fake receivers behind the real ring guard", func() {
 
 type receiversSUT struct {
 	receivers *fakes.Receivers
-	tokens    []string
 	client    *http.Client
 }
 
@@ -128,10 +127,10 @@ func (s receiversSUT) Close() { s.receivers.Close() }
 // token, a second one with it opens the receiver.
 func (s receiversSUT) Open(i, version int) {
 	answer := s.post(i, "/v1/traces", nil, map[string]string{versionHeader: strconv.Itoa(version)})
-	token := answer.Header.Get(tokenHeader)
+	token := answer.header.Get(tokenHeader)
 	Expect(token).WithOffset(1).NotTo(BeEmpty())
 	answer = s.post(i, "/v1/traces", nil, map[string]string{versionHeader: strconv.Itoa(version), tokenHeader: token})
-	Expect(answer.StatusCode).WithOffset(1).To(Equal(http.StatusOK))
+	Expect(answer.status).WithOffset(1).To(Equal(http.StatusOK))
 }
 
 func (s receiversSUT) OpenAll(version int) {
@@ -145,7 +144,7 @@ func (s receiversSUT) Opened() int { return s.receivers.Opened() }
 // SendLogs sends receiver i a batch of 4 records numbered from first*4,
 // with ring version v.
 func (s receiversSUT) SendLogs(i, version int, first int64) int {
-	return s.post(i, "/v1/logs", logBatch(first), map[string]string{versionHeader: strconv.Itoa(version)}).StatusCode
+	return s.post(i, "/v1/logs", logBatch(first), map[string]string{versionHeader: strconv.Itoa(version)}).status
 }
 
 func (s receiversSUT) SendCompressedLogs(i, version int) int {
@@ -154,15 +153,15 @@ func (s receiversSUT) SendCompressedLogs(i, version int) int {
 	_, err := zip.Write(logBatch(0))
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	Expect(zip.Close()).WithOffset(1).To(Succeed())
-	return s.post(i, "/v1/logs", packed.Bytes(), map[string]string{versionHeader: strconv.Itoa(version), "Content-Encoding": "gzip"}).StatusCode
+	return s.post(i, "/v1/logs", packed.Bytes(), map[string]string{versionHeader: strconv.Itoa(version), "Content-Encoding": "gzip"}).status
 }
 
 func (s receiversSUT) SendDirect(i int) int {
-	return s.post(i, "/v1/logs", logBatch(0), nil).StatusCode
+	return s.post(i, "/v1/logs", logBatch(0), nil).status
 }
 
 func (s receiversSUT) SendRaw(i int, path string, body []byte) int {
-	return s.post(i, path, body, map[string]string{versionHeader: "1"}).StatusCode
+	return s.post(i, path, body, map[string]string{versionHeader: "1"}).status
 }
 
 func (s receiversSUT) Refuse(i int) { s.receivers.Refuse(i, true) }
@@ -179,9 +178,9 @@ func (s receiversSUT) Restart(i int) {
 func (s receiversSUT) ConnectionRefused(i int) bool {
 	request, err := http.NewRequestWithContext(context.Background(), http.MethodPost, s.receivers.Addresses()[i]+"/v1/logs", nil)
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
-	answer, err := s.client.Do(request)
+	response, err := s.client.Do(request)
 	if err == nil {
-		Expect(answer.Body.Close()).To(Succeed())
+		Expect(response.Body.Close()).To(Succeed())
 	}
 	return err != nil
 }
@@ -189,22 +188,28 @@ func (s receiversSUT) ConnectionRefused(i int) bool {
 func (s receiversSUT) Report() fakes.Report { return s.receivers.Report() }
 func (s receiversSUT) Reset()               { s.receivers.Reset() }
 
-func (s receiversSUT) post(i int, path string, body []byte, headers map[string]string) *http.Response {
+// answer is what a receiver answered: its status and headers.
+type answer struct {
+	status int
+	header http.Header
+}
+
+func (s receiversSUT) post(i int, path string, body []byte, headers map[string]string) answer {
 	request, err := http.NewRequestWithContext(context.Background(), http.MethodPost, s.receivers.Addresses()[i]+path, bytes.NewReader(body))
 	Expect(err).WithOffset(2).NotTo(HaveOccurred())
 	request.Header.Set("Content-Type", "application/x-protobuf")
 	for name, value := range headers {
 		request.Header.Set(name, value)
 	}
-	answer, err := s.client.Do(request)
+	response, err := s.client.Do(request)
 	Expect(err).WithOffset(2).NotTo(HaveOccurred())
-	Expect(answer.Body.Close()).WithOffset(2).To(Succeed())
-	return answer
+	defer func() { Expect(response.Body.Close()).WithOffset(2).To(Succeed()) }()
+	return answer{status: response.StatusCode, header: response.Header}
 }
 
 // logBatch is 4 log records numbered from first*4, with keys 0 to 3.
 func logBatch(first int64) []byte {
-	maker, err := batch.NewMaker(batch.Logs, 4, 4)
+	maker, err := batch.NewMaker(batch.Logs, 4, 4, 4)
 	Expect(err).WithOffset(2).NotTo(HaveOccurred())
 	for range first {
 		maker.Make(time.Now())

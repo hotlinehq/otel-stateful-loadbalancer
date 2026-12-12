@@ -39,14 +39,14 @@ type instance struct {
 	vu   modules.VU
 }
 
-// Exports gives the script batches(signal, size, keys).
+// Exports gives the script batches(signal, size, keys, keysPerBatch).
 func (i *instance) Exports() modules.Exports {
 	return modules.Exports{Named: map[string]any{"batches": i.batches}}
 }
 
 // batches gives every virtual user the run's one maker: the first call
 // makes it, later calls must ask for the same.
-func (i *instance) batches(signal string, size, keys int) (*batches, error) {
+func (i *instance) batches(signal string, size, keys, perBatch int) (*batches, error) {
 	i.root.lock.Lock()
 	defer i.root.lock.Unlock()
 	if i.root.maker == nil {
@@ -54,7 +54,7 @@ func (i *instance) batches(signal string, size, keys int) (*batches, error) {
 		if err != nil {
 			return nil, err
 		}
-		maker, err := batch.NewMaker(parsed, size, keys)
+		maker, err := batch.NewMaker(parsed, size, keys, perBatch)
 		if err != nil {
 			return nil, err
 		}
