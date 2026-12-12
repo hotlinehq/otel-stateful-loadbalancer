@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 491.0" role="img" aria-label="Two proposers that write without compare-and-swap give two rings the same version">
+<style>
+text{font:12.5px system-ui,-apple-system,"Segoe UI",Helvetica,Arial,sans-serif;fill:#11151f}
+.bg{fill:#fff}.life{stroke:#d5dbec;stroke-width:2}
+.head{fill:#fff;stroke:#11151f;stroke-width:1.5}.headt{font-weight:600}
+.time{fill:#5b6275;font-size:11px}.timea{stroke:#5b6275;fill:none}
+.m{fill:none;stroke:#11151f;stroke-width:1.8}.m.fence{stroke:#1240e0;stroke-width:2.2}.m.reply{stroke:#5b6275}.m.refuse{stroke:#5b6275;stroke-dasharray:2 3}.m.store{stroke:#5b6275;stroke-dasharray:6 4}.m.dash{stroke-dasharray:7 5}
+.ml,.nt,.bandt{paint-order:stroke;stroke:#fff;stroke-width:5px;stroke-linejoin:round}
+.ml.fence{fill:#1240e0;font-weight:600}.ml.reply,.ml.refuse,.ml.store{fill:#5b6275}
+.ah{fill:#11151f}.ah.fence{fill:#1240e0}.ah.mute{fill:#5b6275}
+.dot{fill:#11151f}.dot.bad,.nt.bad{fill:#c8102e}.dot.fencec,.nt.fencec{fill:#1240e0}.nt.bad,.nt.good{font-weight:600}
+.band{fill:#c8102e;opacity:.1}.bandt{fill:#c8102e;font-weight:600}
+</style><rect class="bg" width="100%" height="100%"/><defs><marker id="a-ink" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="ah ink" d="M0 0L10 5L0 10z"/></marker><marker id="a-fence" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="ah fence" d="M0 0L10 5L0 10z"/></marker><marker id="a-mute" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="ah mute" d="M0 0L10 5L0 10z"/></marker></defs>
+<rect class="band" x="8" y="362.0" width="804" height="84.0" rx="6"/>
+<text class="bandt" x="806" y="438" text-anchor="end">two owners of K</text>
+<line class="life" x1="90" y1="44" x2="90" y2="481.0"/>
+<rect class="head" x="24" y="8" width="132" height="30" rx="5"/>
+<text class="headt" x="90" y="28" text-anchor="middle">Proposer 1</text>
+<line class="life" x1="250" y1="44" x2="250" y2="481.0"/>
+<rect class="head" x="184" y="8" width="132" height="30" rx="5"/>
+<text class="headt" x="250" y="28" text-anchor="middle">Ring store</text>
+<line class="life" x1="410" y1="44" x2="410" y2="481.0"/>
+<rect class="head" x="344" y="8" width="132" height="30" rx="5"/>
+<text class="headt" x="410" y="28" text-anchor="middle">Proposer 2</text>
+<line class="life" x1="570" y1="44" x2="570" y2="481.0"/>
+<rect class="head" x="504" y="8" width="132" height="30" rx="5"/>
+<text class="headt" x="570" y="28" text-anchor="middle">LB pod 1</text>
+<line class="life" x1="730" y1="44" x2="730" y2="481.0"/>
+<rect class="head" x="664" y="8" width="132" height="30" rx="5"/>
+<text class="headt" x="730" y="28" text-anchor="middle">LB pod 2</text>
+<text class="time" x="12" y="64">time</text><path class="timea" d="M24 72V126" marker-end="url(#a-mute)"/>
+<path class="m store" d="M90 86L245 110.0" marker-end="url(#a-mute)"/>
+<text class="ml store" x="170.0" y="90.0" text-anchor="middle">read</text>
+<path class="m store" d="M410 92.0L255 116" marker-end="url(#a-mute)"/>
+<text class="ml store" x="330.0" y="96.0" text-anchor="middle">read</text>
+<circle class="dot " cx="250" cy="131.0" r="4.5"/>
+<text class="nt " x="240" y="135.0" text-anchor="end">ring 1</text>
+<path class="m store" d="M90 146L245 176" marker-end="url(#a-mute)"/>
+<text class="ml store" x="170.0" y="153.0" text-anchor="middle">write 2 = A, B</text>
+<circle class="dot " cx="250" cy="176" r="4.5"/>
+<text class="nt " x="240" y="180" text-anchor="end">ring 2 = A, B</text>
+<path class="m store" d="M250 194.0L565 224.0" marker-end="url(#a-mute)"/>
+<text class="ml store" x="410.0" y="201.0" text-anchor="middle">read</text>
+<circle class="dot " cx="570" cy="224.0" r="4.5"/>
+<text class="nt " x="580" y="228.0" text-anchor="start">ring 2 = A, B: K to B</text>
+<path class="m store" d="M410 242.0L255 272.0" marker-end="url(#a-mute)"/>
+<text class="ml store" x="330.0" y="249.0" text-anchor="middle">write 2 = A, C</text>
+<circle class="dot bad" cx="250" cy="272.0" r="4.5"/>
+<text class="nt bad" x="240" y="276.0" text-anchor="end">ring 2 = A, C (blind write)</text>
+<path class="m store" d="M250 296L725 326" marker-end="url(#a-mute)"/>
+<text class="ml store" x="490.0" y="303.0" text-anchor="middle">read</text>
+<circle class="dot " cx="730" cy="338.0" r="4.5"/>
+<text class="nt " x="720" y="342.0" text-anchor="end">ring 2 = A, C: K to C</text>
+<circle class="dot bad" cx="570" cy="380.0" r="4.5"/>
+<text class="nt bad" x="580" y="384.0" text-anchor="start">B saves K @2</text>
+<circle class="dot bad" cx="730" cy="398.0" r="4.5"/>
+<text class="nt bad" x="720" y="402.0" text-anchor="end">C saves K @2</text>
+</svg>
