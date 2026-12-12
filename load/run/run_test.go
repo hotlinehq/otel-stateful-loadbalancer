@@ -24,9 +24,12 @@ var _ = Describe("A run through the real Collector and k6", Ordered, func() {
 	It("finishes a tiny line with nothing lost and every repeat kept", func() {
 		folder, problems := sut.RunTiny()
 		Expect(problems).To(BeEmpty())
-		Expect(sut.RepeatsIn(folder)).To(ConsistOf("branch-1", "branch-2", "branch-3"))
-		Expect(sut.ResultOf(folder, "branch-1")).To(ContainSubstring(`"lost": 0`))
-		Expect(sut.ResultOf(folder, "branch-1")).To(MatchRegexp(`"records": [1-9][0-9]+`))
+		Expect(sut.RepeatsIn(folder)).To(ConsistOf("checkout-1", "checkout-2", "checkout-3"))
+		Expect(sut.ResultOf(folder, "checkout-1")).To(ContainSubstring(`"lost": 0`))
+		Expect(sut.ResultOf(folder, "checkout-1")).To(MatchRegexp(`"records": [1-9][0-9]+`))
+		// The Collector's own numbers were read: the sink refuses a push
+		// whose shard ages lack their attributes, so this would stay 0.
+		Expect(sut.ResultOf(folder, "checkout-1")).To(MatchRegexp(`"peak_resident_mb": [1-9]`))
 	})
 
 	It("writes a second run to a new folder", func() {
@@ -37,7 +40,7 @@ var _ = Describe("A run through the real Collector and k6", Ordered, func() {
 
 	It("stops with a plain message when the Collector does not start", func() {
 		err := sut.RunWithCollector("/no/such/otelcol")
-		Expect(err).To(MatchError(ContainSubstring("tiny, branch, repeat 1")))
+		Expect(err).To(MatchError(ContainSubstring("tiny, checkout, repeat 1")))
 	})
 })
 
@@ -64,12 +67,12 @@ func forRun() runSUT {
 }
 
 func tiny() run.Line {
-	return run.Line{Name: "tiny", Signal: batch.Logs, Rate: 5, Duration: 3 * time.Second, KeysPerBatch: 10}
+	return run.Line{Name: "tiny", Signal: batch.Logs, Rate: 5, Duration: 3 * time.Second, KeysPerCall: 10}
 }
 
 func (s *runSUT) options(collector string) run.Options {
 	return run.Options{
-		Builds: []run.Build{{Label: "branch", Collector: collector, Commit: "test"}},
+		Builds: []run.Build{{Label: run.Checkout, Collector: collector, Commit: "test"}},
 		K6:     s.k6, Script: s.script, Out: s.out, Lines: []run.Line{tiny()},
 		Env: map[string]string{}, Log: &s.log,
 	}

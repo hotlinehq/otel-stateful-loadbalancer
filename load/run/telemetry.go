@@ -23,8 +23,14 @@ const (
 	ageMetric       = "otelcol.statefulloadbalancer.oldest_record.age"
 )
 
-// ErrNoTelemetry says the Collector sent no numbers in time.
-var ErrNoTelemetry = errors.New("the Collector sent no telemetry in time")
+var (
+	// ErrNoTelemetry says the Collector sent no numbers in time.
+	ErrNoTelemetry = errors.New("the Collector sent no telemetry in time")
+	// ErrAgeAttributes refuses an oldest record age point without its
+	// shard, owner and signal: the exporter renamed one, and every shard
+	// would otherwise count as owned by nobody.
+	ErrAgeAttributes = errors.New(ageMetric + ": a point lacks statefulloadbalancer.shard, server.address, server.port or otelcol.signal")
+)
 
 // ShardAge is the oldest record age of one shard's queue, and which
 // receiver owns the shard.
@@ -93,13 +99,15 @@ func (s *Sink) Pushes() int {
 // WaitNewerThan waits, for at most limit, for a push after the first seen
 // ones, and gives it.
 func (s *Sink) WaitNewerThan(seen int, limit time.Duration) (Snapshot, error) {
-	timer := time.AfterFunc(limit, func() {
+	// The timer wakes the wait at the deadline itself, under the lock, so
+	// a wait that starts after it fired sees the deadline passed.
+	deadline := time.Now().Add(limit)
+	timer := time.AfterFunc(time.Until(deadline), func() {
 		s.lock.Lock()
 		defer s.lock.Unlock()
 		s.pushed.Broadcast()
 	})
 	defer timer.Stop()
-	deadline := time.Now().Add(limit)
 	s.lock.Lock()
 	defer s.lock.Unlock()
 	for s.pushes <= seen {
@@ -122,7 +130,11 @@ func (s *Sink) take(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	snapshot := read(request.Metrics())
+	snapshot, err := read(request.Metrics())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	s.lock.Lock()
 	s.latest = snapshot
 	s.pushes++
@@ -132,7 +144,7 @@ func (s *Sink) take(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
-func read(metrics pmetric.Metrics) Snapshot {
+func read(metrics pmetric.Metrics) (Snapshot, error) {
 	var snapshot Snapshot
 	for _, resource := range metrics.ResourceMetrics().All() {
 		for _, scope := range resource.ScopeMetrics().All() {
@@ -145,12 +157,16 @@ func read(metrics pmetric.Metrics) Snapshot {
 				case residentMetric:
 					snapshot.ResidentBytes = firstValue(metric.Gauge().DataPoints())
 				case ageMetric:
-					snapshot.Ages = ages(metric.Gauge().DataPoints())
+					ages, err := ages(metric.Gauge().DataPoints())
+					if err != nil {
+						return Snapshot{}, err
+					}
+					snapshot.Ages = ages
 				}
 			}
 		}
 	}
-	return snapshot
+	return snapshot, nil
 }
 
 func firstValue(points pmetric.NumberDataPointSlice) float64 {
@@ -167,30 +183,31 @@ func value(point pmetric.NumberDataPoint) float64 {
 	return point.DoubleValue()
 }
 
-func ages(points pmetric.NumberDataPointSlice) []ShardAge {
+// ages reads the oldest record age of every shard, with its owner. The
+// attribute names are the exporter's (its metadata.yaml); a point without
+// one of them is refused.
+func ages(points pmetric.NumberDataPointSlice) ([]ShardAge, error) {
 	out := make([]ShardAge, 0, points.Len())
 	for _, point := range points.All() {
 		attributes := point.Attributes()
+		shard, okShard := attribute(attributes, "statefulloadbalancer.shard", pcommon.ValueTypeInt)
+		host, okHost := attribute(attributes, "server.address", pcommon.ValueTypeStr)
+		port, okPort := attribute(attributes, "server.port", pcommon.ValueTypeInt)
+		signal, okSignal := attribute(attributes, "otelcol.signal", pcommon.ValueTypeStr)
+		if !okShard || !okHost || !okPort || !okSignal {
+			return nil, ErrAgeAttributes
+		}
 		out = append(out, ShardAge{
-			Shard:   intAttribute(attributes, "statefulloadbalancer.shard"),
-			Owner:   net.JoinHostPort(stringAttribute(attributes, "server.address"), strconv.FormatInt(intAttribute(attributes, "server.port"), 10)),
-			Signal:  stringAttribute(attributes, "otelcol.signal"),
+			Shard:   shard.Int(),
+			Owner:   net.JoinHostPort(host.Str(), strconv.FormatInt(port.Int(), 10)),
+			Signal:  signal.Str(),
 			Seconds: value(point),
 		})
 	}
-	return out
+	return out, nil
 }
 
-func intAttribute(attributes pcommon.Map, name string) int64 {
-	if v, ok := attributes.Get(name); ok {
-		return v.Int()
-	}
-	return 0
-}
-
-func stringAttribute(attributes pcommon.Map, name string) string {
-	if v, ok := attributes.Get(name); ok {
-		return v.Str()
-	}
-	return ""
+func attribute(attributes pcommon.Map, name string, kind pcommon.ValueType) (pcommon.Value, bool) {
+	v, ok := attributes.Get(name)
+	return v, ok && v.Type() == kind
 }

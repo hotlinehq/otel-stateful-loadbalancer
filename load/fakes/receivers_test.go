@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/load/batch"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/load/fakes"
+	"github.com/hotlinehq/otel-stateful-loadbalancer/receiver"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -89,6 +92,17 @@ var _ = Describe("Fake receivers behind the real ring guard", func() {
 		Expect(sut.Opened()).To(Equal(1))
 	})
 
+	It("restart once the address is free again, when something still held it", func() {
+		sut.OpenAll(1)
+		sut.Stop(1)
+		release := sut.HoldAddress(1)
+		restarted := sut.RestartInBackground(1)
+		Consistently(restarted, 300*time.Millisecond).ShouldNot(Receive())
+		release()
+		Eventually(restarted, 5*time.Second).Should(Receive(BeNil()))
+		Expect(sut.SendLogs(1, 1, 0)).To(Equal(http.StatusServiceUnavailable))
+	})
+
 	It("refuse a body that is not OTLP, and an unknown path", func() {
 		sut.OpenAll(1)
 		Expect(sut.SendRaw(0, "/v1/logs", []byte("not protobuf"))).To(Equal(http.StatusBadRequest))
@@ -110,13 +124,8 @@ type receiversSUT struct {
 	client    *http.Client
 }
 
-const (
-	versionHeader = "x-ring-version"
-	tokenHeader   = "x-ring-start"
-)
-
 func forReceivers(n int) receiversSUT {
-	receivers, err := fakes.StartReceivers(n, versionHeader, tokenHeader)
+	receivers, err := fakes.StartReceivers(n, receiver.DefaultVersionHeader, receiver.DefaultStartTokenHeader)
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	return receiversSUT{receivers: receivers, client: &http.Client{Timeout: 5 * time.Second}}
 }
@@ -126,10 +135,10 @@ func (s receiversSUT) Close() { s.receivers.Close() }
 // Open is the proposer's opening call: a fence call learns the start
 // token, a second one with it opens the receiver.
 func (s receiversSUT) Open(i, version int) {
-	answer := s.post(i, "/v1/traces", nil, map[string]string{versionHeader: strconv.Itoa(version)})
-	token := answer.header.Get(tokenHeader)
+	answer := s.post(i, "/v1/traces", nil, map[string]string{receiver.DefaultVersionHeader: strconv.Itoa(version)})
+	token := answer.header.Get(receiver.DefaultStartTokenHeader)
 	Expect(token).WithOffset(1).NotTo(BeEmpty())
-	answer = s.post(i, "/v1/traces", nil, map[string]string{versionHeader: strconv.Itoa(version), tokenHeader: token})
+	answer = s.post(i, "/v1/traces", nil, map[string]string{receiver.DefaultVersionHeader: strconv.Itoa(version), receiver.DefaultStartTokenHeader: token})
 	Expect(answer.status).WithOffset(1).To(Equal(http.StatusOK))
 }
 
@@ -144,7 +153,7 @@ func (s receiversSUT) Opened() int { return s.receivers.Opened() }
 // SendLogs sends receiver i a batch of 4 records numbered from first*4,
 // with ring version v.
 func (s receiversSUT) SendLogs(i, version int, first int64) int {
-	return s.post(i, "/v1/logs", logBatch(first), map[string]string{versionHeader: strconv.Itoa(version)}).status
+	return s.post(i, "/v1/logs", logBatch(first), map[string]string{receiver.DefaultVersionHeader: strconv.Itoa(version)}).status
 }
 
 func (s receiversSUT) SendCompressedLogs(i, version int) int {
@@ -153,7 +162,7 @@ func (s receiversSUT) SendCompressedLogs(i, version int) int {
 	_, err := zip.Write(logBatch(0))
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	Expect(zip.Close()).WithOffset(1).To(Succeed())
-	return s.post(i, "/v1/logs", packed.Bytes(), map[string]string{versionHeader: strconv.Itoa(version), "Content-Encoding": "gzip"}).status
+	return s.post(i, "/v1/logs", packed.Bytes(), map[string]string{receiver.DefaultVersionHeader: strconv.Itoa(version), "Content-Encoding": "gzip"}).status
 }
 
 func (s receiversSUT) SendDirect(i int) int {
@@ -161,7 +170,7 @@ func (s receiversSUT) SendDirect(i int) int {
 }
 
 func (s receiversSUT) SendRaw(i int, path string, body []byte) int {
-	return s.post(i, path, body, map[string]string{versionHeader: "1"}).status
+	return s.post(i, path, body, map[string]string{receiver.DefaultVersionHeader: "1"}).status
 }
 
 func (s receiversSUT) Refuse(i int) { s.receivers.Refuse(i, true) }
@@ -173,6 +182,27 @@ func (s receiversSUT) Stop(i int) {
 
 func (s receiversSUT) Restart(i int) {
 	Expect(s.receivers.Restart(i)).WithOffset(1).To(Succeed())
+}
+
+// HoldAddress takes receiver i's address with another listener, as a slow
+// old process would, and gives back the call that lets it go.
+func (s receiversSUT) HoldAddress(i int) func() {
+	var config net.ListenConfig
+	address := strings.TrimPrefix(s.receivers.Addresses()[i], "http://")
+	holder, err := config.Listen(context.Background(), "tcp", address)
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	return func() { Expect(holder.Close()).To(Succeed()) }
+}
+
+// RestartInBackground restarts receiver i without waiting; the channel
+// gives what Restart answered.
+func (s receiversSUT) RestartInBackground(i int) <-chan error {
+	done := make(chan error, 1)
+	go func() {
+		defer GinkgoRecover()
+		done <- s.receivers.Restart(i)
+	}()
+	return done
 }
 
 func (s receiversSUT) ConnectionRefused(i int) bool {

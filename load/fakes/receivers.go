@@ -144,18 +144,31 @@ func (r *Receivers) Stop(i int) {
 }
 
 // Restart starts receiver i again on its address, closed, with a new start
-// token, as a restarted process.
+// token, as a restarted process. The address can stay taken for a moment
+// after Stop, so it tries again for up to restartLimit.
 func (r *Receivers) Restart(i int) error {
 	f := r.fakes[i]
-	listener, err := listen(f.address)
-	if err != nil {
-		return fmt.Errorf("restart receiver %d on %s: %w", i, f.address, err)
+	deadline := time.Now().Add(restartLimit)
+	for {
+		listener, err := listen(f.address)
+		if err == nil {
+			return r.serve(f, listener)
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("restart receiver %d on %s: %w", i, f.address, err)
+		}
+		time.Sleep(restartStep)
 	}
-	return r.serve(f, listener)
 }
 
+// How long and how often Restart tries to take its address again.
+const (
+	restartLimit = 10 * time.Second
+	restartStep  = 100 * time.Millisecond
+)
+
 // Delivered is the set of records that arrived.
-func (r *Receivers) Delivered() *batch.Seen { return r.ledger.delivered() }
+func (r *Receivers) Delivered() *batch.RecordSet { return r.ledger.delivered() }
 
 // Report is what the receivers counted.
 func (r *Receivers) Report() Report {
@@ -250,7 +263,7 @@ type record struct{ seq, key int64 }
 // receivers is found.
 type ledger struct {
 	lock       sync.Mutex
-	seen       *batch.Seen
+	seen       *batch.RecordSet
 	twice      int64
 	olderOwner int64
 	// newest is, per key, the highest ring version a receiver accepted it
@@ -263,7 +276,7 @@ type keyOwner struct {
 	owner   *fake
 }
 
-func newLedger() *ledger { return &ledger{seen: batch.NewSeen(), newest: map[int64]keyOwner{}} }
+func newLedger() *ledger { return &ledger{seen: batch.NewRecordSet(), newest: map[int64]keyOwner{}} }
 
 func (l *ledger) accept(f *fake, version ring.Version, records []record) {
 	l.lock.Lock()
@@ -284,7 +297,7 @@ func (l *ledger) accept(f *fake, version ring.Version, records []record) {
 	}
 }
 
-func (l *ledger) delivered() *batch.Seen {
+func (l *ledger) delivered() *batch.RecordSet {
 	l.lock.Lock()
 	defer l.lock.Unlock()
 	return l.seen
@@ -299,5 +312,5 @@ func (l *ledger) report() Report {
 func (l *ledger) reset() {
 	l.lock.Lock()
 	defer l.lock.Unlock()
-	l.seen, l.twice, l.olderOwner, l.newest = batch.NewSeen(), 0, 0, map[int64]keyOwner{}
+	l.seen, l.twice, l.olderOwner, l.newest = batch.NewRecordSet(), 0, 0, map[int64]keyOwner{}
 }

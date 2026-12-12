@@ -4,9 +4,9 @@ Measures what the stateful load balancer costs a record, how long records wait i
 
 ## Run it
 
-`make load` builds everything (`make load-build`) and runs every line; `make load LINES=steady-logs-500,outage-stop` runs some. `load/out/load -list` names the lines. A quick check that everything starts: `load/out/load -short 5s -lines steady-logs-500`.
+`make load` builds everything (`make load-build`) and runs every line; `make load LINES=steady-logs-200,outage-stop` runs some. `load/out/load -list` names the lines. A quick check that everything starts: `load/out/load -short 5s -lines steady-logs-200`.
 
-Results go to `load/results/run-001`, `run-002` and so on, never over an earlier run. Each line has a folder per repeat (`branch-1`, `branch-2`, `branch-3`) with k6's summary, the Collector's log and `result.json`. The run folder has `table.txt` (one row per repeat, nothing averaged), `overhead.txt` and `info.txt`. A run that lost a record, or let a key reach an older owner, ends with a list of them and exits with 1.
+Results go to `load/results/run-001`, `run-002` and so on, never over an earlier run. Each line has a folder per repeat (`checkout-1`, `checkout-2`, `checkout-3`) with k6's summary, the Collector's log and `result.json`. The run folder has `table.txt` (one row per repeat, nothing averaged), `overhead.txt` and `info.txt`. A run that lost a record, or let a key reach an older owner, ends with a list of them and exits with 1.
 
 ## What runs
 
@@ -24,7 +24,7 @@ Results go to `load/results/run-001`, `run-002` and so on, never over an earlier
 - **oldest age s**: the highest oldest record age of any shard (`otelcol.statefulloadbalancer.oldest_record.age`: how old the oldest waiting record is). **age affected s** for the down receiver's shards, or in a ring change the shards that moved; **age others s** for the rest. **catch up s**: from the fault's end until every affected shard was under a second again; -1 if never.
 - **queue MB**: the largest size of the queue's storage file. It does not shrink when the queue empties.
 - **lost**: records the Collector accepted that had not arrived 3 minutes after the run; must be 0. **twice**: records that arrived again (delivery is at least once). **older owner**: records accepted by a receiver at an older ring version than another receiver already accepted their key at; must be 0.
-- **overhead.txt**: each `steady-logs` repeat minus the `direct-logs` repeat of the same rate (k6 straight to one fake receiver): the extra delay.
+- **overhead.txt**: each `steady-logs` repeat minus the `direct-logs` repeat of the same rate (k6 straight to one fake receiver): the extra answer time the load balancer adds.
 
 The Collector, k6 and the fakes share one computer, so the numbers compare builds with each other, not with a real deployment.
 
@@ -32,9 +32,9 @@ The Collector, k6 and the fakes share one computer, so the numbers compare build
 
 | Line | What it shows |
 |---|---|
-| `steady-<signal>-<rate>`, logs, traces and metrics | cost per record and delay to the app as the rate grows |
+| `steady-<signal>-<rate>`, logs, traces and metrics | cost per record and answer time as the rate grows |
 | `direct-logs-<rate>` | the baseline for the overhead |
-| `spread-logs-100` | every call spread over every shard: each shard's worker sends about one record at a time, the worst case |
+| `spread-logs-50` | every call holds 100 keys, so it reaches every shard: each shard's worker sends about one record at a time, the worst case |
 | `outage-refuse` | receiver 2 of 4 answers 503 from second 20 to 50: its shards' oldest record age grows, the others' does not, nothing is lost |
 | `outage-stop` | the same with its process gone: connections refused; it comes back closed, with a new start token |
 | `full-queue` | receiver 2 gone for 60 seconds with `queue.shard_size_mib: 1`: the client gets 503s, and every record that got a 200 still arrives |
@@ -43,7 +43,7 @@ The Collector, k6 and the fakes share one computer, so the numbers compare build
 
 ## Judging a change against another build
 
-`make load-compare BASE_COLLECTOR=<the other build's load/out/otelcol/otelcol-load> BASE_COMMIT=<its commit>` measures the two in turn, a repeat of each, and writes `compare.txt`: per line, the branch's range of change against the other build's middle repeat, from its best repeat to its worst. If even the worst is better, a fix is real, not noise.
+`make load-compare BASE_COLLECTOR=<the other build's load/out/otelcol/otelcol-load> BASE_COMMIT=<its commit>` measures the two in turn, a repeat of each, and writes `compare.txt`: per line, this checkout's range of change against the other build's middle repeat, from its best repeat to its worst. If even the worst is better, a fix is real, not noise.
 
 In CI: Actions tab, "load test", Run workflow, with `compare_with` a full commit id (`git rev-parse origin/main`).
 

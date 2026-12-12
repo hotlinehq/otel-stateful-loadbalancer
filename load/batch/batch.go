@@ -44,6 +44,10 @@ var ErrSignal = errors.New("signal: must be logs, traces or metrics")
 // ErrRecord refuses a record without a whole-number load.seq and load.key.
 var ErrRecord = errors.New("record: load.seq and load.key must be whole numbers")
 
+// ErrBatchShape refuses a batch with no records or keys, or more keys a call
+// than records.
+var ErrBatchShape = errors.New("batch: size and keys must be at least 1, keys per call from 1 to size")
+
 // ParseSignal reads a signal's name.
 func ParseSignal(name string) (Signal, error) {
 	switch s := Signal(name); s {
@@ -63,23 +67,22 @@ type Maker struct {
 	signal Signal
 	size   int
 	keys   int
-	// perBatch is how many different keys one batch holds.
-	perBatch int
-	next     atomic.Int64
+	// keysPerCall is how many different keys one batch holds.
+	keysPerCall int
+	next        atomic.Int64
 }
 
 // NewMaker builds batches of size records over keys routing keys, each
-// batch holding perBatch of them in turn: as many as size spreads a batch
-// over every shard, 1 gives each batch one key, as from one app.
-func NewMaker(signal Signal, size, keys, perBatch int) (*Maker, error) {
+// batch holding keysPerCall of them in turn: as many as size spreads a
+// batch over every shard, 1 gives each batch one key, as from one client.
+func NewMaker(signal Signal, size, keys, keysPerCall int) (*Maker, error) {
 	if _, err := ParseSignal(string(signal)); err != nil {
 		return nil, err
 	}
-	if size < 1 || keys < 1 || perBatch < 1 || perBatch > size {
-		return nil, fmt.Errorf("batch: size %d, keys %d and keys per batch %d must be at least 1, keys per batch at most size: %w",
-			size, keys, perBatch, ErrRecord)
+	if size < 1 || keys < 1 || keysPerCall < 1 || keysPerCall > size {
+		return nil, fmt.Errorf("%w: size %d, keys %d, keys per call %d", ErrBatchShape, size, keys, keysPerCall)
 	}
-	return &Maker{signal: signal, size: size, keys: keys, perBatch: perBatch}, nil
+	return &Maker{signal: signal, size: size, keys: keys, keysPerCall: keysPerCall}, nil
 }
 
 // Make builds the next batch as an OTLP protobuf request body, every record
@@ -102,10 +105,11 @@ func (m *Maker) Make(now time.Time) (body []byte, first int64) {
 // Size is the number of records in each batch.
 func (m *Maker) Size() int { return m.size }
 
-// key is the key of record seq: batch b holds keys b*perBatch on, in turn.
+// key is the key of record seq: batch b holds keys b*keysPerCall on, in
+// turn.
 func (m *Maker) key(seq int64) int64 {
 	b, j := seq/int64(m.size), seq%int64(m.size)
-	return (b*int64(m.perBatch) + j%int64(m.perBatch)) % int64(m.keys)
+	return (b*int64(m.keysPerCall) + j%int64(m.keysPerCall)) % int64(m.keys)
 }
 
 func (m *Maker) logs(first int64, stamp pcommon.Timestamp) []byte {

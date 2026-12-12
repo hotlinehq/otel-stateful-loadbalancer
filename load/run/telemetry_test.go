@@ -54,6 +54,19 @@ var _ = Describe("The runner's copy of the Collector's own numbers", func() {
 		Expect(err).To(MatchError(run.ErrNoTelemetry))
 	})
 
+	It("refuses an age point without its shard or owner, so a renamed attribute never reads as no owner", func() {
+		Expect(sut.PushAgeWithout("server.address")).To(Equal(http.StatusBadRequest))
+		Expect(sut.PushAgeWithout("statefulloadbalancer.shard")).To(Equal(http.StatusBadRequest))
+		Expect(sut.Pushes()).To(BeZero())
+	})
+
+	It("never waits past its limit, however short", func() {
+		for range 200 {
+			_, err := sut.sink.WaitNewerThan(sut.Pushes(), time.Millisecond)
+			Expect(err).To(MatchError(run.ErrNoTelemetry))
+		}
+	})
+
 	It("refuses a body that is not OTLP", func() {
 		Expect(sut.PostRaw([]byte("not protobuf"))).To(Equal(http.StatusBadRequest))
 		Expect(sut.Pushes()).To(BeZero())
@@ -101,6 +114,21 @@ func (s sinkSUT) Push(n numbers) {
 	body, err := pmetricotlp.NewExportRequestFromMetrics(metrics).MarshalProto()
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	Expect(s.PostRaw(body)).WithOffset(1).To(Equal(http.StatusOK))
+}
+
+func (s sinkSUT) PushAgeWithout(name string) int {
+	metrics := pmetric.NewMetrics()
+	age := metrics.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+	age.SetName("otelcol.statefulloadbalancer.oldest_record.age")
+	point := age.SetEmptyGauge().DataPoints().AppendEmpty()
+	point.Attributes().PutInt("statefulloadbalancer.shard", 1)
+	point.Attributes().PutStr("otelcol.signal", "logs")
+	point.Attributes().PutStr("server.address", "127.0.0.1")
+	point.Attributes().PutInt("server.port", 4001)
+	point.Attributes().Remove(name)
+	body, err := pmetricotlp.NewExportRequestFromMetrics(metrics).MarshalProto()
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	return s.PostRaw(body)
 }
 
 func portOf(owner string) int64 {

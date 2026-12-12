@@ -8,7 +8,7 @@ import otlp from 'k6/x/otlp-load';
 
 const signal = __ENV.SIGNAL;
 const url = `${__ENV.TARGET}/v1/${signal}`;
-const batches = otlp.batches(signal, Number(__ENV.BATCH_SIZE), Number(__ENV.KEYS), Number(__ENV.KEYS_PER_BATCH));
+const batches = otlp.batches(signal, Number(__ENV.BATCH_SIZE), Number(__ENV.KEYS), Number(__ENV.KEYS_PER_CALL));
 
 // A refused call is a 503: a full shard queue. A failed call is anything
 // else that is not a 200.

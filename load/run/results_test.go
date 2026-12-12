@@ -49,8 +49,8 @@ var _ = Describe("The results of a run", func() {
 
 	It("print one line per repeat, every repeat as it came", func() {
 		table := sut.Table(
-			run.Result{Line: "steady-logs-100", Build: "branch", Repeat: 1, Summary: run.Summary{Calls: 10000, P95: 2.5}},
-			run.Result{Line: "steady-logs-100", Build: "branch", Repeat: 2, Summary: run.Summary{Calls: 10000, P95: 3.5}},
+			run.Result{Line: "steady-logs-100", Build: run.Checkout, Repeat: 1, Summary: run.Summary{Calls: 10000, P95: 2.5}},
+			run.Result{Line: "steady-logs-100", Build: run.Checkout, Repeat: 2, Summary: run.Summary{Calls: 10000, P95: 3.5}},
 		)
 		Expect(table).To(ContainSubstring("steady-logs-100"))
 		Expect(table).To(ContainSubstring("2.50"))
@@ -65,12 +65,12 @@ var _ = Describe("The results of a run", func() {
 		Expect(table).To(MatchRegexp(`steady-logs-100\s+1\s+2.00\s+3.00\s+6.00`))
 	})
 
-	It("give, side by side, the branch's range of change against the other build", func() {
+	It("give, side by side, the checkout's range of change against the other build", func() {
 		table := sut.Compare(
-			run.Result{Line: "steady-logs-100", Build: "base", Repeat: 1, CPUMicrosPerRecord: 10},
-			run.Result{Line: "steady-logs-100", Build: "base", Repeat: 2, CPUMicrosPerRecord: 10},
-			run.Result{Line: "steady-logs-100", Build: "branch", Repeat: 1, CPUMicrosPerRecord: 9},
-			run.Result{Line: "steady-logs-100", Build: "branch", Repeat: 2, CPUMicrosPerRecord: 11},
+			run.Result{Line: "steady-logs-100", Build: run.Base, Repeat: 1, CPUMicrosPerRecord: 10},
+			run.Result{Line: "steady-logs-100", Build: run.Base, Repeat: 2, CPUMicrosPerRecord: 10},
+			run.Result{Line: "steady-logs-100", Build: run.Checkout, Repeat: 1, CPUMicrosPerRecord: 9},
+			run.Result{Line: "steady-logs-100", Build: run.Checkout, Repeat: 2, CPUMicrosPerRecord: 11},
 		)
 		Expect(table).To(MatchRegexp(`steady-logs-100\s+cpu us/record\s+-10% to \+10%`))
 	})
@@ -94,7 +94,7 @@ func (s resultsSUT) NextRun() string {
 }
 
 func (s resultsSUT) LostOf(accepted, delivered int) int64 {
-	return run.Lost(seenOf(accepted), seenOf(delivered))
+	return run.Lost(recordSetOf(accepted), recordSetOf(delivered))
 }
 
 func (s resultsSUT) Table(results ...run.Result) string {

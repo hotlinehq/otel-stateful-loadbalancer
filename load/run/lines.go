@@ -24,8 +24,9 @@ const (
 	// Repeats is how many times each line runs. Every repeat is kept as
 	// it came; nothing is averaged.
 	Repeats = 3
-	// DefaultKeysPerCall is how many routing keys one call holds unless a line
-	// says otherwise: a Collector agent's batch of a few apps (Q6, open).
+	// DefaultKeysPerCall is how many routing keys one call holds unless a
+	// line says otherwise: a Collector agent's batch from a few clients (Q6,
+	// open).
 	DefaultKeysPerCall = 10
 )
 
@@ -70,9 +71,9 @@ type Line struct {
 	ShardSizeMiB int
 	// Repeats is how many times the line runs; 0 means Repeats.
 	Repeats int
-	// KeysPerBatch is how many routing keys one call holds; 0 means
-	// DefaultKeysPerCall. BatchSize spreads a call over every shard.
-	KeysPerBatch int
+	// KeysPerCall is how many routing keys one call holds. BatchSize
+	// spreads a call over every shard.
+	KeysPerCall int
 }
 
 // ErrUnknownLine refuses a line name that is not in the list.
@@ -104,13 +105,13 @@ func Lines() []Line {
 	// Every call spread over every shard: each shard's worker then sends
 	// and removes about one record at a time, the worst case (Q6).
 	lines = append(lines, Line{
-		Name: "spread-logs-50", Signal: batch.Logs, Rate: 50, Duration: 20 * time.Second, KeysPerBatch: BatchSize,
+		Name: "spread-logs-50", Signal: batch.Logs, Rate: 50, Duration: 20 * time.Second, KeysPerCall: BatchSize,
 	})
 	down := Fault{Receiver: 1, From: 20 * time.Second, To: 50 * time.Second}
 	refuse, stop := down, down
 	refuse.Kind, stop.Kind = Refuse, Stop
 	full := Fault{Kind: Stop, Receiver: 1, From: 20 * time.Second, To: 80 * time.Second}
-	return append(lines,
+	lines = append(lines,
 		Line{Name: "outage-refuse", Signal: batch.Logs, Rate: faultRate, Duration: 90 * time.Second, Fault: refuse},
 		Line{Name: "outage-stop", Signal: batch.Logs, Rate: faultRate, Duration: 90 * time.Second, Fault: stop},
 		Line{Name: "full-queue", Signal: batch.Logs, Rate: faultRate, Duration: 100 * time.Second, Fault: full, ShardSizeMiB: 1},
@@ -118,6 +119,12 @@ func Lines() []Line {
 			Fault: Fault{Kind: AddReceiver, Receiver: ReceiverCount, From: 20 * time.Second, To: 20 * time.Second}},
 		Line{Name: "long", Signal: batch.Logs, Rate: faultRate, Duration: 5 * time.Minute, Repeats: 1},
 	)
+	for i := range lines {
+		if lines[i].KeysPerCall == 0 {
+			lines[i].KeysPerCall = DefaultKeysPerCall
+		}
+	}
+	return lines
 }
 
 // Pick keeps the lines with the given names, in the list's order; no names
@@ -154,14 +161,6 @@ func Shortened(lines []Line, limit time.Duration) []Line {
 		short[i] = line
 	}
 	return short
-}
-
-// KeysPerCall is how many routing keys one call of the line holds.
-func (l Line) KeysPerCall() int {
-	if l.KeysPerBatch > 0 {
-		return l.KeysPerBatch
-	}
-	return DefaultKeysPerCall
 }
 
 // repeats is how many times the line runs.

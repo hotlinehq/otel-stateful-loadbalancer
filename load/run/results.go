@@ -26,6 +26,8 @@ type Result struct {
 	CPUMicrosPerRecord   float64 `json:"cpu_us_per_record"`
 	AllocatedKBPerRecord float64 `json:"allocated_kb_per_record"`
 	OldestAge
+	PeakResidentMB float64 `json:"peak_resident_mb"`
+	PeakQueueMB    float64 `json:"peak_queue_mb"`
 	// Lost is the records the load balancer accepted that never arrived.
 	// It must be 0.
 	Lost     int64        `json:"lost"`
@@ -43,7 +45,7 @@ func (r *Result) SetCost(before, after Snapshot) {
 }
 
 // Lost counts the records accepted that were not delivered.
-func Lost(accepted, delivered *batch.Seen) int64 { return accepted.Missing(delivered) }
+func Lost(accepted, delivered *batch.RecordSet) int64 { return accepted.Missing(delivered) }
 
 // Problems are the promises a repeat broke: lost records, a key on two
 // owners, calls that failed outright. A full queue's 503 is not one: the
@@ -132,7 +134,7 @@ func WriteTable(out io.Writer, results []Result) error {
 }
 
 // WriteOverhead sets each steady logs repeat beside the direct repeat of
-// the same rate, build and number: the extra delay the load balancer adds.
+// the same rate, build and number: the extra answer time the load balancer adds.
 func WriteOverhead(out io.Writer, results []Result) error {
 	w := newTable(out, tabwriter.AlignRight)
 	w.row("line\trepeat\textra p50 ms\textra p95 ms\textra p99 ms\t\n")
@@ -169,12 +171,12 @@ func comparedNumbers() []comparedNumber {
 	}
 }
 
-// WriteCompare gives, per line and number, the branch's range of change
-// against the other build's middle repeat: from the branch's best repeat
+// WriteCompare gives, per line and number, the checkout's range of change
+// against the other build's middle repeat: from the checkout's best repeat
 // to its worst. If even the worst is below, a fix is real, not noise.
 func WriteCompare(out io.Writer, results []Result) error {
 	w := newTable(out, 0)
-	w.row("line\tnumber\tbranch against base\t\n")
+	w.row("line\tnumber\tcheckout against base\t\n")
 	var lines []string
 	for _, r := range results {
 		if !slices.Contains(lines, r.Line) {
@@ -183,22 +185,22 @@ func WriteCompare(out io.Writer, results []Result) error {
 	}
 	for _, line := range lines {
 		for _, number := range comparedNumbers() {
-			var base, branch []float64
+			var base, checkout []float64
 			for _, r := range results {
 				switch {
 				case r.Line != line:
-				case r.Build == "base":
+				case r.Build == Base:
 					base = append(base, number.of(r))
-				case r.Build == "branch":
-					branch = append(branch, number.of(r))
+				case r.Build == Checkout:
+					checkout = append(checkout, number.of(r))
 				}
 			}
 			middle := middleOf(base)
-			if middle == 0 || len(branch) == 0 {
+			if middle == 0 || len(checkout) == 0 {
 				continue
 			}
 			w.row("%s\t%s\t%+.0f%% to %+.0f%%\t\n", line, number.name,
-				(slices.Min(branch)/middle-1)*100, (slices.Max(branch)/middle-1)*100)
+				(slices.Min(checkout)/middle-1)*100, (slices.Max(checkout)/middle-1)*100)
 		}
 	}
 	return w.flush()

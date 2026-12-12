@@ -11,8 +11,8 @@ import (
 )
 
 var _ = Describe("The record numbers a run has seen", func() {
-	var sut seenSUT
-	BeforeEach(func() { sut = forSeen() })
+	var sut recordSetSUT
+	BeforeEach(func() { sut = forRecordSet() })
 
 	It("says a number is new the first time and a repeat after", func() {
 		Expect(sut.See(5)).To(BeTrue())
@@ -36,7 +36,7 @@ var _ = Describe("The record numbers a run has seen", func() {
 
 	It("counts the numbers of one set the other lacks", func() {
 		sut.SeeBatch(0, 10)
-		other := batch.NewSeen()
+		other := batch.NewRecordSet()
 		other.SeeBatch(0, 7)
 		Expect(sut.Missing(other)).To(Equal(int64(3)))
 		Expect(other.Missing(sut.seen)).To(Equal(int64(0)))
@@ -52,7 +52,7 @@ var _ = Describe("The record numbers a run has seen", func() {
 	})
 
 	It("fails to read a file that is not there", func() {
-		_, err := batch.ReadSeen(filepath.Join(GinkgoT().TempDir(), "none"))
+		_, err := batch.ReadRecordSet(filepath.Join(GinkgoT().TempDir(), "none"))
 		Expect(err).To(HaveOccurred())
 	})
 
@@ -61,17 +61,17 @@ var _ = Describe("The record numbers a run has seen", func() {
 	})
 })
 
-type seenSUT struct{ seen *batch.Seen }
+type recordSetSUT struct{ seen *batch.RecordSet }
 
-func forSeen() seenSUT { return seenSUT{seen: batch.NewSeen()} }
+func forRecordSet() recordSetSUT { return recordSetSUT{seen: batch.NewRecordSet()} }
 
-func (s seenSUT) See(n int64) bool                { return s.seen.See(n) }
-func (s seenSUT) SeeBatch(first int64, n int)     { s.seen.SeeBatch(first, n) }
-func (s seenSUT) Has(n int64) bool                { return s.seen.Has(n) }
-func (s seenSUT) Count() int64                    { return s.seen.Count() }
-func (s seenSUT) Missing(other *batch.Seen) int64 { return s.seen.Missing(other) }
+func (s recordSetSUT) See(n int64) bool                     { return s.seen.See(n) }
+func (s recordSetSUT) SeeBatch(first int64, n int)          { s.seen.SeeBatch(first, n) }
+func (s recordSetSUT) Has(n int64) bool                     { return s.seen.Has(n) }
+func (s recordSetSUT) Count() int64                         { return s.seen.Count() }
+func (s recordSetSUT) Missing(other *batch.RecordSet) int64 { return s.seen.Missing(other) }
 
-func (s seenSUT) SeeFromGoroutines(step int64, n int) {
+func (s recordSetSUT) SeeFromGoroutines(step int64, n int) {
 	var wg sync.WaitGroup
 	for i := range n {
 		wg.Go(func() { s.seen.See(int64(i) * step) })
@@ -79,10 +79,10 @@ func (s seenSUT) SeeFromGoroutines(step int64, n int) {
 	wg.Wait()
 }
 
-func (s seenSUT) SavedAndRead() *batch.Seen {
+func (s recordSetSUT) SavedAndRead() *batch.RecordSet {
 	file := filepath.Join(GinkgoT().TempDir(), "seen")
 	Expect(s.seen.Save(file)).WithOffset(1).To(Succeed())
-	back, err := batch.ReadSeen(file)
+	back, err := batch.ReadRecordSet(file)
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	return back
 }

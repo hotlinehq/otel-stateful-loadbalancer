@@ -5,7 +5,7 @@ import (
 	"strconv"
 )
 
-// Summary is what k6 says about one repeat. The delays are in
+// Summary is what k6 says about one repeat. The answer times are in
 // milliseconds, from k6's http_req_duration: from sending a call until
 // the whole answer is in.
 type Summary struct {
@@ -51,7 +51,7 @@ func K6Env(line Line, target, acceptedFile, commit string) []string {
 		"TARGET=" + target,
 		"BATCH_SIZE=" + strconv.Itoa(BatchSize),
 		"KEYS=" + strconv.Itoa(KeyCount),
-		"KEYS_PER_BATCH=" + strconv.Itoa(line.KeysPerCall()),
+		"KEYS_PER_CALL=" + strconv.Itoa(line.KeysPerCall),
 		// k6 would otherwise tell Grafana Labs that it ran.
 		"K6_NO_USAGE_REPORT=true",
 		"ACCEPTED_FILE=" + acceptedFile,

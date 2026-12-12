@@ -18,31 +18,33 @@ import (
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/load/batch"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/load/fakes"
-)
-
-// The receivers' ring guard header names: the exporter's defaults.
-const (
-	versionHeader = "x-ring-version"
-	tokenHeader   = "x-ring-start"
+	"github.com/hotlinehq/otel-stateful-loadbalancer/receiver"
 )
 
 // How long the runner waits for things that should happen soon.
 const (
 	startLimit     = 60 * time.Second
 	telemetryLimit = 10 * time.Second
-	drainLimit     = 3 * time.Minute
+	deliveryLimit  = 3 * time.Minute
 	stopLimit      = 15 * time.Second
 )
 
 var (
 	// ErrNotReady says the Collector did not open every receiver in time.
 	ErrNotReady = errors.New("the Collector did not start and open every receiver in time")
-	// ErrNotDrained says records the load balancer accepted had still not
+	// ErrNotDelivered says records the load balancer accepted had still not
 	// arrived when the runner stopped waiting.
-	ErrNotDrained = errors.New("accepted records had still not arrived")
+	ErrNotDelivered = errors.New("accepted records had still not arrived")
 )
 
-// Build is one Collector to measure: "branch", or "base" in a side-by-side
+// The labels of a build: the checkout being measured, and the other build
+// it is compared with in a side-by-side run.
+const (
+	Checkout = "checkout"
+	Base     = "base"
+)
+
+// Build is one Collector to measure: Checkout, or Base in a side-by-side
 // run.
 type Build struct {
 	Label     string
@@ -153,7 +155,7 @@ func measure(ctx context.Context, o Options, line Line, build Build, repeat int,
 	if line.Fault.Kind == AddReceiver {
 		count++
 	}
-	receivers, err := fakes.StartReceivers(count, versionHeader, tokenHeader)
+	receivers, err := fakes.StartReceivers(count, receiver.DefaultVersionHeader, receiver.DefaultStartTokenHeader)
 	if err != nil {
 		return Result{}, err
 	}
@@ -186,7 +188,7 @@ func measure(ctx context.Context, o Options, line Line, build Build, repeat int,
 	faults := startFault(line, receivers, work, start)
 	acceptedFile := filepath.Join(work, "accepted")
 	k6Err := runK6(ctx, o, line, build, target, acceptedFile, folder)
-	faultErr := faults.wait()
+	faultErr := <-faults
 	if k6Err != nil {
 		sampler.stop()
 		return Result{}, k6Err
@@ -195,15 +197,15 @@ func measure(ctx context.Context, o Options, line Line, build Build, repeat int,
 		sampler.stop()
 		return Result{}, faultErr
 	}
-	accepted, err := batch.ReadSeen(acceptedFile)
+	accepted, err := batch.ReadRecordSet(acceptedFile)
 	if err != nil {
 		sampler.stop()
 		return Result{}, err
 	}
-	drainErr := waitDelivered(ctx, accepted, receivers)
+	deliveryErr := waitDelivered(ctx, accepted, receivers)
 	var after Snapshot
 	if sink != nil {
-		// Two pushes later, so the counters include the drain.
+		// Two pushes later, so the counters include the delivery.
 		after, err = sink.WaitNewerThan(sink.Pushes()+1, telemetryLimit)
 	}
 	samples := sampler.stop()
@@ -224,10 +226,11 @@ func measure(ctx context.Context, o Options, line Line, build Build, repeat int,
 		down = strings.TrimPrefix(receivers.Addresses()[line.Fault.Receiver], "http://")
 	}
 	result.OldestAge = OldestAgeOf(samples, down, line.Fault.To)
+	result.PeakResidentMB, result.PeakQueueMB = PeaksOf(samples)
 	result.Delivery = receivers.Report()
 	result.Lost = Lost(accepted, receivers.Delivered())
-	if errors.Is(drainErr, ErrNotDrained) {
-		o.say("  %d accepted records had not arrived after %s\n", result.Lost, drainLimit)
+	if errors.Is(deliveryErr, ErrNotDelivered) {
+		o.say("  %d accepted records had not arrived after %s\n", result.Lost, deliveryLimit)
 	}
 	return result, result.Save(folder)
 }
@@ -316,11 +319,11 @@ func runK6(ctx context.Context, o Options, line Line, build Build, target, accep
 
 // waitDelivered waits until every record the load balancer accepted has
 // arrived at a receiver.
-func waitDelivered(ctx context.Context, accepted *batch.Seen, receivers *fakes.Receivers) error {
-	deadline := time.Now().Add(drainLimit)
+func waitDelivered(ctx context.Context, accepted *batch.RecordSet, receivers deliveries) error {
+	deadline := time.Now().Add(deliveryLimit)
 	for Lost(accepted, receivers.Delivered()) > 0 {
 		if time.Now().After(deadline) {
-			return ErrNotDrained
+			return ErrNotDelivered
 		}
 		select {
 		case <-ctx.Done():
@@ -331,16 +334,26 @@ func waitDelivered(ctx context.Context, accepted *batch.Seen, receivers *fakes.R
 	return nil
 }
 
-// fault makes a line's fault happen on time, from k6's start.
-type fault struct {
-	done chan error
+// deliveries is what waitDelivered reads from the fake receivers.
+type deliveries interface {
+	Delivered() *batch.RecordSet
 }
 
-func startFault(line Line, receivers *fakes.Receivers, work string, start time.Time) *fault {
-	f := &fault{done: make(chan error, 1)}
+// faultTarget is what startFault changes on the fake receivers.
+type faultTarget interface {
+	Addresses() []string
+	Refuse(i int, on bool)
+	Stop(i int)
+	Restart(i int) error
+}
+
+// startFault makes a line's fault happen on time, from k6's start. The
+// channel gives one answer once the fault is over: nil, or what went wrong.
+func startFault(line Line, receivers faultTarget, work string, start time.Time) <-chan error {
+	done := make(chan error, 1)
 	if line.Fault.Kind == NoFault {
-		f.done <- nil
-		return f
+		done <- nil
+		return done
 	}
 	// uncaught: a test tool; a panic here should stop the run loudly.
 	go func() {
@@ -352,22 +365,20 @@ func startFault(line Line, receivers *fakes.Receivers, work string, start time.T
 		case Stop:
 			receivers.Stop(i)
 		case AddReceiver:
-			f.done <- writeReceiversFile(filepath.Join(work, "receivers.yaml"), receivers.Addresses())
+			done <- writeReceiversFile(filepath.Join(work, "receivers.yaml"), receivers.Addresses())
 			return
 		}
 		time.Sleep(time.Until(start.Add(line.Fault.To)))
 		switch line.Fault.Kind {
 		case Refuse:
 			receivers.Refuse(i, false)
-			f.done <- nil
+			done <- nil
 		default:
-			f.done <- receivers.Restart(i)
+			done <- receivers.Restart(i)
 		}
 	}()
-	return f
+	return done
 }
-
-func (f *fault) wait() error { return <-f.done }
 
 // sampler reads the Collector's latest numbers and the queue's size on
 // disk once a second.
@@ -396,9 +407,7 @@ func startSampling(sink *Sink, queue string, start time.Time) *sampler {
 			case <-tick.C:
 				latest := sink.Latest()
 				s.lock.Lock()
-				s.samples = append(s.samples, Sample{
-					At: time.Since(start), Ages: latest.Ages, ResidentBytes: latest.ResidentBytes, QueueBytes: folderSize(queue),
-				})
+				s.samples = append(s.samples, Sample{At: time.Since(start), Snapshot: latest, QueueBytes: folderSize(queue)})
 				s.lock.Unlock()
 			}
 		}

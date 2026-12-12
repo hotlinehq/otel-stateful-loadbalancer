@@ -1,7 +1,7 @@
 // Package k6otlp adds k6/x/otlp-load to k6: OTLP batches built as protobuf
 // in Go, by load/batch, for the k6 script to send over HTTP (Peter,
 // 2026-12-12, Q2: our own k6 build, so encoding costs k6 little and the
-// load balancer reads protobuf, as from real apps). Built into k6 with xk6;
+// load balancer reads protobuf, as real clients send it). Built into k6 with xk6;
 // see load/README.md.
 //
 // It only passes calls on: what it does is in load/batch, tested there.
@@ -26,7 +26,7 @@ func init() {
 type root struct {
 	lock     sync.Mutex
 	maker    *batch.Maker
-	accepted *batch.Seen
+	accepted *batch.RecordSet
 }
 
 // NewModuleInstance is called once for each virtual user.
@@ -39,14 +39,14 @@ type instance struct {
 	vu   modules.VU
 }
 
-// Exports gives the script batches(signal, size, keys, keysPerBatch).
+// Exports gives the script batches(signal, size, keys, keysPerCall).
 func (i *instance) Exports() modules.Exports {
 	return modules.Exports{Named: map[string]any{"batches": i.batches}}
 }
 
 // batches gives every virtual user the run's one maker: the first call
 // makes it, later calls must ask for the same.
-func (i *instance) batches(signal string, size, keys, perBatch int) (*batches, error) {
+func (i *instance) batches(signal string, size, keys, keysPerCall int) (*batches, error) {
 	i.root.lock.Lock()
 	defer i.root.lock.Unlock()
 	if i.root.maker == nil {
@@ -54,11 +54,11 @@ func (i *instance) batches(signal string, size, keys, perBatch int) (*batches, e
 		if err != nil {
 			return nil, err
 		}
-		maker, err := batch.NewMaker(parsed, size, keys, perBatch)
+		maker, err := batch.NewMaker(parsed, size, keys, keysPerCall)
 		if err != nil {
 			return nil, err
 		}
-		i.root.maker, i.root.accepted = maker, batch.NewSeen()
+		i.root.maker, i.root.accepted = maker, batch.NewRecordSet()
 	}
 	return &batches{root: i.root, vu: i.vu}, nil
 }

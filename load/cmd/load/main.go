@@ -30,7 +30,7 @@ func load() int {
 	lines := flag.String("lines", "", "the lines to run, by name, comma separated; empty runs them all")
 	short := flag.Duration("short", 0, "run each line for at most this long, for a quick check")
 	list := flag.Bool("list", false, "print the lines' names and stop")
-	keysPerBatch := flag.Int("keys-per-batch", 0, "routing keys in one call, for every line; 0 keeps each line's own")
+	keysPerCall := flag.Int("keys-per-call", 0, "routing keys in one call, for every line; 0 keeps each line's own")
 	flag.Parse()
 
 	if *list {
@@ -48,16 +48,16 @@ func load() int {
 		return fail(err)
 	}
 	for i := range picked {
-		if *keysPerBatch > 0 {
-			picked[i].KeysPerBatch = *keysPerBatch
+		if *keysPerCall > 0 {
+			picked[i].KeysPerCall = *keysPerCall
 		}
 	}
 	if *short > 0 {
 		picked = run.Shortened(picked, *short)
 	}
-	builds := []run.Build{{Label: "branch", Collector: *collector, Commit: *commit}}
+	builds := []run.Build{{Label: run.Checkout, Collector: *collector, Commit: *commit}}
 	if *base != "" {
-		builds = []run.Build{{Label: "base", Collector: *base, Commit: *baseCommit}, builds[0]}
+		builds = []run.Build{{Label: run.Base, Collector: *base, Commit: *baseCommit}, builds[0]}
 	}
 	env := map[string]string{}
 	for _, name := range []string{"GRAFANA_OTLP_ENDPOINT", "GRAFANA_OTLP_USERNAME", "GRAFANA_OTLP_PASSWORD", "K6_PROMETHEUS_RW_SERVER_URL"} {

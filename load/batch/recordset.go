@@ -8,27 +8,27 @@ import (
 	"sync"
 )
 
-// Seen is a set of record numbers, safe for many goroutines: the records a
+// RecordSet is a set of record numbers, safe for many goroutines: the records a
 // receiver got, or the records the sender accepted. One bit per number, so
 // a run of millions of records takes a few megabytes.
-type Seen struct {
+type RecordSet struct {
 	lock  sync.Mutex
 	words []uint64
 	count int64
 }
 
-// NewSeen is an empty set.
-func NewSeen() *Seen { return &Seen{} }
+// NewRecordSet is an empty set.
+func NewRecordSet() *RecordSet { return &RecordSet{} }
 
 // See adds n and says whether it was new.
-func (s *Seen) See(n int64) bool {
+func (s *RecordSet) See(n int64) bool {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 	return s.see(n)
 }
 
 // SeeBatch adds the size numbers from first on.
-func (s *Seen) SeeBatch(first int64, size int) {
+func (s *RecordSet) SeeBatch(first int64, size int) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 	for n := first; n < first+int64(size); n++ {
@@ -36,7 +36,7 @@ func (s *Seen) SeeBatch(first int64, size int) {
 	}
 }
 
-func (s *Seen) see(n int64) bool {
+func (s *RecordSet) see(n int64) bool {
 	word, bit := n/64, uint64(1)<<(n%64)
 	for int64(len(s.words)) <= word {
 		s.words = append(s.words, 0)
@@ -50,7 +50,7 @@ func (s *Seen) see(n int64) bool {
 }
 
 // Has says whether n is in the set.
-func (s *Seen) Has(n int64) bool {
+func (s *RecordSet) Has(n int64) bool {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 	word := n / 64
@@ -58,14 +58,14 @@ func (s *Seen) Has(n int64) bool {
 }
 
 // Count is how many numbers the set holds.
-func (s *Seen) Count() int64 {
+func (s *RecordSet) Count() int64 {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 	return s.count
 }
 
 // Missing counts the numbers in s that other lacks.
-func (s *Seen) Missing(other *Seen) int64 {
+func (s *RecordSet) Missing(other *RecordSet) int64 {
 	mine, theirs := s.copyWords(), other.copyWords()
 	var missing int
 	for i, word := range mine {
@@ -77,7 +77,7 @@ func (s *Seen) Missing(other *Seen) int64 {
 	return int64(missing)
 }
 
-func (s *Seen) copyWords() []uint64 {
+func (s *RecordSet) copyWords() []uint64 {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 	return append([]uint64(nil), s.words...)
@@ -85,7 +85,7 @@ func (s *Seen) copyWords() []uint64 {
 
 // Save writes the set to file, so another program (the runner, after k6)
 // can read it.
-func (s *Seen) Save(file string) error {
+func (s *RecordSet) Save(file string) error {
 	words := s.copyWords()
 	out := make([]byte, 0, 8*len(words))
 	for _, word := range words {
@@ -94,13 +94,13 @@ func (s *Seen) Save(file string) error {
 	return os.WriteFile(file, out, 0o600)
 }
 
-// ReadSeen reads a set Save wrote.
-func ReadSeen(file string) (*Seen, error) {
+// ReadRecordSet reads a set Save wrote.
+func ReadRecordSet(file string) (*RecordSet, error) {
 	raw, err := os.ReadFile(filepath.Clean(file))
 	if err != nil {
 		return nil, err
 	}
-	s := NewSeen()
+	s := NewRecordSet()
 	for i := 0; i+8 <= len(raw); i += 8 {
 		word := binary.LittleEndian.Uint64(raw[i:])
 		s.words = append(s.words, word)

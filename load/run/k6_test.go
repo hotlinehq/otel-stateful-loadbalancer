@@ -8,7 +8,7 @@ import (
 )
 
 var _ = Describe("k6's summary of a repeat", func() {
-	It("gives the delay to the app at p50, p95 and p99, and the calls made, refused and failed", func() {
+	It("gives how long a client waits for an answer at p50, p95 and p99, and the calls made, refused and failed", func() {
 		summary, err := run.ReadSummary([]byte(`{"metrics": {
 			"http_req_duration": {"p(50)": 1.5, "p(95)": 4.25, "p(99)": 9, "max": 20, "count": 1000},
 			"http_reqs": {"count": 1000, "rate": 50},
@@ -35,7 +35,7 @@ var _ = Describe("k6's summary of a repeat", func() {
 		line := pick("steady-traces-200")
 		env := run.K6Env(line, "http://127.0.0.1:8", "/work/accepted", "abc")
 		Expect(env).To(ContainElements("SIGNAL=traces", "RATE=200", "DURATION=20s", "TARGET=http://127.0.0.1:8",
-			"BATCH_SIZE=100", "KEYS=10000", "KEYS_PER_BATCH=10", "K6_NO_USAGE_REPORT=true", "ACCEPTED_FILE=/work/accepted", "SERVICE=stateful-loadbalancer-load", "LINE=steady-traces-200"))
+			"BATCH_SIZE=100", "KEYS=10000", "KEYS_PER_CALL=10", "K6_NO_USAGE_REPORT=true", "ACCEPTED_FILE=/work/accepted", "SERVICE=stateful-loadbalancer-load", "LINE=steady-traces-200"))
 		Expect(run.K6Outputs(map[string]string{})).To(BeEmpty())
 		Expect(run.K6Outputs(map[string]string{"K6_PROMETHEUS_RW_SERVER_URL": "https://prom.example"})).To(Equal([]string{"-o", "experimental-prometheus-rw"}))
 	})

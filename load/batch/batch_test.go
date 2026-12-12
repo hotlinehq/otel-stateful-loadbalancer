@@ -33,7 +33,7 @@ var _ = Describe("Batches the load test sends", func() {
 		})
 	}
 
-	It("gives each batch one key, in turn, when asked to, as from one app", func() {
+	It("gives each batch one key, in turn, when asked to, as from one client", func() {
 		maker, err := batch.NewMaker(batch.Logs, 3, 5, 1)
 		Expect(err).NotTo(HaveOccurred())
 		var keys []int64
@@ -66,10 +66,10 @@ var _ = Describe("Batches the load test sends", func() {
 		Expect(batch.Read("profiles", nil, func(int64, int64) {})).To(MatchError(batch.ErrSignal))
 	})
 
-	It("refuses an empty batch, no keys, or more keys a batch than records", func() {
+	It("refuses an empty batch, no keys, or more keys a call than records", func() {
 		for _, wrong := range [][3]int{{0, 1, 1}, {1, 0, 1}, {1, 1, 0}, {2, 5, 3}} {
 			_, err := batch.NewMaker(batch.Logs, wrong[0], wrong[1], wrong[2])
-			Expect(err).To(MatchError(batch.ErrRecord), "%v", wrong)
+			Expect(err).To(MatchError(batch.ErrBatchShape), "%v", wrong)
 		}
 	})
 

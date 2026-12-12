@@ -32,7 +32,7 @@ var _ = Describe("The lines make load runs", func() {
 		Expect(sut.KeysPerCallOf("spread-logs-50")).To(Equal(run.BatchSize))
 	})
 
-	It("end every fault before the line ends, so the queues can drain", func() {
+	It("end every fault before the line ends, so the queues can empty", func() {
 		for _, line := range sut.lines {
 			Expect(line.Fault.To).To(BeNumerically("<=", line.Duration), line.Name)
 		}
@@ -101,7 +101,7 @@ func (s linesSUT) signals(keep func(run.Line) bool) []batch.Signal {
 func (s linesSUT) KeysPerCallOf(name string) int {
 	picked, err := run.Pick(s.lines, []string{name})
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
-	return picked[0].KeysPerCall()
+	return picked[0].KeysPerCall
 }
 
 func (s linesSUT) FaultKinds() []run.FaultKind {
