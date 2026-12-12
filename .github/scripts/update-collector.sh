@@ -10,7 +10,8 @@
 #          .github/scripts/update-collector.sh 0.167.0 1.73.0
 #                                                 move to another release:
 #                                                 collector.env, the
-#                                                 manifest, ocb-check.yaml
+#                                                 manifest, ocb-check.yaml,
+#                                                 load/otelcol.yaml
 #                                                 and every go.mod
 set -euo pipefail
 root=$(git rev-parse --show-toplevel)
@@ -29,8 +30,16 @@ if [ $# -eq 2 ]; then
   sed -i.bak -E -e "s#(go\.opentelemetry\.io/collector/[^ ]+) v0\.[0-9]+\.[0-9]+#\1 v$COLLECTOR_VERSION#" \
     -e "s#(go\.opentelemetry\.io/collector/[^ ]+) v1\.[0-9]+\.[0-9]+#\1 v$COLLECTOR_STABLE_VERSION#" distro/ocb-check.yaml
   rm distro/ocb-check.yaml.bak
+  # The load test's Collector names contrib's file storage too, released
+  # with the same number as the Collector's unstable modules.
+  sed -i.bak -E -e "s#(go\.opentelemetry\.io/collector/[^ ]+) v0\.[0-9]+\.[0-9]+#\1 v$COLLECTOR_VERSION#" \
+    -e "s#(go\.opentelemetry\.io/collector/[^ ]+) v1\.[0-9]+\.[0-9]+#\1 v$COLLECTOR_STABLE_VERSION#" \
+    -e "s#(github\.com/open-telemetry/opentelemetry-collector-contrib/[^ ]+) v0\.[0-9]+\.[0-9]+#\1 v$COLLECTOR_VERSION#" load/otelcol.yaml
+  rm load/otelcol.yaml.bak
   while IFS= read -r mod; do
     dir=$(dirname "$mod")
+    # The load test's modules are outside go.work (Makefile, load-build).
+    case $dir in load | load/*) export GOWORK=off ;; *) unset GOWORK ;; esac
     (cd "$dir" &&
       go mod edit -go="$COLLECTOR_GO" &&
       for dep in $(go list -m -f '{{if not .Main}}{{.Path}}{{end}}' all | grep '^go.opentelemetry.io/collector' || true); do

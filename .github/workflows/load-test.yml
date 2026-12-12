@@ -1,0 +1,141 @@
+# The load test (load/README.md, docs/decisions/load-test.md).
+#
+# - Every pull request only builds the load test (the Collector it measures,
+#   k6 with load/k6otlp, the runner) and runs its own tests, with one tiny
+#   line through the real Collector and k6, so a change that breaks the load
+#   test shows before the merge (Peter, 2026-12-12, Q5).
+# - Every push to main runs every line on the new main, with no comparison
+#   (Peter, 2026-12-12).
+# - By hand (Actions tab, "load test", Run workflow) it runs every line, or
+#   the lines named, optionally side by side with a full commit id.
+#
+# The machine is GitHub's for now (Q1). Setting the repository variable
+# LOAD_RUNNER, as JSON, to a self-hosted runner's labels, for example
+# ["self-hosted", "linux", "arm64", "hotline-load"], moves the measuring job
+# there with no code change (Q1b). The repository is public, so the job that
+# may run there never runs for a pull request: only after a push to main or
+# when someone who can write to the repository starts it.
+#
+# Grafana: with no secrets set, nothing is sent and the run is unchanged.
+name: load test
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      compare_with:
+        description: 'Full commit id (40 characters) to measure in turn, side by side. Empty: measure the picked branch alone.'
+        required: false
+        default: ''
+        type: string
+      lines:
+        description: 'Lines to run, comma separated (see load/out/load -list). Empty: every line.'
+        required: false
+        default: ''
+        type: string
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.27.4'
+          check-latest: false
+          cache-dependency-path: '**/go.sum'
+      - name: build the load test
+        run: make load-build
+      - name: test the load test
+        run: make load-test
+
+  load:
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: ${{ fromJSON(vars.LOAD_RUNNER || '"ubuntu-24.04"') }}
+    timeout-minutes: 120
+    steps:
+      # A run can wait in a queue, and a branch name would be read only when
+      # the job starts, after the branch may have moved. So only a commit id
+      # is taken, fixed when the run is started, as in Hotline.
+      - name: check the commit to compare with
+        if: ${{ inputs.compare_with != '' }}
+        env:
+          COMPARE_WITH: ${{ inputs.compare_with }}
+        run: |
+          if ! [[ "$COMPARE_WITH" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "compare_with must be a full commit id (40 characters), not a branch or tag name: got '$COMPARE_WITH'."
+            echo "Find the id with: git rev-parse origin/main"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.27.4'
+          check-latest: false
+          cache-dependency-path: '**/go.sum'
+      - name: build the load test
+        run: make load-build
+
+      # The other build is checked out next to this one and built from its
+      # own source, with this checkout's load/otelcol.yaml, so a commit from
+      # before the load test can be compared too. Then the two take turns, a
+      # repeat of each.
+      - name: check out and build the commit to compare with
+        if: ${{ inputs.compare_with != '' }}
+        env:
+          COMPARE_WITH: ${{ inputs.compare_with }}
+        run: |
+          git fetch --no-tags --depth 1 origin "$COMPARE_WITH"
+          git worktree add base "$COMPARE_WITH"
+          if [ "$(git rev-parse HEAD^{tree})" = "$(git -C base rev-parse HEAD^{tree})" ]; then
+            echo "both sides are the same code (commits ${GITHUB_SHA} and ${COMPARE_WITH}); nothing to compare."
+            exit 1
+          fi
+          mkdir -p base/load/out
+          cp load/otelcol.yaml base/load/otelcol.yaml
+          (cd base/load && GOWORK=off "$(go env GOPATH)/bin/builder" --config otelcol.yaml)
+
+      - name: run the load test
+        env:
+          COMPARE_WITH: ${{ inputs.compare_with }}
+          LINES: ${{ inputs.lines }}
+          K6_PROMETHEUS_RW_SERVER_URL: ${{ secrets.K6_PROMETHEUS_RW_SERVER_URL }}
+          K6_PROMETHEUS_RW_USERNAME: ${{ secrets.K6_PROMETHEUS_RW_USERNAME }}
+          K6_PROMETHEUS_RW_PASSWORD: ${{ secrets.K6_PROMETHEUS_RW_PASSWORD }}
+          K6_PROMETHEUS_RW_TREND_STATS: "p(50),p(95),p(99),max"
+          GRAFANA_OTLP_ENDPOINT: ${{ vars.GRAFANA_OTLP_ENDPOINT }}
+          GRAFANA_OTLP_USERNAME: ${{ secrets.GRAFANA_OTLP_USERNAME }}
+          GRAFANA_OTLP_PASSWORD: ${{ secrets.GRAFANA_OTLP_PASSWORD }}
+        run: |
+          if [ -n "$COMPARE_WITH" ]; then
+            make load-compare BASE_COLLECTOR="$GITHUB_WORKSPACE/base/load/out/otelcol/otelcol-load" BASE_COMMIT="$COMPARE_WITH" LINES="$LINES"
+          else
+            make load LINES="$LINES"
+          fi
+
+      - name: note the computer
+        if: always()
+        run: |
+          mkdir -p load/results
+          {
+            echo "commit: ${GITHUB_SHA}"
+            echo "run: ${GITHUB_RUN_ID} attempt ${GITHUB_RUN_ATTEMPT}"
+            echo "processor cores: $(nproc)"
+            echo "processor: $(lscpu | grep -m1 'Model name' | sed 's/.*: *//')"
+            echo "machine: $(uname -m)"
+            echo "go: $(go version)"
+          } > load/results/computer.txt
+
+      - name: keep the results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: load-results-${{ github.run_number }}
+          path: load/results
+          if-no-files-found: error
+          retention-days: 90

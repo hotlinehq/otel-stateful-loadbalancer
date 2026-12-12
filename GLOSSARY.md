@@ -145,3 +145,21 @@ _Avoid_: desired, target, members
 **Fresh read**:
 A read from the store itself, never from a cache. The proposer makes one after it gets a start token and before it opens that receiver.
 _Avoid_: sync, refresh
+
+## Load test
+
+**Line**:
+One named measurement of the load test, such as `steady-logs-200` or `outage-stop`: a signal, a rate, a length and at most one fault.
+_Avoid_: scenario, case, test
+
+**Repeat**:
+One run of a line. Each line runs three times, and every repeat is reported on its own, never averaged.
+_Avoid_: iteration, sample
+
+**Fake receiver**:
+A small receiver the load test starts: the real ring guard in front of a handler that only counts the records it gets.
+_Avoid_: mock, stub
+
+**Answer time**:
+How long a client waits from sending a call until the whole answer is in: k6's `http_req_duration`.
+_Avoid_: latency, delay, lag

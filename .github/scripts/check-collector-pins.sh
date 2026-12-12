@@ -28,13 +28,16 @@ while IFS= read -r mod; do
     esac
   done < <(awk '$1 ~ /^go\.opentelemetry\.io\/collector/ { print $1, $2 } $1 == "require" && $2 ~ /^go\.opentelemetry\.io\/collector/ { print $2, $3 }' "$mod")
 done < <(git ls-files '*go.mod')
-# The outside build check names Collector modules too, as a user would.
-while read -r path version; do
-  case $version in
-    "v$COLLECTOR_VERSION" | "v$COLLECTOR_STABLE_VERSION") ;;
-    *) echo "distro/ocb-check.yaml: $path $version, want v$COLLECTOR_VERSION or v$COLLECTOR_STABLE_VERSION"; status=1 ;;
-  esac
-done < <(awk '$2 == "gomod:" && $3 ~ /^go\.opentelemetry\.io\/collector/ { print $3, $4 }' distro/ocb-check.yaml)
+# The outside build check and the load test's Collector name Collector
+# modules too, as a user would.
+for list in distro/ocb-check.yaml load/otelcol.yaml; do
+  while read -r path version; do
+    case $version in
+      "v$COLLECTOR_VERSION" | "v$COLLECTOR_STABLE_VERSION") ;;
+      *) echo "$list: $path $version, want v$COLLECTOR_VERSION or v$COLLECTOR_STABLE_VERSION"; status=1 ;;
+    esac
+  done < <(awk '$2 == "gomod:" && $3 ~ /^go\.opentelemetry\.io\/collector/ { print $3, $4 }' "$list")
+done
 work=$(awk '$1 == "go" { print $2; exit }' go.work)
 if [ "$work" != "$COLLECTOR_GO" ]; then
   echo "go.work: go $work, want go $COLLECTOR_GO"
