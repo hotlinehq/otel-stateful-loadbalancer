@@ -1,6 +1,7 @@
 # The Collector the load test measures: the OTLP receiver, file_storage (the
-# disk the shard queues live on) and this repository's exporter, from this
-# checkout. Built with the Collector builder by `make load-collector`. The
+# disk the shard queues live on), pprof (Go's profile pages, switched on only
+# in the extra run that takes profiles) and this repository's exporter, from
+# this checkout. Built with the Collector builder by `make load-collector`. The
 # versions are the pinned Collector release; .github/scripts/update-collector.sh
 # changes them.
 dist:
@@ -13,6 +14,7 @@ receivers:
   - gomod: go.opentelemetry.io/collector/receiver/otlpreceiver v0.166.0
 extensions:
   - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/extension/storage/filestorage v0.166.0
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/extension/pprofextension v0.166.0
 exporters:
   - gomod: github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter v0.0.0
     path: ../exporter/statefulloadbalancingexporter

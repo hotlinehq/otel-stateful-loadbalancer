@@ -29,6 +29,10 @@ type Setup struct {
 	IngestPort int
 	// TelemetryURL is where the runner takes the Collector's own numbers.
 	TelemetryURL string
+	// ProfilePort is where the Collector serves Go's profile pages, only in
+	// the extra run that takes profiles; 0 in a measured repeat, so
+	// profiling never slows the numbers.
+	ProfilePort int
 	// Commit is the commit measured.
 	Commit  string
 	Grafana Grafana
@@ -49,8 +53,14 @@ func CollectorConfig(line Line, setup Setup) []byte {
 		receivers = map[string]any{"file": map[string]any{"path": setup.ReceiversFile(), "interval": "1s"}}
 	}
 	pipeline := map[string]any{"receivers": []string{"otlp"}, "exporters": []string{"stateful_loadbalancing"}}
+	extensions := map[string]any{"file_storage": map[string]any{"directory": filepath.Join(setup.Work, "queue")}}
+	extensionNames := []string{"file_storage"}
+	if setup.ProfilePort > 0 {
+		extensions["pprof"] = map[string]any{"endpoint": "127.0.0.1:" + strconv.Itoa(setup.ProfilePort)}
+		extensionNames = append(extensionNames, "pprof")
+	}
 	config := map[string]any{
-		"extensions": map[string]any{"file_storage": map[string]any{"directory": filepath.Join(setup.Work, "queue")}},
+		"extensions": extensions,
 		"receivers": map[string]any{"otlp": map[string]any{"protocols": map[string]any{
 			"http": map[string]any{"endpoint": "127.0.0.1:" + strconv.Itoa(setup.IngestPort)},
 		}}},
@@ -62,7 +72,7 @@ func CollectorConfig(line Line, setup Setup) []byte {
 			"queue":       queue,
 		}},
 		"service": map[string]any{
-			"extensions": []string{"file_storage"},
+			"extensions": extensionNames,
 			"telemetry":  telemetry(line, setup),
 			"pipelines":  map[string]any{"logs": pipeline, "traces": pipeline, "metrics": pipeline},
 		},

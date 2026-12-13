@@ -91,13 +91,31 @@ func Run(ctx context.Context, o Options) (string, []string, error) {
 		for repeat := 1; repeat <= line.repeats(); repeat++ {
 			for _, build := range builds {
 				o.say("%s, %s, repeat %d of %d\n", line.Name, build.Label, repeat, line.repeats())
-				result, err := measure(ctx, o, line, build, repeat, filepath.Join(folder, line.Name, fmt.Sprintf("%s-%d", build.Label, repeat)))
+				result, err := measure(ctx, o, line, build, repeat, filepath.Join(folder, line.Name, fmt.Sprintf("%s-%d", build.Label, repeat)), 0)
 				if err != nil {
 					return folder, problems, fmt.Errorf("%s, %s, repeat %d: %w", line.Name, build.Label, repeat, err)
 				}
 				results = append(results, result)
 				problems = append(problems, result.Problems()...)
 			}
+		}
+		if line.Direct {
+			continue // no Collector, nothing to profile
+		}
+		// One more run of each build takes profiles (Peter, 2026-12-13, Q1).
+		// Taking a profile slows the Collector, so its numbers stay out of
+		// every table; a promise it breaks still counts.
+		for _, build := range builds {
+			o.say("%s, %s, profile run\n", line.Name, build.Label)
+			result, err := profileRun(ctx, o, line, build, filepath.Join(folder, line.Name, build.Label+"-profile"))
+			if err != nil {
+				// The measured repeats are done; a profile run that fails,
+				// such as with an older build that has no profile pages,
+				// must not cost their tables.
+				o.say("warning: %s, %s, profile run: %v\n", line.Name, build.Label, err)
+				continue
+			}
+			problems = append(problems, result.Problems()...)
 		}
 	}
 	return folder, problems, writeTables(folder, o, results, problems)
@@ -140,8 +158,34 @@ func writeTables(folder string, o Options, results []Result, problems []string) 
 	return nil
 }
 
+// profileRun runs line once more against build with the Collector's
+// profile pages on, saves its profiles in folder, and sends them to
+// Pyroscope when it is set. A failed upload is only a warning: the files
+// are in the results anyway.
+func profileRun(ctx context.Context, o Options, line Line, build Build, folder string) (Result, error) {
+	port, err := freePort()
+	if err != nil {
+		return Result{}, err
+	}
+	began := time.Now()
+	result, err := measure(ctx, o, line, build, 0, folder, port)
+	if err != nil {
+		return Result{}, err
+	}
+	if pyroscope := PyroscopeFromEnv(o.Env); pyroscope != nil {
+		for _, name := range []string{"cpu.pprof", "allocs.pprof"} {
+			if err := pyroscope.Upload(filepath.Join(folder, name), PyroscopeName(line, build.Commit), began, time.Now()); err != nil {
+				o.say("warning: sending %s to Pyroscope failed: %v\n", name, err)
+			}
+		}
+	}
+	return result, nil
+}
+
 // measure runs one repeat of line against build, and saves it in folder.
-func measure(ctx context.Context, o Options, line Line, build Build, repeat int, folder string) (Result, error) {
+// profilePort, when not 0, is where the Collector serves its profile
+// pages: the run then saves its profiles in folder, and is the profile run.
+func measure(ctx context.Context, o Options, line Line, build Build, repeat int, folder string, profilePort int) (Result, error) {
 	if err := os.MkdirAll(folder, 0o750); err != nil {
 		return Result{}, err
 	}
@@ -170,7 +214,7 @@ func measure(ctx context.Context, o Options, line Line, build Build, repeat int,
 			return Result{}, err
 		}
 		defer sink.Close()
-		collector, target, err = startCollector(ctx, o, line, build, receivers, sink, work, folder)
+		collector, target, err = startCollector(ctx, o, line, build, receivers, sink, work, folder, profilePort)
 		if err != nil {
 			return Result{}, err
 		}
@@ -186,6 +230,14 @@ func measure(ctx context.Context, o Options, line Line, build Build, repeat int,
 	start := time.Now()
 	sampler := startSampling(sink, filepath.Join(work, "queue"), start)
 	faults := startFault(line, receivers, work, start)
+	finishProfiles := func() error { return nil }
+	if profilePort > 0 {
+		// Cancelled on any early return, so a failed k6 never waits out
+		// the processor profile.
+		profileCtx, cancelProfiles := context.WithCancel(ctx)
+		defer cancelProfiles()
+		finishProfiles = startProfiles(profileCtx, line.Duration, fmt.Sprintf("127.0.0.1:%d", profilePort), folder)
+	}
 	acceptedFile := filepath.Join(work, "accepted")
 	k6Err := runK6(ctx, o, line, build, target, acceptedFile, folder)
 	faultErr := <-faults
@@ -196,6 +248,10 @@ func measure(ctx context.Context, o Options, line Line, build Build, repeat int,
 	if faultErr != nil {
 		sampler.stop()
 		return Result{}, faultErr
+	}
+	if err := finishProfiles(); err != nil {
+		sampler.stop()
+		return Result{}, err
 	}
 	accepted, err := batch.ReadRecordSet(acceptedFile)
 	if err != nil {
@@ -217,7 +273,7 @@ func measure(ctx context.Context, o Options, line Line, build Build, repeat int,
 	if err != nil {
 		return Result{}, err
 	}
-	result := Result{Line: line.Name, Build: build.Label, Repeat: repeat, Records: accepted.Count(), Summary: summary}
+	result := Result{Line: line.Name, Build: build.Label, Repeat: repeat, ProfileRun: profilePort > 0, Records: accepted.Count(), Summary: summary}
 	if sink != nil {
 		result.SetCost(before, after)
 	}
@@ -245,8 +301,9 @@ func readSummaryFile(file string) (Summary, error) {
 
 // startCollector writes the Collector's config, starts it, and waits until
 // its proposer has opened every receiver of the first ring. It gives the
-// address k6 sends to.
-func startCollector(ctx context.Context, o Options, line Line, build Build, receivers *fakes.Receivers, sink *Sink, work, folder string) (*process, string, error) {
+// address k6 sends to. profilePort, when not 0, is where the Collector
+// serves Go's profile pages.
+func startCollector(ctx context.Context, o Options, line Line, build Build, receivers *fakes.Receivers, sink *Sink, work, folder string, profilePort int) (*process, string, error) {
 	port, err := freePort()
 	if err != nil {
 		return nil, "", err
@@ -256,6 +313,7 @@ func startCollector(ctx context.Context, o Options, line Line, build Build, rece
 		Work:         work,
 		IngestPort:   port,
 		TelemetryURL: sink.URL(),
+		ProfilePort:  profilePort,
 		Commit:       build.Commit,
 		Grafana:      Grafana{Endpoint: o.Env["GRAFANA_OTLP_ENDPOINT"], Username: o.Env["GRAFANA_OTLP_USERNAME"], Password: o.Env["GRAFANA_OTLP_PASSWORD"]},
 	}

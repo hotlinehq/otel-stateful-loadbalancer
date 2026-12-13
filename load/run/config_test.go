@@ -60,6 +60,19 @@ var _ = Describe("The Collector's config for a line", func() {
 		Expect(attributes).To(HaveKeyWithValue("load.rate", "100"))
 	})
 
+	It("serves no profile pages in a measured repeat, so profiling never slows its numbers", func() {
+		config := sut.For(sut.Steady())
+		Expect(config.Path("extensions")).NotTo(HaveKey("pprof"))
+		Expect(config.Path("service", "extensions")).To(ConsistOf("file_storage"))
+	})
+
+	It("serves Go's profile pages on this computer only in the extra run that takes profiles", func() {
+		sut.WithProfilePages()
+		config := sut.For(sut.Steady())
+		Expect(config.Path("extensions", "pprof", "endpoint")).To(Equal("127.0.0.1:7"))
+		Expect(config.Path("service", "extensions")).To(ConsistOf("file_storage", "pprof"))
+	})
+
 	It("sends nothing to Grafana when its address is not set", func() {
 		Expect(sut.For(sut.Steady()).Readers()).To(HaveLen(1))
 	})
@@ -89,6 +102,8 @@ func forConfig() configSUT {
 func (s *configSUT) WithGrafana() {
 	s.setup.Grafana = run.Grafana{Endpoint: "https://otlp.example/otlp", Username: "123", Password: "secret"}
 }
+
+func (s *configSUT) WithProfilePages() { s.setup.ProfilePort = 7 }
 
 func (s configSUT) Steady() run.Line     { return pick("steady-logs-100") }
 func (s configSUT) FullQueue() run.Line  { return pick("full-queue") }

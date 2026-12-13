@@ -163,3 +163,7 @@ _Avoid_: mock, stub
 **Answer time**:
 How long a client waits from sending a call until the whole answer is in: k6's `http_req_duration`.
 _Avoid_: latency, delay, lag
+
+**Profile run**:
+One more run of a line after its repeats, with Go's profile pages switched on, that saves where the sender spends processor time and hands out memory. Its numbers are left out of every table, since taking a profile slows the sender.
+_Avoid_: profiling repeat, extra repeat
