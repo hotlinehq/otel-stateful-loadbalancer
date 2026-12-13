@@ -88,7 +88,7 @@ type RoleTimes struct {
 
 // ErrRoleTimes refuses role times where the holder could not renew the
 // role before its key ends.
-var ErrRoleTimes = errors.New("the proposer role needs a retry period above 0 and shorter than its duration")
+var ErrRoleTimes = errors.New("the proposer role needs a duration of at least 1 millisecond and a retry period above 0 and shorter than it")
 
 // readEvery is how often a watch reads the state even with no change told:
 // Redis drops channel messages while a connection is down, and a failed
@@ -269,7 +269,9 @@ func equal(a, b store.State) bool {
 // returns ends when the role is lost: another process holds it, or a
 // renewal failed. Ending ctx gives the role up at once.
 func (s *Store) BecomeProposer(ctx context.Context) (context.Context, error) {
-	if s.times.RetryPeriod <= 0 || s.times.RetryPeriod >= s.times.Duration {
+	// Redis keeps a key's time in whole milliseconds: a shorter role would
+	// be renewed with 0, which ends the key at once.
+	if s.times.RetryPeriod <= 0 || s.times.RetryPeriod >= s.times.Duration || s.times.Duration < time.Millisecond {
 		return nil, fmt.Errorf("%w: retry period %s, duration %s", ErrRoleTimes, s.times.RetryPeriod, s.times.Duration)
 	}
 	token := rand.Text()

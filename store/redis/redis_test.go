@@ -169,9 +169,18 @@ var _ = Describe("The Redis store", func() {
 			Expect(sut.TryBecomeProposerWith(redis.RoleTimes{Duration: time.Second, RetryPeriod: time.Second - time.Millisecond})).To(Succeed())
 		})
 
+		It("takes the role of 1 millisecond, the shortest Redis can keep", func() {
+			Expect(sut.TryBecomeProposerWith(redis.RoleTimes{Duration: time.Millisecond, RetryPeriod: time.Microsecond})).To(Succeed())
+		})
+
 		It("refuses to bid with a retry period of 0, or one as long as the role, as the role would end before a renewal", func() {
 			Expect(sut.TryBecomeProposerWith(redis.RoleTimes{Duration: time.Second})).To(MatchError(redis.ErrRoleTimes))
 			Expect(sut.TryBecomeProposerWith(redis.RoleTimes{Duration: time.Second, RetryPeriod: time.Second})).To(MatchError(redis.ErrRoleTimes))
+			Expect(sut.RoleIsFree()).To(BeTrue())
+		})
+
+		It("refuses to bid with a role under 1 millisecond, as Redis keeps a key's time in whole milliseconds", func() {
+			Expect(sut.TryBecomeProposerWith(redis.RoleTimes{Duration: 900 * time.Microsecond, RetryPeriod: 100 * time.Microsecond})).To(MatchError(redis.ErrRoleTimes))
 			Expect(sut.RoleIsFree()).To(BeTrue())
 		})
 
@@ -253,7 +262,7 @@ func (s *redisSUT) RefuseConfigCommand() { s.disk.Store(diskConfigRefused) }
 func (s *redisSUT) Process() *redis.Store {
 	client := goredis.NewClient(&goredis.Options{Addr: s.server.Addr()})
 	DeferCleanup(func() { _ = client.Close() })
-	process := redis.New(client, "latency", roleTimes)
+	process := redis.New(client, "latency", roleTimes())
 	s.clients[process] = client
 	return process
 }
@@ -261,7 +270,9 @@ func (s *redisSUT) Process() *redis.Store {
 // roleTimes are short, so a test of a lost role waits a few renewals of
 // 50 milliseconds, not of 2 seconds. The role's key ends only when the
 // test moves Redis's clock (LetTheRoleExpire).
-var roleTimes = redis.RoleTimes{Duration: time.Second, RetryPeriod: 50 * time.Millisecond}
+func roleTimes() redis.RoleTimes {
+	return redis.RoleTimes{Duration: time.Second, RetryPeriod: 50 * time.Millisecond}
+}
 
 // TryBecomeProposerWith bids for the role with times, and gives the role
 // up at the end of the test.
@@ -284,7 +295,7 @@ func (s *redisSUT) Kill(process *redis.Store) {
 func (s *redisSUT) UnreachableProcess() *redis.Store {
 	client := goredis.NewClient(&goredis.Options{Addr: "127.0.0.1:1", MaxRetries: -1})
 	DeferCleanup(func() { _ = client.Close() })
-	return redis.New(client, "latency", roleTimes)
+	return redis.New(client, "latency", roleTimes())
 }
 
 // StartAtRing writes rings one by one up to version with receivers, as

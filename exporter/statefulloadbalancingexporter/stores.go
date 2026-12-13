@@ -14,7 +14,6 @@ import (
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store/kube"
-	redisstore "github.com/hotlinehq/otel-stateful-loadbalancer/store/redis"
 	goredis "github.com/redis/go-redis/v9"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/extension/xextension/storage"
@@ -24,10 +23,14 @@ import (
 )
 
 // The proposer role's default times, in both stores: the Kubernetes
-// defaults for a Lease. A lost role only slows a ring change.
-var (
-	defaultLeaseTimes = kube.LeaseTimes{Duration: 15 * time.Second, RenewDeadline: 10 * time.Second, RetryPeriod: 2 * time.Second}
-	defaultRoleTimes  = redisstore.RoleTimes{Duration: 15 * time.Second, RetryPeriod: 2 * time.Second}
+// defaults for a Lease. The role lasts roleDuration without a renewal; a
+// Kubernetes holder keeps trying to renew for roleRenewDeadline; every
+// process tries every roleRetryPeriod. A lost role only slows a ring
+// change.
+const (
+	roleDuration      = 15 * time.Second
+	roleRenewDeadline = 10 * time.Second
+	roleRetryPeriod   = 2 * time.Second
 )
 
 // ErrStoreName refuses an exporter whose name cannot name a ConfigMap and
@@ -148,7 +151,9 @@ func kubernetesStore(client kubernetes.Interface, id component.ID, namespace str
 	// A host name that cannot be read leaves the name empty, and the Lease
 	// refuses a bid without one: this sender then never proposes.
 	identity, _ := os.Hostname()
-	return kube.New(client, namespace, name, identity, defaultLeaseTimes), nil
+	return kube.New(client, namespace, name, identity, kube.LeaseTimes{
+		Duration: roleDuration, RenewDeadline: roleRenewDeadline, RetryPeriod: roleRetryPeriod,
+	}), nil
 }
 
 // redisClient connects to the Redis server the config names. It dials on
