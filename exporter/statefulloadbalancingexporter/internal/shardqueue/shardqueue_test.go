@@ -227,6 +227,48 @@ var _ = Describe("The shard queues on disk", func() {
 			Expect(sut.Queued(4)).To(BeEmpty())
 		})
 
+		Context("after a refile stopped and the count changed again", func() {
+			// "e" is shard 0 of 4, and shard 4 of both 8 and 16. Three items
+			// of one key wait in shard 0; a refile to 8 moves the first to
+			// shard 4 and stops.
+			BeforeEach(func() {
+				sut.Add("e1", "e2", "e3")
+				// The mark, then the first item's move.
+				sut.CrashAfterWrites(2)
+				Expect(sut.TryRefile(8)).To(MatchError(errBrokenDisk))
+				sut.RepairDisk()
+				sut.Restart()
+			})
+
+			It("finishes the stopped refile by its own count first, so a key's older parts stay ahead of its newer ones", func() {
+				sut.Refile(16)
+				Expect(sut.Queued(4)).To(Equal([]string{"e1", "e2", "e3"}))
+			})
+
+			It("keeps a key's order when it stops again while finishing", func() {
+				// The second item's move, then a crash.
+				sut.CrashAfterWrites(1)
+				Expect(sut.TryRefile(16)).To(MatchError(errBrokenDisk))
+				sut.RepairDisk()
+				sut.Restart()
+				sut.Refile(16)
+				Expect(sut.Queued(4)).To(Equal([]string{"e1", "e2", "e3"}))
+			})
+
+			It("keeps a key's order when the count goes back to the one it was filed by", func() {
+				sut.Refile(4)
+				Expect(sut.Queued(0)).To(Equal([]string{"e1", "e2", "e3"}))
+			})
+
+			It("counts the parts it drops while finishing and while refiling again", func() {
+				// e1 was refiled to 8 already; e2 was still to refile.
+				sut.WriteByHand("signal/4/0", "x")
+				sut.WriteByHand("signal/0/1", "x")
+				Expect(sut.Refile(16)).To(Equal(2))
+				Expect(sut.Queued(4)).To(Equal([]string{"e3"}))
+			})
+		})
+
 		It("drops an item that cannot be read or split, and counts it", func() {
 			sut.Add("a1", "a2", "b1")
 			sut.WriteByHand("signal/0/0", "x")

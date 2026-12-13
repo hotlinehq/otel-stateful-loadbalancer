@@ -221,12 +221,25 @@ func (q *Queues) Remove(ctx context.Context, shard int) error {
 // count it files by and where each queue's items to refile end. Each item
 // then moves in one batch, so a crash leaves every item once, and Refile
 // run again by the same count goes on from where it stopped. Run by
-// another count, it refiles every item, whichever count it is filed by,
-// as the parts are split again from their records. An item that cannot be
-// read or split is dropped; dropped counts them.
+// another count, it first finishes the stopped refile by that refile's own
+// count, then refiles by the new one: a refile walks the queues by shard,
+// not by age, so only queues that hold each key in one queue, in order,
+// keep every key's older parts ahead of its newer ones. An item that
+// cannot be read or split is dropped; dropped counts them.
 func (q *Queues) Refile(ctx context.Context, shards int, split Split) (dropped int, err error) {
 	q.lock.Lock()
 	defer q.lock.Unlock()
+	if stopped := q.refilingTo; stopped != 0 && stopped != shards {
+		if dropped, err = q.refile(ctx, stopped, split); err != nil {
+			return dropped, err
+		}
+	}
+	more, err := q.refile(ctx, shards, split)
+	return dropped + more, err
+}
+
+// refile is Refile by one count, under the lock.
+func (q *Queues) refile(ctx context.Context, shards int, split Split) (dropped int, err error) {
 	q.grow(shards)
 	if q.refilingTo != shards {
 		mark := []*storage.Operation{

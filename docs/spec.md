@@ -61,7 +61,7 @@ Store (Kubernetes adapter: ConfigMap + Leases)
 
 **Sender**
 1. Receives OTLP, splits it by the shard of each routing key, saves every part to its shard's disk queue, then answers 200. A shard's queue full: answers 503 and the client keeps the data.
-2. Each shard's queue is sent oldest first to the shard's owner in the ring in use (exporter decision 32).
+2. Each shard's queue is sent oldest first to the shard's owner in the ring in use. A change of shard count refiles the queues first, keeping each key's older parts ahead of its newer ones (exporter decision 32).
 3. Sends each part with the version of the ring that picked its owner. Ring and header are bound per request, never mixed.
 4. 200: done. Anything else: keep and retry, forever. A retry goes to the owner in the ring current at that moment.
 
