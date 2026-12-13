@@ -60,7 +60,8 @@ func load() int {
 		builds = []run.Build{{Label: run.Base, Collector: *base, Commit: *baseCommit}, builds[0]}
 	}
 	env := map[string]string{}
-	for _, name := range []string{"GRAFANA_OTLP_ENDPOINT", "GRAFANA_OTLP_USERNAME", "GRAFANA_OTLP_PASSWORD", "K6_PROMETHEUS_RW_SERVER_URL"} {
+	for _, name := range []string{"GRAFANA_OTLP_ENDPOINT", "GRAFANA_OTLP_USERNAME", "GRAFANA_OTLP_PASSWORD", "K6_PROMETHEUS_RW_SERVER_URL",
+		"GRAFANA_PYROSCOPE_URL", "GRAFANA_PYROSCOPE_USERNAME", "GRAFANA_PYROSCOPE_PASSWORD"} {
 		env[name] = os.Getenv(name)
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

@@ -99,6 +99,20 @@ func Run(ctx context.Context, o Options) (string, []string, error) {
 				problems = append(problems, result.Problems()...)
 			}
 		}
+		if line.Direct {
+			continue // no Collector, nothing to profile
+		}
+		// One more run of each build takes profiles (Peter, 2026-12-13, Q1).
+		// Taking a profile slows the Collector, so its numbers stay out of
+		// every table; a promise it breaks still counts.
+		for _, build := range builds {
+			o.say("%s, %s, profile run\n", line.Name, build.Label)
+			result, err := measure(ctx, o, line, build, 0, filepath.Join(folder, line.Name, build.Label+"-profile"))
+			if err != nil {
+				return folder, problems, fmt.Errorf("%s, %s, profile run: %w", line.Name, build.Label, err)
+			}
+			problems = append(problems, result.Problems()...)
+		}
 	}
 	return folder, problems, writeTables(folder, o, results, problems)
 }
@@ -141,6 +155,7 @@ func writeTables(folder string, o Options, results []Result, problems []string) 
 }
 
 // measure runs one repeat of line against build, and saves it in folder.
+// Repeat 0 is the extra run that takes the Collector's profiles.
 func measure(ctx context.Context, o Options, line Line, build Build, repeat int, folder string) (Result, error) {
 	if err := os.MkdirAll(folder, 0o750); err != nil {
 		return Result{}, err
@@ -164,13 +179,19 @@ func measure(ctx context.Context, o Options, line Line, build Build, repeat int,
 	target := receivers.Addresses()[0]
 	var collector *process
 	var sink *Sink
+	profilePort := 0
 	if !line.Direct {
 		sink, err = StartSink()
 		if err != nil {
 			return Result{}, err
 		}
 		defer sink.Close()
-		collector, target, err = startCollector(ctx, o, line, build, receivers, sink, work, folder)
+		if repeat == 0 {
+			if profilePort, err = freePort(); err != nil {
+				return Result{}, err
+			}
+		}
+		collector, target, err = startCollector(ctx, o, line, build, receivers, sink, work, folder, profilePort)
 		if err != nil {
 			return Result{}, err
 		}
@@ -186,9 +207,17 @@ func measure(ctx context.Context, o Options, line Line, build Build, repeat int,
 	start := time.Now()
 	sampler := startSampling(sink, filepath.Join(work, "queue"), start)
 	faults := startFault(line, receivers, work, start)
+	finishProfiles := func() error { return nil }
+	if profilePort > 0 {
+		finishProfiles = startProfiles(o, line, build, fmt.Sprintf("127.0.0.1:%d", profilePort), folder)
+	}
 	acceptedFile := filepath.Join(work, "accepted")
 	k6Err := runK6(ctx, o, line, build, target, acceptedFile, folder)
 	faultErr := <-faults
+	if err := finishProfiles(); err != nil {
+		sampler.stop()
+		return Result{}, err
+	}
 	if k6Err != nil {
 		sampler.stop()
 		return Result{}, k6Err
@@ -245,8 +274,9 @@ func readSummaryFile(file string) (Summary, error) {
 
 // startCollector writes the Collector's config, starts it, and waits until
 // its proposer has opened every receiver of the first ring. It gives the
-// address k6 sends to.
-func startCollector(ctx context.Context, o Options, line Line, build Build, receivers *fakes.Receivers, sink *Sink, work, folder string) (*process, string, error) {
+// address k6 sends to. profilePort, when not 0, is where the Collector
+// serves Go's profile pages.
+func startCollector(ctx context.Context, o Options, line Line, build Build, receivers *fakes.Receivers, sink *Sink, work, folder string, profilePort int) (*process, string, error) {
 	port, err := freePort()
 	if err != nil {
 		return nil, "", err
@@ -256,6 +286,7 @@ func startCollector(ctx context.Context, o Options, line Line, build Build, rece
 		Work:         work,
 		IngestPort:   port,
 		TelemetryURL: sink.URL(),
+		ProfilePort:  profilePort,
 		Commit:       build.Commit,
 		Grafana:      Grafana{Endpoint: o.Env["GRAFANA_OTLP_ENDPOINT"], Username: o.Env["GRAFANA_OTLP_USERNAME"], Password: o.Env["GRAFANA_OTLP_PASSWORD"]},
 	}

@@ -30,7 +30,7 @@ if [ $# -eq 2 ]; then
   sed -i.bak -E -e "s#(go\.opentelemetry\.io/collector/[^ ]+) v0\.[0-9]+\.[0-9]+#\1 v$COLLECTOR_VERSION#" \
     -e "s#(go\.opentelemetry\.io/collector/[^ ]+) v1\.[0-9]+\.[0-9]+#\1 v$COLLECTOR_STABLE_VERSION#" distro/ocb-check.yaml
   rm distro/ocb-check.yaml.bak
-  # The load test's Collector names contrib's file storage too, released
+  # The load test's Collector names contrib's file storage and pprof too, released
   # with the same number as the Collector's unstable modules.
   sed -i.bak -E -e "s#(go\.opentelemetry\.io/collector/[^ ]+) v0\.[0-9]+\.[0-9]+#\1 v$COLLECTOR_VERSION#" \
     -e "s#(go\.opentelemetry\.io/collector/[^ ]+) v1\.[0-9]+\.[0-9]+#\1 v$COLLECTOR_STABLE_VERSION#" \

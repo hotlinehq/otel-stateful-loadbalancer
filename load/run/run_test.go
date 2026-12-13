@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/load/batch"
@@ -24,12 +25,43 @@ var _ = Describe("A run through the real Collector and k6", Ordered, func() {
 	It("finishes a tiny line with nothing lost and every repeat kept", func() {
 		folder, problems := sut.RunTiny()
 		Expect(problems).To(BeEmpty())
-		Expect(sut.RepeatsIn(folder)).To(ConsistOf("checkout-1", "checkout-2", "checkout-3"))
+		Expect(sut.RepeatsIn(folder)).To(ConsistOf("checkout-1", "checkout-2", "checkout-3", "checkout-profile"))
 		Expect(sut.ResultOf(folder, "checkout-1")).To(ContainSubstring(`"lost": 0`))
 		Expect(sut.ResultOf(folder, "checkout-1")).To(MatchRegexp(`"records": [1-9][0-9]+`))
 		// The Collector's own numbers were read: the sink refuses a push
 		// whose shard ages lack their attributes, so this would stay 0.
 		Expect(sut.ResultOf(folder, "checkout-1")).To(MatchRegexp(`"peak_resident_mb": [1-9]`))
+	})
+
+	It("takes a processor and a memory profile in one extra run, kept out of the table", func() {
+		folder, problems := sut.RunTiny()
+		Expect(problems).To(BeEmpty())
+		Expect(sut.ProfilesIn(folder)).To(ConsistOf("cpu.pprof", "allocs.pprof"))
+		Expect(sut.TableOf(folder)).NotTo(ContainSubstring("profile"))
+		Expect(sut.RowsOf(folder)).To(Equal(3))
+	})
+
+	It("sends both profiles to Pyroscope under the line's name when its address is set", func() {
+		pyroscope := forPyroscope()
+		DeferCleanup(pyroscope.Close)
+		sut.SendingProfilesTo(pyroscope.URL())
+		sut.RunTiny()
+		received := pyroscope.Received()
+		Expect(received).To(HaveLen(2))
+		for _, profile := range received {
+			Expect(profile.name).To(Equal("stateful-loadbalancer-load{load_line=tiny,load_signal=logs,load_rate=5,service_version=test}"))
+			Expect(profile.profile).NotTo(BeEmpty())
+		}
+	})
+
+	It("only warns when Pyroscope refuses the profiles, as they are in the results anyway", func() {
+		pyroscope := forPyroscope()
+		DeferCleanup(pyroscope.Close)
+		pyroscope.Refusing()
+		sut.SendingProfilesTo(pyroscope.URL())
+		folder, _ := sut.RunTiny()
+		Expect(sut.ProfilesIn(folder)).To(ConsistOf("cpu.pprof", "allocs.pprof"))
+		Expect(sut.Log()).To(ContainSubstring("warning: sending cpu.pprof to Pyroscope failed"))
 	})
 
 	It("writes a second run to a new folder", func() {
@@ -48,6 +80,7 @@ type runSUT struct {
 	out           string
 	collector, k6 string
 	script        string
+	env           map[string]string
 	log           bytes.Buffer
 }
 
@@ -57,6 +90,7 @@ func forRun() runSUT {
 		collector: filepath.Join("..", "out", "otelcol", "otelcol-load"),
 		k6:        filepath.Join("..", "out", "k6"),
 		script:    filepath.Join("..", "k6", "load.js"),
+		env:       map[string]string{},
 	}
 	for _, built := range []string{s.collector, s.k6} {
 		if _, err := os.Stat(built); err != nil {
@@ -74,9 +108,15 @@ func (s *runSUT) options(collector string) run.Options {
 	return run.Options{
 		Builds: []run.Build{{Label: run.Checkout, Collector: collector, Commit: "test"}},
 		K6:     s.k6, Script: s.script, Out: s.out, Lines: []run.Line{tiny()},
-		Env: map[string]string{}, Log: &s.log,
+		Env: s.env, Log: &s.log,
 	}
 }
+
+func (s *runSUT) SendingProfilesTo(pyroscope string) {
+	s.env["GRAFANA_PYROSCOPE_URL"] = pyroscope
+}
+
+func (s *runSUT) Log() string { return s.log.String() }
 
 func (s *runSUT) RunTiny() (string, []string) {
 	folder, problems, err := run.Run(context.Background(), s.options(s.collector))
@@ -103,4 +143,29 @@ func (s *runSUT) ResultOf(folder, repeat string) string {
 	raw, err := os.ReadFile(filepath.Clean(filepath.Join(folder, "tiny", repeat, "result.json")))
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	return string(raw)
+}
+
+// ProfilesIn names the files of the extra run that takes profiles, other
+// than those every repeat has.
+func (s *runSUT) ProfilesIn(folder string) []string {
+	entries, err := os.ReadDir(filepath.Join(folder, "tiny", "checkout-profile"))
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	var names []string
+	for _, entry := range entries {
+		if filepath.Ext(entry.Name()) == ".pprof" {
+			names = append(names, entry.Name())
+		}
+	}
+	return names
+}
+
+func (s *runSUT) TableOf(folder string) string {
+	raw, err := os.ReadFile(filepath.Clean(filepath.Join(folder, "table.txt")))
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	return string(raw)
+}
+
+// RowsOf counts the table's rows of the tiny line.
+func (s *runSUT) RowsOf(folder string) int {
+	return strings.Count(s.TableOf(folder), "tiny")
 }
