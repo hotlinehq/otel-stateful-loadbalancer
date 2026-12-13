@@ -9,16 +9,25 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store/kube"
+	redisstore "github.com/hotlinehq/otel-stateful-loadbalancer/store/redis"
 	goredis "github.com/redis/go-redis/v9"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/extension/xextension/storage"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/clientcmd"
+)
+
+// The proposer role's default times, in both stores: the Kubernetes
+// defaults for a Lease. A lost role only slows a ring change.
+var (
+	defaultLeaseTimes = kube.LeaseTimes{Duration: 15 * time.Second, RenewDeadline: 10 * time.Second, RetryPeriod: 2 * time.Second}
+	defaultRoleTimes  = redisstore.RoleTimes{Duration: 15 * time.Second, RetryPeriod: 2 * time.Second}
 )
 
 // ErrStoreName refuses an exporter whose name cannot name a ConfigMap and
@@ -139,7 +148,7 @@ func kubernetesStore(client kubernetes.Interface, id component.ID, namespace str
 	// A host name that cannot be read leaves the name empty, and the Lease
 	// refuses a bid without one: this sender then never proposes.
 	identity, _ := os.Hostname()
-	return kube.New(client, namespace, name, identity), nil
+	return kube.New(client, namespace, name, identity, defaultLeaseTimes), nil
 }
 
 // redisClient connects to the Redis server the config names. It dials on

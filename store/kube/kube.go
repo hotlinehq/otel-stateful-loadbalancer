@@ -31,14 +31,17 @@ var ErrUnreadable = errors.New("the store's ConfigMap does not hold a state")
 // stateKey is the ConfigMap's one key: the state as JSON.
 const stateKey = "state"
 
-// How the proposer role is held: the Kubernetes defaults for a Lease. A
-// lost role only slows a ring change; the store's compare-and-swap, not
-// the Lease, keeps two proposers from both writing.
-const (
-	leaseDuration = 15 * time.Second
-	renewDeadline = 10 * time.Second
-	retryPeriod   = 2 * time.Second
-)
+// LeaseTimes are how the proposer role is held in the Lease: how long a
+// holder keeps it without renewing, how long the holder keeps trying to
+// renew before it gives up, and how often a process tries. client-go's
+// leader election refuses times that do not fit together. A lost role
+// only slows a ring change; the store's compare-and-swap, not the Lease,
+// keeps two proposers from both writing.
+type LeaseTimes struct {
+	Duration      time.Duration
+	RenewDeadline time.Duration
+	RetryPeriod   time.Duration
+}
 
 // readRetry is the pause before a failed read of a change is tried again.
 const readRetry = time.Second
@@ -51,11 +54,13 @@ type Store struct {
 	name      string
 	// identity names this process in the Lease: the sender's pod name.
 	identity string
+	times    LeaseTimes
 }
 
-// New gives the store named name in namespace, as the process identity.
-func New(client kubernetes.Interface, namespace, name, identity string) *Store {
-	return &Store{client: client, namespace: namespace, name: name, identity: identity}
+// New gives the store named name in namespace, as the process identity,
+// holding the proposer role with times.
+func New(client kubernetes.Interface, namespace, name, identity string, times LeaseTimes) *Store {
+	return &Store{client: client, namespace: namespace, name: name, identity: identity, times: times}
 }
 
 // Read returns the state as stored now; no ConfigMap yet is the empty
@@ -207,9 +212,9 @@ func (s *Store) BecomeProposer(ctx context.Context) (context.Context, error) {
 			Client:     s.client.CoordinationV1(),
 			LockConfig: resourcelock.ResourceLockConfig{Identity: s.identity},
 		},
-		LeaseDuration:   leaseDuration,
-		RenewDeadline:   renewDeadline,
-		RetryPeriod:     retryPeriod,
+		LeaseDuration:   s.times.Duration,
+		RenewDeadline:   s.times.RenewDeadline,
+		RetryPeriod:     s.times.RetryPeriod,
 		ReleaseOnCancel: true,
 		Callbacks: leaderelection.LeaderCallbacks{
 			OnStartedLeading: func(context.Context) { held <- lost },

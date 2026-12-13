@@ -138,6 +138,11 @@ var _ = Describe("The receiver guard", func() {
 			Expect(sut.ServiceGot()).To(BeZero())
 		})
 
+		It("trusts a request that says it is empty and never reads its body ahead", func() {
+			Expect(sut.FenceCallWithUnreadableBody(9)).To(Equal(http.StatusOK))
+			Expect(sut.ServiceGot()).To(BeZero())
+		})
+
 		It("passes a request of unknown length to the service with its whole body", func() {
 			Expect(sut.SendOfUnknownLength(9)).To(Equal(http.StatusOK))
 			Expect(sut.ServiceRead()).To(Equal("telemetry"))
@@ -229,16 +234,17 @@ var _ = Describe("The receiver guard", func() {
 		It("accepts a name that starts with x-, in any case, and has only letters, digits, -, _ and .", func() {
 			Expect(receiver.ValidHeaderName("x-ring-version")).To(BeTrue())
 			Expect(receiver.ValidHeaderName("X-Ring_Version.2")).To(BeTrue())
+			Expect(receiver.ValidHeaderName("x-az09")).To(BeTrue(), "the first and last letter and digit")
 		})
 
 		It("refuses a name without x-, x- alone, and a name with a space or other letters HTTP does not allow", func() {
-			for _, name := range []string{"", "ring-version", "x-", "x-ring version", "x-ring:version", "x-ringé"} {
+			for _, name := range []string{"", "ring-version", "x-", "x-ring version", "x-ring:version", "x-ringé", "x-ring{", "x-ring/"} {
 				Expect(receiver.ValidHeaderName(name)).To(BeFalse(), name)
 			}
 		})
 
 		It("refuses a name HTTP allows but gRPC metadata does not, so the same name works over both (Peter, 2026-12-10)", func() {
-			for _, name := range []string{"x-ring+version", "x-ring!", "x-ring~", "x-ring|v", "x-ring'v"} {
+			for _, name := range []string{"x-ring+version", "x-ring!", "x-ring~", "x-ring|v", "x-ring'v", "x-ring`"} {
 				Expect(receiver.ValidHeaderName(name)).To(BeFalse(), name)
 			}
 		})
@@ -395,6 +401,17 @@ func (s *guardSUT) SendOfUnknownLength(v ring.Version) int {
 func (s *guardSUT) SendWithBrokenBody(v ring.Version) int {
 	request := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/v1/traces", iotest.ErrReader(errConnectionReset))
 	request.ContentLength = -1
+	request.Header.Set(s.versionHeader, version(v))
+	reply := httptest.NewRecorder()
+	s.handler.ServeHTTP(reply, request)
+	return reply.Code
+}
+
+// FenceCallWithUnreadableBody sends a request that says it is empty
+// (length 0) over a connection that breaks if anyone reads from it.
+func (s *guardSUT) FenceCallWithUnreadableBody(v ring.Version) int {
+	request := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/v1/traces", iotest.ErrReader(errConnectionReset))
+	request.ContentLength = 0
 	request.Header.Set(s.versionHeader, version(v))
 	reply := httptest.NewRecorder()
 	s.handler.ServeHTTP(reply, request)
