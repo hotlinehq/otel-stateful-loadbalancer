@@ -146,6 +146,20 @@ _Avoid_: desired, target, members
 A read from the store itself, never from a cache. The proposer makes one after it gets a start token and before it opens that receiver.
 _Avoid_: sync, refresh
 
+## Model check
+
+**Model**:
+The algorithm written in TLA+ (`docs/tla/RingSwitch.tla`), small enough for the model checker, TLC, to try every order of its steps.
+_Avoid_: spec (that is `docs/spec.md`)
+
+**Trace**:
+The log of one test run of the real code: one JSON line per step, named as the model names it, with the state the code shows after it. The trace check has TLC follow each trace through the model. Not an OpenTelemetry trace; say "trace of a run" where both could be meant.
+_Avoid_: event log, history
+
+**Seed**:
+The number that picks every step of one test run, so the same seed takes the same steps.
+_Avoid_: random run
+
 ## Load test
 
 **Line**:
