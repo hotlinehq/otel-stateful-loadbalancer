@@ -137,7 +137,13 @@ func (a *apiServer) forNamespace() *kubeSUT {
 
 // Process is one sender's view of the store, with its own client.
 func (s *kubeSUT) Process(identity string) *kube.Store {
-	return kube.New(kubernetes.NewForConfigOrDie(s.config), s.namespace, "latency", identity)
+	return kube.New(kubernetes.NewForConfigOrDie(s.config), s.namespace, "latency", identity, leaseTimes())
+}
+
+// leaseTimes are the Kubernetes defaults for a Lease, as the exporter
+// passes them.
+func leaseTimes() kube.LeaseTimes {
+	return kube.LeaseTimes{Duration: 15 * time.Second, RenewDeadline: 10 * time.Second, RetryPeriod: 2 * time.Second}
 }
 
 // StartAtRing writes rings one by one up to version with receivers, as
@@ -169,7 +175,7 @@ func (s *kubeSUT) StartAtRing(version ring.Version, receivers ...string) {
 
 // UnreachableProcess is a process whose API server does not answer.
 func (s *kubeSUT) UnreachableProcess() *kube.Store {
-	return kube.New(kubernetes.NewForConfigOrDie(&rest.Config{Host: "http://127.0.0.1:1"}), s.namespace, "latency", "unreachable")
+	return kube.New(kubernetes.NewForConfigOrDie(&rest.Config{Host: "http://127.0.0.1:1"}), s.namespace, "latency", "unreachable", leaseTimes())
 }
 
 func (s *kubeSUT) TryRead() error {
@@ -215,7 +221,7 @@ func (s *kubeSUT) WatchFailingTwoReadsOf(text string) <-chan store.State {
 	})
 	ctx, stop := context.WithCancel(context.Background())
 	DeferCleanup(stop)
-	watch, err := kube.New(kubernetes.NewForConfigOrDie(config), s.namespace, "latency", "watcher").Watch(ctx)
+	watch, err := kube.New(kubernetes.NewForConfigOrDie(config), s.namespace, "latency", "watcher", leaseTimes()).Watch(ctx)
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	Expect(watch).WithOffset(1).To(Receive())
 	return watch

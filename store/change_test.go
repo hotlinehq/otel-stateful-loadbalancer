@@ -50,6 +50,14 @@ var _ = Describe("Changing the ring", func() {
 			Expect(sut.TryProposeShards(store.MaxShards+1, "r-0", "r-1", "r-2", "r-3")).To(MatchError(store.ErrShardCount))
 		})
 
+		It("accepts 1 shard, the fewest", func() {
+			Expect(sut.TryProposeShards(1, "r-0", "r-1", "r-2", "r-3")).To(Succeed())
+		})
+
+		It("accepts 4096 shards, the most", func() {
+			Expect(sut.TryProposeShards(store.MaxShards, "r-0", "r-1", "r-2", "r-3")).To(Succeed())
+		})
+
 		It("refuses a proposal the ring could not be built from", func() {
 			Expect(sut.TryPropose()).To(MatchError(ring.ErrNoReceivers))
 			Expect(sut.TryPropose("r-0", "r-0")).To(MatchError(ring.ErrDuplicateReceiver))

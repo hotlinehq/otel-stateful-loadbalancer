@@ -76,13 +76,19 @@ end
 return 0
 `
 
-// How the proposer role is held: the times of a Kubernetes Lease. A lost
-// role only slows a ring change; the store's compare-and-swap, not the
-// role, keeps two proposers from both writing.
-const (
-	roleDuration = 15 * time.Second
-	retryPeriod  = 2 * time.Second
-)
+// RoleTimes are how the proposer role is held: how long the role's key
+// lives without a renewal, and how often the holder renews it and other
+// processes try to take it. A lost role only slows a ring change; the
+// store's compare-and-swap, not the role, keeps two proposers from both
+// writing.
+type RoleTimes struct {
+	Duration    time.Duration
+	RetryPeriod time.Duration
+}
+
+// ErrRoleTimes refuses role times where the holder could not renew the
+// role before its key ends.
+var ErrRoleTimes = errors.New("the proposer role needs a duration of at least 1 millisecond and a retry period above 0 and shorter than it")
 
 // readEvery is how often a watch reads the state even with no change told:
 // Redis drops channel messages while a connection is down, and a failed
@@ -100,14 +106,17 @@ type Store struct {
 	// swap, renew and release are the scripts above, run by their hash
 	// once Redis has them.
 	swap, renew, release *goredis.Script
+	times                RoleTimes
 }
 
-// New gives the store named name, through client.
-func New(client goredis.UniversalClient, name string) *Store {
+// New gives the store named name, through client, holding the proposer
+// role with times.
+func New(client goredis.UniversalClient, name string, times RoleTimes) *Store {
 	prefix := "{" + name + "}:"
 	return &Store{
 		client: client, stateKey: prefix + "state", roleKey: prefix + "proposer", changes: prefix + "changes",
 		swap: goredis.NewScript(swapScript), renew: goredis.NewScript(renewScript), release: goredis.NewScript(releaseScript),
+		times: times,
 	}
 }
 
@@ -260,16 +269,21 @@ func equal(a, b store.State) bool {
 // returns ends when the role is lost: another process holds it, or a
 // renewal failed. Ending ctx gives the role up at once.
 func (s *Store) BecomeProposer(ctx context.Context) (context.Context, error) {
+	// Redis keeps a key's time in whole milliseconds: a shorter role would
+	// be renewed with 0, which ends the key at once.
+	if s.times.RetryPeriod <= 0 || s.times.RetryPeriod >= s.times.Duration || s.times.Duration < time.Millisecond {
+		return nil, fmt.Errorf("%w: retry period %s, duration %s", ErrRoleTimes, s.times.RetryPeriod, s.times.Duration)
+	}
 	token := rand.Text()
 	for {
-		taken, err := s.client.SetNX(ctx, s.roleKey, token, roleDuration).Result()
+		taken, err := s.client.SetNX(ctx, s.roleKey, token, s.times.Duration).Result()
 		if err == nil && taken {
 			break
 		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-time.After(retryPeriod):
+		case <-time.After(s.times.RetryPeriod):
 		}
 	}
 	// held ends only once the role is given up, so a caller that waits for
@@ -280,11 +294,11 @@ func (s *Store) BecomeProposer(ctx context.Context) (context.Context, error) {
 		defer lose()
 		// The role is given up, even when ctx has ended, before held ends.
 		defer func() {
-			release, done := context.WithTimeout(context.WithoutCancel(ctx), retryPeriod)
+			release, done := context.WithTimeout(context.WithoutCancel(ctx), s.times.RetryPeriod)
 			defer done()
 			_ = s.release.Run(release, s.client, []string{s.roleKey}, token).Err()
 		}()
-		renew := time.NewTicker(retryPeriod)
+		renew := time.NewTicker(s.times.RetryPeriod)
 		defer renew.Stop()
 		for {
 			select {
@@ -293,8 +307,8 @@ func (s *Store) BecomeProposer(ctx context.Context) (context.Context, error) {
 			case <-renew.C:
 			}
 			// A failed renewal ends the role at once: the next round of
-			// bidding takes 2 seconds, and safety never rests on the role.
-			renewed, err := s.renew.Run(ctx, s.client, []string{s.roleKey}, token, roleDuration.Milliseconds()).Int()
+			// bidding is one retry period away, and safety never rests on the role.
+			renewed, err := s.renew.Run(ctx, s.client, []string{s.roleKey}, token, s.times.Duration.Milliseconds()).Int()
 			if err != nil || renewed == 0 {
 				return
 			}
