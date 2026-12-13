@@ -16,7 +16,11 @@
 # may run there never runs for a pull request: only after a push to main or
 # when someone who can write to the repository starts it.
 #
-# Grafana: with no secrets set, nothing is sent and the run is unchanged.
+# Grafana: one secret, GRAFANA_CLOUD_TOKEN (a Grafana Cloud access policy
+# token that may write metrics, logs and traces), is the password for both
+# k6's Prometheus remote write and the Collector's OTLP. The addresses and
+# user ids are repository variables. With none set, nothing is sent and the
+# run is unchanged.
 name: load test
 on:
   push:
@@ -104,13 +108,13 @@ jobs:
         env:
           COMPARE_WITH: ${{ inputs.compare_with }}
           LINES: ${{ inputs.lines }}
-          K6_PROMETHEUS_RW_SERVER_URL: ${{ secrets.K6_PROMETHEUS_RW_SERVER_URL }}
-          K6_PROMETHEUS_RW_USERNAME: ${{ secrets.K6_PROMETHEUS_RW_USERNAME }}
-          K6_PROMETHEUS_RW_PASSWORD: ${{ secrets.K6_PROMETHEUS_RW_PASSWORD }}
+          K6_PROMETHEUS_RW_SERVER_URL: ${{ vars.K6_PROMETHEUS_RW_SERVER_URL }}
+          K6_PROMETHEUS_RW_USERNAME: ${{ vars.K6_PROMETHEUS_RW_USERNAME }}
+          K6_PROMETHEUS_RW_PASSWORD: ${{ secrets.GRAFANA_CLOUD_TOKEN }}
           K6_PROMETHEUS_RW_TREND_STATS: "p(50),p(95),p(99),max"
           GRAFANA_OTLP_ENDPOINT: ${{ vars.GRAFANA_OTLP_ENDPOINT }}
-          GRAFANA_OTLP_USERNAME: ${{ secrets.GRAFANA_OTLP_USERNAME }}
-          GRAFANA_OTLP_PASSWORD: ${{ secrets.GRAFANA_OTLP_PASSWORD }}
+          GRAFANA_OTLP_USERNAME: ${{ vars.GRAFANA_OTLP_USERNAME }}
+          GRAFANA_OTLP_PASSWORD: ${{ secrets.GRAFANA_CLOUD_TOKEN }}
         run: |
           if [ -n "$COMPARE_WITH" ]; then
             make load-compare BASE_COLLECTOR="$GITHUB_WORKSPACE/base/load/out/otelcol/otelcol-load" BASE_COMMIT="$COMPARE_WITH" LINES="$LINES"

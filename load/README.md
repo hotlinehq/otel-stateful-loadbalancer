@@ -49,7 +49,9 @@ In CI: Actions tab, "load test", Run workflow, with `compare_with` a full commit
 
 ## Grafana Cloud
 
-Only when set, so a run without them is unchanged. k6's numbers by Prometheus remote write: `K6_PROMETHEUS_RW_SERVER_URL`, `K6_PROMETHEUS_RW_USERNAME`, `K6_PROMETHEUS_RW_PASSWORD`. The Collector's own numbers by OTLP every 10 seconds: `GRAFANA_OTLP_ENDPOINT` (ending in `/otlp`), `GRAFANA_OTLP_USERNAME` (the instance id), `GRAFANA_OTLP_PASSWORD`. Every series carries `service.name: stateful-loadbalancer-load` (k6: the tag `service`), the commit and the line.
+Only when set, so a run without them is unchanged. k6's numbers by Prometheus remote write: `K6_PROMETHEUS_RW_SERVER_URL` (ending in `/api/prom/push`), `K6_PROMETHEUS_RW_USERNAME` (the Prometheus instance id), `K6_PROMETHEUS_RW_PASSWORD`. The Collector's own numbers by OTLP every 10 seconds: `GRAFANA_OTLP_ENDPOINT` (ending in `/otlp`), `GRAFANA_OTLP_USERNAME` (the stack's instance id), `GRAFANA_OTLP_PASSWORD`. Every series carries `service.name: stateful-loadbalancer-load` (k6: the tag `service`), the commit and the line.
+
+In CI both passwords are the one secret `GRAFANA_CLOUD_TOKEN`, a Grafana Cloud access policy token that may write metrics, logs and traces. The four addresses and ids are repository variables of the same names.
 
 ## CI
 
