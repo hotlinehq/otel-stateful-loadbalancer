@@ -97,7 +97,7 @@ Tests: with the in-memory adapter and fake receivers behind the real guard: scal
 
 ## Step 6: `distro` and `e2e`
 
-Build: builder config (OTLP receiver, file storage, this exporter). Fault tests with real processes and a file-backed or in-memory adapter:
+Build: builder config (OTLP receiver, file storage, this exporter). Fault tests, as godog feature files in their own `e2e/` module (scaffold decision 10), with real processes and a file-backed or in-memory adapter:
 - a sender frozen with SIGSTOP across a ring change, then resumed;
 - the proposer killed between propose and commit;
 - a receiver restarted mid-change;
