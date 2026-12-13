@@ -39,7 +39,7 @@ One shard's queue of one signal on a sender's disk. A part stays in it until the
 _Avoid_: partition log
 
 **Refile**:
-Splitting every queued part again by a new shard count, before a ring with that count is used.
+Splitting every queued part again by a new shard count, before a ring with that count is used. It keeps each key's parts in the order they were queued; a refile that stopped is finished by its own count before the next one starts.
 _Avoid_: reshard, rebalance, migrate
 
 **Oldest record age**:
