@@ -10,3 +10,4 @@ Rules that keep tests steady:
 ## Log
 
 - **2026-12-10, `keeps a restarted pod's keys, and reaches it at its new IP`** (exporter, Kubernetes, over http). Failed once in CI: 10 of 26 spans delivered after 1 second. A restarted receiver starts closed, and the proposer opens it at its next round, up to 2 seconds later, so the default 1-second wait was too short. Fixed: every wait for delivery in `kubernetes_test.go` waits as long as a ring change (`ringChange`).
+- **2026-12-13, `make cover` on the Kubernetes store** (pull request 49). Coverage failed once in CI: `Swap`'s return on a conflict and the fake API server's refusal of an update made from an old copy were not run. Only the racing-proposers test reached them, when a racer happened to lose at the update rather than at the version check. Fixed: `refuses the write as a conflict` in `store/kube` rewrites the ConfigMap just before the process's update, so the conflict comes every time.
