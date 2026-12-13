@@ -8,16 +8,6 @@ Some receivers of telemetry keep state per key, such as latency percentiles per 
 
 Status: the design is agreed; the code is being built step by step ([docs/work-plan.md](docs/work-plan.md)). Built: the receiver guard and its `ring_guard` extension, for HTTP and gRPC servers; the exporter for traces, metrics, logs and profiles over HTTP or gRPC, with `static`, `kubernetes`, `dns`, `dns_srv` or `file` service discovery and the `in_memory`, `kubernetes` or `redis` store; and the proposer, which changes the ring when the receivers change. Next: the image's own fault tests (step 6).
 
-## What is here
-
-| Module | For |
-|---|---|
-| `github.com/hotlinehq/otel-stateful-loadbalancer` | The core: the ring, the store's state and its rules, the proposer, and the guard a stateful service puts in front of its OTLP handler. Standard library only. |
-| `.../exporter/statefulloadbalancingexporter` | The Collector exporter, `stateful_loadbalancing` in config. |
-| `.../extension/ringguardextension` | The guard as a Collector extension, `ring_guard` in config, for each receiving Collector. |
-| `.../store/kube` | The Kubernetes store (a ConfigMap and a Lease) and the receivers' pods: a plain module that the exporter uses inside. |
-| `.../store/storetest` | The promises every store keeps, as shared tests. |
-
 ## Contract with the receivers
 
 What the load balancer sends a receiver (two headers, three kinds of call) and the rules a receiver must keep: [docs/receiver-contract.md](docs/receiver-contract.md). The `ring_guard` extension, or `receiver.Guard` in a Go service, keeps them for you.
@@ -85,6 +75,23 @@ exporters:
       insecure: true                       # plain http, or grpc without TLS
 service:
   extensions: [file_storage]
+  telemetry:                               # the balancer's own metrics, here to Grafana Cloud
+    resource:
+      attributes:
+        - {name: service.name, value: stateful-loadbalancer}
+        - {name: service.instance.id, value: sender-0}
+    metrics:
+      level: detailed                      # the most detail the Collector reports
+      readers:
+        - periodic:
+            interval: 10000                # milliseconds
+            exporter:
+              otlp:
+                protocol: http/protobuf
+                endpoint: <grafana otlp gateway>/otlp/v1/metrics
+                headers:
+                  - name: Authorization
+                    value: "Basic base64(<stack instance id>:<access policy token>)"
   pipelines:
     traces:  {receivers: [otlp], exporters: [stateful_loadbalancing]}
     metrics: {receivers: [otlp], exporters: [stateful_loadbalancing]}
@@ -92,7 +99,7 @@ service:
     profiles: {receivers: [otlp], exporters: [stateful_loadbalancing]}   # needs --feature-gates=service.profilesSupport
 ```
 
-`protocol: grpc` takes receivers as `host:port`; `http` takes a URL. `tls` is the Collector's usual client TLS settings, as upstream's OTLP exporter. Retries go on until the data is delivered.
+The Grafana user name is the stack's instance id (on the stack's OTLP page), not its Prometheus id: with the Prometheus id, every export is refused. `protocol: grpc` takes receivers as `host:port`; `http` takes a URL. `tls` is the Collector's usual client TLS settings, as upstream's OTLP exporter. Retries go on until the data is delivered.
 
 ### Shards and their queues
 
