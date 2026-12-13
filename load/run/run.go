@@ -91,7 +91,7 @@ func Run(ctx context.Context, o Options) (string, []string, error) {
 		for repeat := 1; repeat <= line.repeats(); repeat++ {
 			for _, build := range builds {
 				o.say("%s, %s, repeat %d of %d\n", line.Name, build.Label, repeat, line.repeats())
-				result, err := measure(ctx, o, line, build, repeat, filepath.Join(folder, line.Name, fmt.Sprintf("%s-%d", build.Label, repeat)))
+				result, err := measure(ctx, o, line, build, repeat, filepath.Join(folder, line.Name, fmt.Sprintf("%s-%d", build.Label, repeat)), 0)
 				if err != nil {
 					return folder, problems, fmt.Errorf("%s, %s, repeat %d: %w", line.Name, build.Label, repeat, err)
 				}
@@ -107,9 +107,13 @@ func Run(ctx context.Context, o Options) (string, []string, error) {
 		// every table; a promise it breaks still counts.
 		for _, build := range builds {
 			o.say("%s, %s, profile run\n", line.Name, build.Label)
-			result, err := measure(ctx, o, line, build, 0, filepath.Join(folder, line.Name, build.Label+"-profile"))
+			result, err := profileRun(ctx, o, line, build, filepath.Join(folder, line.Name, build.Label+"-profile"))
 			if err != nil {
-				return folder, problems, fmt.Errorf("%s, %s, profile run: %w", line.Name, build.Label, err)
+				// The measured repeats are done; a profile run that fails,
+				// such as with an older build that has no profile pages,
+				// must not cost their tables.
+				o.say("warning: %s, %s, profile run: %v\n", line.Name, build.Label, err)
+				continue
 			}
 			problems = append(problems, result.Problems()...)
 		}
@@ -154,9 +158,34 @@ func writeTables(folder string, o Options, results []Result, problems []string) 
 	return nil
 }
 
+// profileRun runs line once more against build with the Collector's
+// profile pages on, saves its profiles in folder, and sends them to
+// Pyroscope when it is set. A failed upload is only a warning: the files
+// are in the results anyway.
+func profileRun(ctx context.Context, o Options, line Line, build Build, folder string) (Result, error) {
+	port, err := freePort()
+	if err != nil {
+		return Result{}, err
+	}
+	began := time.Now()
+	result, err := measure(ctx, o, line, build, 0, folder, port)
+	if err != nil {
+		return Result{}, err
+	}
+	if pyroscope := PyroscopeFromEnv(o.Env); pyroscope != nil {
+		for _, name := range []string{"cpu.pprof", "allocs.pprof"} {
+			if err := pyroscope.Upload(filepath.Join(folder, name), PyroscopeName(line, build.Commit), began, time.Now()); err != nil {
+				o.say("warning: sending %s to Pyroscope failed: %v\n", name, err)
+			}
+		}
+	}
+	return result, nil
+}
+
 // measure runs one repeat of line against build, and saves it in folder.
-// Repeat 0 is the extra run that takes the Collector's profiles.
-func measure(ctx context.Context, o Options, line Line, build Build, repeat int, folder string) (Result, error) {
+// profilePort, when not 0, is where the Collector serves its profile
+// pages: the run then saves its profiles in folder, and is the profile run.
+func measure(ctx context.Context, o Options, line Line, build Build, repeat int, folder string, profilePort int) (Result, error) {
 	if err := os.MkdirAll(folder, 0o750); err != nil {
 		return Result{}, err
 	}
@@ -179,18 +208,12 @@ func measure(ctx context.Context, o Options, line Line, build Build, repeat int,
 	target := receivers.Addresses()[0]
 	var collector *process
 	var sink *Sink
-	profilePort := 0
 	if !line.Direct {
 		sink, err = StartSink()
 		if err != nil {
 			return Result{}, err
 		}
 		defer sink.Close()
-		if repeat == 0 {
-			if profilePort, err = freePort(); err != nil {
-				return Result{}, err
-			}
-		}
 		collector, target, err = startCollector(ctx, o, line, build, receivers, sink, work, folder, profilePort)
 		if err != nil {
 			return Result{}, err
@@ -209,15 +232,15 @@ func measure(ctx context.Context, o Options, line Line, build Build, repeat int,
 	faults := startFault(line, receivers, work, start)
 	finishProfiles := func() error { return nil }
 	if profilePort > 0 {
-		finishProfiles = startProfiles(o, line, build, fmt.Sprintf("127.0.0.1:%d", profilePort), folder)
+		// Cancelled on any early return, so a failed k6 never waits out
+		// the processor profile.
+		profileCtx, cancelProfiles := context.WithCancel(ctx)
+		defer cancelProfiles()
+		finishProfiles = startProfiles(profileCtx, line.Duration, fmt.Sprintf("127.0.0.1:%d", profilePort), folder)
 	}
 	acceptedFile := filepath.Join(work, "accepted")
 	k6Err := runK6(ctx, o, line, build, target, acceptedFile, folder)
 	faultErr := <-faults
-	if err := finishProfiles(); err != nil {
-		sampler.stop()
-		return Result{}, err
-	}
 	if k6Err != nil {
 		sampler.stop()
 		return Result{}, k6Err
@@ -225,6 +248,10 @@ func measure(ctx context.Context, o Options, line Line, build Build, repeat int,
 	if faultErr != nil {
 		sampler.stop()
 		return Result{}, faultErr
+	}
+	if err := finishProfiles(); err != nil {
+		sampler.stop()
+		return Result{}, err
 	}
 	accepted, err := batch.ReadRecordSet(acceptedFile)
 	if err != nil {
@@ -246,7 +273,7 @@ func measure(ctx context.Context, o Options, line Line, build Build, repeat int,
 	if err != nil {
 		return Result{}, err
 	}
-	result := Result{Line: line.Name, Build: build.Label, Repeat: repeat, Records: accepted.Count(), Summary: summary}
+	result := Result{Line: line.Name, Build: build.Label, Repeat: repeat, ProfileRun: profilePort > 0, Records: accepted.Count(), Summary: summary}
 	if sink != nil {
 		result.SetCost(before, after)
 	}

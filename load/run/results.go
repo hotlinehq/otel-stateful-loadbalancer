@@ -20,6 +20,9 @@ type Result struct {
 	Line   string `json:"line"`
 	Build  string `json:"build"`
 	Repeat int    `json:"repeat"`
+	// ProfileRun says this is the extra run that took the Collector's
+	// profiles, whose numbers stay out of every table.
+	ProfileRun bool `json:"profile_run,omitempty"`
 	// Records is the records the load balancer accepted (answered 200).
 	Records int64 `json:"records"`
 	Summary
@@ -53,15 +56,24 @@ func Lost(accepted, delivered *batch.RecordSet) int64 { return accepted.Missing(
 func (r Result) Problems() []string {
 	var problems []string
 	if r.Lost > 0 {
-		problems = append(problems, fmt.Sprintf("%s repeat %d: %d records accepted but not delivered within 3 minutes of the end", r.Line, r.Repeat, r.Lost))
+		problems = append(problems, fmt.Sprintf("%s: %d records accepted but not delivered within 3 minutes of the end", r.which(), r.Lost))
 	}
 	if r.Delivery.OlderOwner > 0 {
-		problems = append(problems, fmt.Sprintf("%s repeat %d: %d records accepted by an older owner of their key", r.Line, r.Repeat, r.Delivery.OlderOwner))
+		problems = append(problems, fmt.Sprintf("%s: %d records accepted by an older owner of their key", r.which(), r.Delivery.OlderOwner))
 	}
 	if r.Failed > 0 {
-		problems = append(problems, fmt.Sprintf("%s repeat %d: %d calls failed", r.Line, r.Repeat, r.Failed))
+		problems = append(problems, fmt.Sprintf("%s: %d calls failed", r.which(), r.Failed))
 	}
 	return problems
+}
+
+// which names the run: its line and repeat, or its line's profile run of
+// its build, as the profile runs of two builds have no repeat number.
+func (r Result) which() string {
+	if r.ProfileRun {
+		return r.Line + " " + r.Build + " profile run"
+	}
+	return fmt.Sprintf("%s repeat %d", r.Line, r.Repeat)
 }
 
 // Save writes the result to folder/result.json.

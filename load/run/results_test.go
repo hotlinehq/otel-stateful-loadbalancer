@@ -47,6 +47,11 @@ var _ = Describe("The results of a run", func() {
 		))
 	})
 
+	It("name a promise a profile run broke by that run and its build, not by a repeat number", func() {
+		result := run.Result{Line: "outage-stop", Build: run.Base, ProfileRun: true, Lost: 2}
+		Expect(result.Problems()).To(ConsistOf(HavePrefix("outage-stop base profile run: 2 records")))
+	})
+
 	It("print one line per repeat, every repeat as it came", func() {
 		table := sut.Table(
 			run.Result{Line: "steady-logs-100", Build: run.Checkout, Repeat: 1, Summary: run.Summary{Calls: 10000, P95: 2.5}},

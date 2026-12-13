@@ -64,6 +64,13 @@ var _ = Describe("A run through the real Collector and k6", Ordered, func() {
 		Expect(sut.Log()).To(ContainSubstring("warning: sending cpu.pprof to Pyroscope failed"))
 	})
 
+	It("keeps the tables and goes on when a build cannot take profiles, as an older build", func() {
+		folder, problems := sut.RunTinyWith(sut.CollectorWithoutProfilePages())
+		Expect(problems).To(BeEmpty())
+		Expect(sut.RowsOf(folder)).To(Equal(3))
+		Expect(sut.Log()).To(ContainSubstring("warning: tiny, checkout, profile run"))
+	})
+
 	It("writes a second run to a new folder", func() {
 		first, _ := sut.RunTiny()
 		second, _ := sut.RunTiny()
@@ -122,6 +129,23 @@ func (s *runSUT) RunTiny() (string, []string) {
 	folder, problems, err := run.Run(context.Background(), s.options(s.collector))
 	Expect(err).WithOffset(1).NotTo(HaveOccurred(), s.log.String())
 	return folder, problems
+}
+
+func (s *runSUT) RunTinyWith(collector string) (string, []string) {
+	folder, problems, err := run.Run(context.Background(), s.options(collector))
+	Expect(err).WithOffset(1).NotTo(HaveOccurred(), s.log.String())
+	return folder, problems
+}
+
+// CollectorWithoutProfilePages stands for a build from before the profile
+// pages: it starts the real Collector, but refuses a config that names
+// them, as such a build does.
+func (s *runSUT) CollectorWithoutProfilePages() string {
+	real, err := filepath.Abs(s.collector)
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	script := filepath.Join(GinkgoT().TempDir(), "otelcol-without-pprof")
+	Expect(os.WriteFile(script, []byte("#!/bin/sh\n# $1 is --config, $2 its file.\nif grep -q pprof \"$2\"; then echo 'unknown extension: pprof' >&2; exit 1; fi\nexec "+real+" \"$@\"\n"), 0o700)).WithOffset(1).To(Succeed()) //nolint:gosec // a test's own script
+	return script
 }
 
 func (s *runSUT) RunWithCollector(collector string) error {
