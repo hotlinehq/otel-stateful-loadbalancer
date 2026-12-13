@@ -141,10 +141,10 @@ func (s *runSUT) RunTinyWith(collector string) (string, []string) {
 // pages: it starts the real Collector, but refuses a config that names
 // them, as such a build does.
 func (s *runSUT) CollectorWithoutProfilePages() string {
-	real, err := filepath.Abs(s.collector)
+	collector, err := filepath.Abs(s.collector)
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	script := filepath.Join(GinkgoT().TempDir(), "otelcol-without-pprof")
-	Expect(os.WriteFile(script, []byte("#!/bin/sh\n# $1 is --config, $2 its file.\nif grep -q pprof \"$2\"; then echo 'unknown extension: pprof' >&2; exit 1; fi\nexec "+real+" \"$@\"\n"), 0o700)).WithOffset(1).To(Succeed()) //nolint:gosec // a test's own script
+	Expect(os.WriteFile(script, []byte("#!/bin/sh\n# $1 is --config, $2 its file.\nif grep -q pprof \"$2\"; then echo 'unknown extension: pprof' >&2; exit 1; fi\nexec "+collector+" \"$@\"\n"), 0o700)).WithOffset(1).To(Succeed()) //nolint:gosec // a test's own script
 	return script
 }
 
