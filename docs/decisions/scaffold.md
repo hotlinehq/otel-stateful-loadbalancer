@@ -17,7 +17,7 @@ Changed:
 - The core's "standard library only" rule is a check of its own (`check-core-imports.sh`), on top of go-arch-lint.
 - The session-start hook loads decomplect from `plugins/decomplect/skills/decomplect`, where the skill lives now.
 
-Left out: the k6 load test, Mac signing, Gherkin and godog, the Hotline GitHub action in lint, and the diagram and lineage skills.
+Left out: the k6 load test, Mac signing, Gherkin and godog (for every test but end-to-end ones, see decision 10), the Hotline GitHub action in lint, and the diagram and lineage skills.
 
 Added: a TLA+ check. The broken-on-purpose configs must each find two writers; the real algorithm's must pass.
 
@@ -36,3 +36,4 @@ Added: a TLA+ check. The broken-on-purpose configs must each find two writers; t
 
 8. **Every test moves to Go's `testing/synctest` fake clock (Q35, Peter, 2026-12-10: "synctest everywhere").** Done in its own pull request from main. Until then the exporter tests run on real time, and a wait that can span a proposer round (2 seconds) waits as long as a ring change.
 9. **Kubernetes tests run against our own fake API server, never a real one (Q38, Peter, 2026-12-10: "Our own fake REST server"; "pls do not spin up real server").** `store/kube/kubetest` answers over HTTPS only the calls this repository makes, refuses an update made from an old copy, keeps an object with finalizers until they are cleared, filters lists and watches by name and labels, and starts a watch with every matching object, as client-go's informers ask. Production code does not change for it: the exporter tests point their kubeconfig at it. This replaces envtest and controller-runtime, and the run of the shared store tests against a real server that Q36 had kept. Revisit if a client-go upgrade changes the watch protocol so the fake falls behind: then client-go's own fake client, with two test reactors, and a small change to the watches.
+10. **End-to-end tests are written in godog; everything else stays Ginkgo (Q1, Peter, 2026-12-13: "godog for e2e only").** godog runs Gherkin scenarios (plain Given, When, Then lines) with Go steps behind them. The step 6 fault tests start real processes and check the spec's two promises, so Peter can read them against `docs/spec.md` without reading Go. They live in their own `e2e/` module, so godog stays out of the core and the Collector version pins, and the steps use one SUT struct per area, as in Hotline. The scaffold had left godog out without a reason. Spike: `stateful-lb-godog/spike.md` in the project files. Revisit if step 6 ends up as only three or four tests; then the step glue costs more than the readable scenarios gain.
