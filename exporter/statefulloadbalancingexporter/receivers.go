@@ -100,10 +100,10 @@ func newKubernetesReceivers(pods *kube.Pods, config *Config, ownNamespace string
 // schemeOf is http or https for OTLP over HTTP, as the TLS settings say,
 // as they do for gRPC; and "" for gRPC, which takes host and port.
 func schemeOf(config *Config) string {
-	switch {
-	case config.Protocol != protocolHTTP:
+	switch overHTTP := config.HTTP.Get(); {
+	case overHTTP == nil:
 		return ""
-	case config.TLS.Insecure:
+	case overHTTP.TLS.Insecure:
 		return "http"
 	default:
 		return "https"
@@ -150,7 +150,7 @@ func foundReceiversOf(config *Config) (foundReceivers, bool) {
 		// as written: the transport checks its form at each send, as for
 		// static (decision 26).
 		return foundReceivers{
-			Receivers: discovery.New(discovery.File(settings.File.Path, usableBy(config.Protocol)), settings.File.Interval),
+			Receivers: discovery.New(discovery.File(settings.File.Path, usableBy(config)), settings.File.Interval),
 			addressOf: asWritten,
 		}, true
 	default:
@@ -182,10 +182,10 @@ func withScheme(scheme, hostAndPort string) string {
 // takes it. The transport checks its form at each send.
 func asWritten(name string) (string, error) { return name, nil }
 
-// usableBy says whether the protocol can use an address written as static
-// takes it.
-func usableBy(protocol string) func(address string) bool {
-	if protocol == protocolGRPC {
+// usableBy says whether the config's protocol can use an address written
+// as static takes it.
+func usableBy(config *Config) func(address string) bool {
+	if config.GRPC.HasValue() {
 		return isHostAndPort
 	}
 	return func(address string) bool {

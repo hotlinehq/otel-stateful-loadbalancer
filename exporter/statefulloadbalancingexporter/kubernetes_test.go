@@ -122,7 +122,7 @@ var _ = Describe("The exporter in Kubernetes", Ordered, func() {
 			sut.WriteRing(1, "r-0", "r-1")
 			sut.StartWith(func(c *statefulloadbalancingexporter.Config) {
 				c.Receivers.Kubernetes.Address = "dns"
-				c.TLS.Insecure = false
+				tlsOf(c).Insecure = false
 			})
 			sut.Send(letters()...)
 			Eventually(sut.Logged).WithTimeout(ringChange).Should(ContainElement(ContainSubstring("https://r-0.latency." + sut.namespace + ":")))
@@ -380,8 +380,8 @@ func (s *kubernetesSUT) TryStart() error {
 func (s *kubernetesSUT) TryStartWith(tune func(*statefulloadbalancingexporter.Config)) error {
 	factory := statefulloadbalancingexporter.NewFactory()
 	config := validConfig(factory)
-	config.Protocol = s.protocol
-	config.TLS.Insecure = true
+	overProtocol(config, s.protocol)
+	tlsOf(config).Insecure = true
 	config.Receivers.Static = nil
 	config.Receivers.Kubernetes = &statefulloadbalancingexporter.KubernetesReceiversConfig{}
 	Expect(confmap.NewFromStringMap(map[string]any{"service": "latency." + s.namespace, "port": s.port}).

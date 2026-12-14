@@ -10,26 +10,32 @@ import (
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/config/configcompression"
+	"go.opentelemetry.io/collector/config/configgrpc"
+	"go.opentelemetry.io/collector/config/confighttp"
 	"go.opentelemetry.io/collector/config/configopaque"
+	"go.opentelemetry.io/collector/config/configoptional"
 	"go.opentelemetry.io/collector/config/configstorage"
 	"go.opentelemetry.io/collector/config/configtls"
 	"go.opentelemetry.io/collector/confmap"
 )
 
-// compressNone sends without compression.
-const compressNone = configcompression.Type("none")
-
 // defaultCallKindHeader names the header that says what a call from the
 // proposer is.
 const defaultCallKindHeader = "x-ring-call"
 
-// protocolHTTP is OTLP over HTTP (docs/decisions/exporter.md, decision
-// 10).
-const protocolHTTP = "http"
-
 var (
-	// ErrProtocol refuses a protocol other than grpc and http.
-	ErrProtocol = errors.New("protocol: must be grpc or http")
+	// ErrProtocol refuses a config without a client block, or with both.
+	ErrProtocol = errors.New("http or grpc: exactly one of them is required, holding the client settings of that protocol")
+	// ErrEndpoint refuses a setting of the client block that names where
+	// calls go: endpoint, grpc.authority or a fixed Host header. The
+	// receivers list decides each call's address (exporter decision 35).
+	ErrEndpoint = errors.New("endpoint, authority and a fixed Host header: not settings here, as the receivers list decides each call's address")
+	// ErrHTTPTimeout refuses a timeout in the http block: the timeout at
+	// the top holds for both protocols.
+	ErrHTTPTimeout = errors.New("http.timeout: not a setting here, use timeout at the top")
+	// ErrFixedHeader refuses a fixed header named as one of the ring's own
+	// headers, which it would replace or add to calls without it.
+	ErrFixedHeader = errors.New("headers: may not name version_header, start_token_header or call_kind_header")
 	// ErrNoReceivers refuses a config that does not say where the
 	// receivers are, or says it twice.
 	ErrNoReceivers = errors.New("receivers: one of static, a list of the receivers' addresses, kubernetes, dns, dns_srv or file is required")
@@ -66,8 +72,6 @@ var (
 	// ErrCallKindHeader refuses a call kind header name
 	// receiver.ValidHeaderName refuses, or the name of either other header.
 	ErrCallKindHeader = errors.New("call_kind_header: must start with x-, have only letters, digits, dashes, underscores and dots, and differ from version_header and start_token_header")
-	// ErrCompression refuses a compression other than gzip and none.
-	ErrCompression = errors.New("compression: must be gzip or none")
 	// ErrTimeout refuses a timeout of zero or less.
 	ErrTimeout = errors.New("timeout: must be above zero")
 	// ErrShards refuses a shard count below 1 or above store.MaxShards.
@@ -79,8 +83,15 @@ var (
 // Config is the exporter's settings (docs/decisions/exporter.md, decisions
 // 6 to 12). Retries are not a setting: they go on forever.
 type Config struct {
-	// Protocol is how data reaches the receivers: grpc or http.
-	Protocol string `mapstructure:"protocol"`
+	// HTTP sends OTLP over HTTP with the Collector's own client settings,
+	// as upstream's OTLP HTTP exporter takes them: auth, headers, tls,
+	// compression and the rest. Every receiver gets the same ones
+	// (decision 35).
+	HTTP configoptional.Optional[confighttp.ClientConfig] `mapstructure:"http"`
+	// GRPC sends OTLP over gRPC with the Collector's own client settings,
+	// as upstream's load balancer takes them under protocol.otlp. Exactly
+	// one of HTTP and GRPC is set.
+	GRPC configoptional.Optional[configgrpc.ClientConfig] `mapstructure:"grpc"`
 	// Receivers says where the receivers are.
 	Receivers ReceiversConfig `mapstructure:"receivers"`
 	// Store says where the ring and its version are kept.
@@ -96,12 +107,9 @@ type Config struct {
 	// proposer is: probe or fence. Guards do not read it yet; it lets a
 	// service or a log tell these calls apart.
 	CallKindHeader string `mapstructure:"call_kind_header"`
-	// Timeout is how long one request to a receiver may take.
+	// Timeout is how long one request to a receiver may take, over
+	// either protocol.
 	Timeout time.Duration `mapstructure:"timeout"`
-	// Compression is gzip or none.
-	Compression configcompression.Type `mapstructure:"compression"`
-	// TLS is the Collector's usual client TLS settings.
-	TLS configtls.ClientConfig `mapstructure:"tls"`
 	// Queue holds what is not yet sent, on disk.
 	Queue QueueConfig `mapstructure:"queue"`
 	// Shards is the shard count the proposer writes with each ring: a
@@ -326,12 +334,17 @@ type QueueConfig struct {
 }
 
 func defaultConfig() component.Config {
+	overHTTP := confighttp.NewDefaultClientConfig()
+	overHTTP.Compression = configcompression.TypeGzip
+	overGRPC := configgrpc.NewDefaultClientConfig()
+	overGRPC.Compression = configcompression.TypeGzip
 	return &Config{
+		HTTP:             configoptional.Default(overHTTP),
+		GRPC:             configoptional.Default(overGRPC),
 		VersionHeader:    receiver.DefaultVersionHeader,
 		StartTokenHeader: receiver.DefaultStartTokenHeader,
 		CallKindHeader:   defaultCallKindHeader,
 		Timeout:          5 * time.Second,
-		Compression:      configcompression.TypeGzip,
 		Shards:           64,
 		Queue:            QueueConfig{ShardSizeMiB: 128},
 	}
@@ -340,9 +353,7 @@ func defaultConfig() component.Config {
 // Validate refuses settings the exporter cannot work with.
 func (c *Config) Validate() error {
 	var errs []error
-	if c.Protocol != protocolHTTP && c.Protocol != protocolGRPC {
-		errs = append(errs, ErrProtocol)
-	}
+	errs = append(errs, c.clientErrors()...)
 	if c.Receivers.kinds() != 1 {
 		errs = append(errs, ErrNoReceivers)
 	}
@@ -380,9 +391,6 @@ func (c *Config) Validate() error {
 		strings.EqualFold(c.CallKindHeader, c.StartTokenHeader) {
 		errs = append(errs, ErrCallKindHeader)
 	}
-	if c.Compression != configcompression.TypeGzip && c.Compression != compressNone {
-		errs = append(errs, ErrCompression)
-	}
 	if c.Timeout <= 0 {
 		errs = append(errs, ErrTimeout)
 	}
@@ -393,4 +401,41 @@ func (c *Config) Validate() error {
 		errs = append(errs, ErrShardSize)
 	}
 	return errors.Join(errs...)
+}
+
+// clientErrors refuses a config without one client block, and the
+// block's settings that clash with the exporter's own: endpoint, the
+// http timeout, and fixed headers named as the ring's headers (decision
+// 35). The Collector checks the rest of the block itself.
+func (c *Config) clientErrors() []error {
+	var errs []error
+	var endpoint, authority string
+	var headers configopaque.MapList
+	overHTTP, overGRPC := c.HTTP.Get(), c.GRPC.Get()
+	switch {
+	case (overHTTP == nil) == (overGRPC == nil):
+		return []error{ErrProtocol}
+	case overHTTP != nil:
+		endpoint, headers = overHTTP.Endpoint, overHTTP.Headers
+		if overHTTP.Timeout != 0 {
+			errs = append(errs, ErrHTTPTimeout)
+		}
+	default:
+		endpoint, authority, headers = overGRPC.Endpoint, overGRPC.Authority, overGRPC.Headers
+	}
+	// The Collector's HTTP client sends a fixed Host header as the
+	// request's host, and gRPC's authority stands for it too.
+	fixedHost, fixedRingHeader := false, false
+	for name := range headers.Iter {
+		fixedHost = fixedHost || strings.EqualFold(name, "host")
+		fixedRingHeader = fixedRingHeader || strings.EqualFold(name, c.VersionHeader) ||
+			strings.EqualFold(name, c.StartTokenHeader) || strings.EqualFold(name, c.CallKindHeader)
+	}
+	if endpoint != "" || authority != "" || fixedHost {
+		errs = append(errs, ErrEndpoint)
+	}
+	if fixedRingHeader {
+		errs = append(errs, ErrFixedHeader)
+	}
+	return errs
 }

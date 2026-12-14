@@ -138,7 +138,7 @@ func forExporterFoundBy(protocol string, stored []string, discover func(*exporte
 	s.tune = func(c *statefulloadbalancingexporter.Config) {
 		c.Receivers.Static = nil
 		discover(s, c)
-		c.TLS.Insecure = true
+		tlsOf(c).Insecure = true
 	}
 	s.start()
 	DeferCleanup(s.shutDownAll)

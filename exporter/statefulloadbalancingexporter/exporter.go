@@ -150,7 +150,7 @@ func (e *ringExporter) begin(ctx context.Context, host component.Host) error {
 		return errors.Join(err, e.closeQueues(ctx))
 	}
 	var sender transport
-	if e.config.Protocol == protocolGRPC {
+	if e.config.GRPC.HasValue() {
 		sender, err = newGRPCTransport(ctx, host, e.settings.TelemetrySettings, e.config, where.address)
 	} else {
 		sender, err = newHTTPTransport(ctx, host, e.settings.TelemetrySettings, e.config, where.address)
