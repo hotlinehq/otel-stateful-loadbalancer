@@ -55,7 +55,10 @@ extensions:
     directory: /var/lib/otelcol/queue
 exporters:
   stateful_loadbalancing:
-    protocol: http                         # http or grpc
+    http:                                  # or grpc: exactly one, the Collector's client settings
+      tls:
+        insecure: true                     # plain http, or grpc without TLS
+      compression: gzip                    # the default; any kind the Collector offers
     receivers:                             # exactly one kind, see below
       kubernetes: {service: latency-receiver, port: 4318}
     store:                                 # exactly one kind, see below
@@ -71,9 +74,6 @@ exporters:
     start_token_header: x-ring-start       # as the receivers' ring_guard names it
     call_kind_header: x-ring-call          # marks probe and fence calls
     timeout: 5s                            # one request to a receiver
-    compression: gzip                      # gzip or none
-    tls:
-      insecure: true                       # plain http, or grpc without TLS
 service:
   extensions: [file_storage]
   telemetry:                               # the balancer's own metrics, here to Grafana Cloud
@@ -100,7 +100,28 @@ service:
     profiles: {receivers: [otlp], exporters: [stateful_loadbalancing]}   # needs --feature-gates=service.profilesSupport
 ```
 
-The Grafana user name is the stack's instance id (on the stack's OTLP page), not its Prometheus id: with the Prometheus id, every export is refused. `protocol: grpc` takes receivers as `host:port`; `http` takes a URL. `tls` is the Collector's usual client TLS settings, as upstream's OTLP exporter. Retries go on until the data is delivered.
+The Grafana user name is the stack's instance id (on the stack's OTLP page), not its Prometheus id: with the Prometheus id, every export is refused. `grpc` takes receivers as `host:port`; `http` takes a URL. Retries go on until the data is delivered.
+
+### Signing in to the receivers
+
+The `http` or `grpc` block is the Collector's own client settings, as upstream's OTLP exporters take them: `auth`, `headers`, `tls`, `compression`, `keepalive`, `middlewares` and the rest. Upstream's `loadbalancing` exporter takes the same ones under `protocol.otlp`, for gRPC only. Every receiver gets the same settings, so they all need the same way to sign in and the same credentials: any shard can move to any receiver. Auth wraps the whole connection, so data, probe calls and fence calls all carry the credentials, and a receiver whose auth check runs before its `ring_guard` can be opened.
+
+```yaml
+extensions:
+  bearertokenauth:                         # or basicauth, oauth2client, ...
+    token: ${env:RECEIVER_TOKEN}
+exporters:
+  stateful_loadbalancing:
+    grpc:
+      auth:
+        authenticator: bearertokenauth
+      headers:
+        x-tenant: blue                     # added to every call
+      tls:
+        ca_file: /etc/receivers/ca.pem
+```
+
+Three settings of the block are refused, as the exporter sets them itself: `endpoint` (the receivers list decides each call's address), `http.timeout` (use `timeout` at the top, for both protocols), and a fixed header named as `version_header`, `start_token_header` or `call_kind_header`. An authenticator that asks for TLS, as `bearertokenauth` does over gRPC, does not start with `insecure: true`. ([docs/decisions/exporter.md](docs/decisions/exporter.md), decision 35.)
 
 ### Shards and their queues
 

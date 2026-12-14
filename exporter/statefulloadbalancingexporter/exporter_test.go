@@ -1,7 +1,9 @@
 package statefulloadbalancingexporter_test
 
 import (
+	"bytes"
 	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,13 +20,18 @@ import (
 	"sync"
 	"time"
 
+	"github.com/golang/snappy"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter/internal/metadatatest"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter/internal/shardqueue"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/receiver"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
+	"github.com/klauspost/compress/zstd"
+	"github.com/pierrec/lz4/v4"
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/config/configcompression"
 	"go.opentelemetry.io/collector/config/configstorage"
+	"go.opentelemetry.io/collector/config/configtls"
 	"go.opentelemetry.io/collector/consumer/consumererror"
 	"go.opentelemetry.io/collector/exporter"
 	"go.opentelemetry.io/collector/exporter/exportertest"
@@ -218,11 +225,27 @@ var _ = Describe("The exporter", func() {
 			Expect(startWith(overGRPC("receiver-0:65536"))).To(MatchError(statefulloadbalancingexporter.ErrReceiverAddress))
 		})
 
+		It("refuses to start with a compression gRPC cannot use, such as lz4, even before any receiver is known", func() {
+			Expect(startWith(func(c *statefulloadbalancingexporter.Config) {
+				overGRPC()(c)
+				onDNS(c)
+				compressWith(c, "lz4")
+			})).To(MatchError(ContainSubstring("lz4")))
+		})
+
+		It("refuses to start when its authenticator is missing, even before any receiver is known", func() {
+			Expect(startWith(func(c *statefulloadbalancingexporter.Config) {
+				overGRPC()(c)
+				onDNS(c)
+				authOf(c).AuthenticatorID = component.MustNewID("missingauth")
+			})).To(MatchError(ContainSubstring("missingauth")))
+		})
+
 		It("refuses to start when its TLS settings cannot be loaded", func() {
 			Expect(startWith(func(c *statefulloadbalancingexporter.Config) {
 				overGRPC("receiver-0:4317")(c)
-				c.TLS.Insecure = false
-				c.TLS.CAFile = "/no/such/ca.pem"
+				tlsOf(c).Insecure = false
+				tlsOf(c).CAFile = "/no/such/ca.pem"
 			})).To(HaveOccurred())
 		})
 	})
@@ -250,8 +273,20 @@ var _ = Describe("The exporter", func() {
 				Expect(sut.CallKinds()).To(Equal([]string{"", "fence", "probe"}))
 			})
 
+			It("sends compressed with each kind the Collector's client offers, with fence calls still not compressed (Q4, Peter, 2026-12-14)", func() {
+				kinds := map[string][]string{"http": {"zstd", "snappy", "deflate", "lz4"}, "grpc": {"zstd", "snappy"}}[protocol]
+				for _, kind := range kinds {
+					// A compressed fence call is not empty, and the guard would
+					// not open: delivery shows it went out as it should.
+					sut = forTunedExporterOver(protocol, "traces", func(c *statefulloadbalancingexporter.Config) { compressWith(c, kind) }, "route")
+					sut.Send("a")
+					Eventually(sut.Delivered).Should(ConsistOf("a"), kind)
+					Expect(sut.Encodings()).To(ConsistOf(kind))
+				}
+			})
+
 			It("sends without compression when told to", func() {
-				sut = forTunedExporterOver(protocol, "traces", func(c *statefulloadbalancingexporter.Config) { c.Compression = "none" }, "route")
+				sut = forTunedExporterOver(protocol, "traces", func(c *statefulloadbalancingexporter.Config) { compressWith(c, "none") }, "route")
 				sut.Send("a")
 				Eventually(sut.Delivered).Should(ConsistOf("a"))
 				Expect(sut.Encodings()).To(ConsistOf(""))
@@ -496,7 +531,7 @@ var _ = Describe("The exporter", func() {
 		})
 
 		It("refuses to start when its TLS settings cannot be loaded", func() {
-			Expect(startWith(func(c *statefulloadbalancingexporter.Config) { c.TLS.CAFile = "/no/such/ca.pem" })).To(HaveOccurred())
+			Expect(startWith(func(c *statefulloadbalancingexporter.Config) { tlsOf(c).CAFile = "/no/such/ca.pem" })).To(HaveOccurred())
 		})
 
 		It("refuses to start when the queue's storage extension is missing", func() {
@@ -638,7 +673,19 @@ type exporterSUT struct {
 	redirects int
 	held      chan struct{}
 	keys      map[string][]byte
+	// extensions are the Collector's extensions besides the storage, such
+	// as an authenticator.
+	extensions map[component.ID]component.Component
+	// asked, when its name is set, is the header every receiver asks for
+	// before the guard, as an auth extension in front of it does: a call
+	// without it is refused. signed and unsigned are the kinds of call that
+	// came with it and without it.
+	asked            askedHeader
+	signed, unsigned map[string]bool
 }
+
+// askedHeader is a header a receiver asks for, and its value.
+type askedHeader struct{ name, value string }
 
 type delivery struct {
 	label    string
@@ -760,6 +807,13 @@ func forExporters(protocol string, signals []string, tune func(*statefulloadbala
 }
 
 func forExportersOn(storage *memoryStorage, last ring.Version, protocol string, signals []string, tune func(*statefulloadbalancingexporter.Config), routingKey []string) *exporterSUT {
+	s := newExporterSUT(storage, last, protocol, signals, tune, routingKey)
+	s.run()
+	return s
+}
+
+// newExporterSUT is an SUT whose receivers and exporters have not started.
+func newExporterSUT(storage *memoryStorage, last ring.Version, protocol string, signals []string, tune func(*statefulloadbalancingexporter.Config), routingKey []string) *exporterSUT {
 	s := &exporterSUT{
 		storage: storage, last: last,
 		protocol: protocol, signals: signals, routingKey: routingKey, tune: tune,
@@ -771,6 +825,11 @@ func forExportersOn(storage *memoryStorage, last ring.Version, protocol string, 
 		tune(headers)
 	}
 	s.versionHeader, s.tokenHeader, s.callKindHeader = headers.VersionHeader, headers.StartTokenHeader, headers.CallKindHeader
+	return s
+}
+
+// run starts four receivers and the exporters with receivers 0 and 1.
+func (s *exporterSUT) run() {
 	for range 4 {
 		s.receivers = append(s.receivers, s.startReceiver())
 	}
@@ -779,7 +838,6 @@ func forExportersOn(storage *memoryStorage, last ring.Version, protocol string, 
 		s.Release()
 		s.shutDownAll()
 	})
-	return s
 }
 
 // start makes a new factory, as a Collector process that starts, and
@@ -830,7 +888,7 @@ func (s *exporterSUT) startOnFactory(receivers ...int) {
 	s.lock.Lock()
 	s.ageReader = reader
 	s.lock.Unlock()
-	host := hostWith(map[component.ID]component.Component{storageID(): s.storage})
+	host := hostWith(s.extensionsWithStorage())
 	s.running = map[string]component.Component{}
 	for _, signal := range s.signals {
 		var running component.Component
@@ -1004,7 +1062,7 @@ func (s *exporterSUT) shutDownAll() {
 
 func validConfig(factory exporter.Factory) *statefulloadbalancingexporter.Config {
 	config := factory.CreateDefaultConfig().(*statefulloadbalancingexporter.Config)
-	config.Protocol = "http"
+	config.HTTP.GetOrInsertDefault()
 	config.Receivers.Static = []string{"http://receiver-0:4318"}
 	config.Store.InMemory = &statefulloadbalancingexporter.InMemoryConfig{}
 	config.RoutingKey.Default = []string{"route"}
@@ -1015,12 +1073,47 @@ func validConfig(factory exporter.Factory) *statefulloadbalancingexporter.Config
 // overGRPC sends over grpc, without TLS, to addresses when given.
 func overGRPC(addresses ...string) func(*statefulloadbalancingexporter.Config) {
 	return func(c *statefulloadbalancingexporter.Config) {
-		c.Protocol = "grpc"
-		c.TLS.Insecure = true
+		overProtocol(c, "grpc")
+		tlsOf(c).Insecure = true
 		if len(addresses) > 0 {
 			c.Receivers.Static = addresses
 		}
 	}
+}
+
+// overProtocol gives the config the client block of protocol, http or
+// grpc, with the Collector's defaults, and takes the other out.
+func overProtocol(c *statefulloadbalancingexporter.Config, protocol string) {
+	defaults := statefulloadbalancingexporter.NewFactory().CreateDefaultConfig().(*statefulloadbalancingexporter.Config)
+	c.HTTP, c.GRPC = defaults.HTTP, defaults.GRPC
+	if protocol == "grpc" {
+		c.GRPC.GetOrInsertDefault()
+	} else {
+		c.HTTP.GetOrInsertDefault()
+	}
+}
+
+// tlsOf is the TLS settings of the config's client block.
+func tlsOf(c *statefulloadbalancingexporter.Config) *configtls.ClientConfig {
+	if c.GRPC.HasValue() {
+		return &c.GRPC.Get().TLS
+	}
+	return &c.HTTP.Get().TLS
+}
+
+// compressWith sets the compression of the config's client block.
+func compressWith(c *statefulloadbalancingexporter.Config, kind string) {
+	if c.GRPC.HasValue() {
+		c.GRPC.Get().Compression = configcompression.Type(kind)
+		return
+	}
+	c.HTTP.Get().Compression = configcompression.Type(kind)
+}
+
+// onDNS finds the receivers by DNS, so none is known at start.
+func onDNS(c *statefulloadbalancingexporter.Config) {
+	c.Receivers.Static = nil
+	c.Receivers.DNS = &statefulloadbalancingexporter.DNSReceiversConfig{Hostname: "receivers.invalid", Port: 4317, Interval: time.Hour, Timeout: time.Second}
 }
 
 func withAddresses(addresses ...string) func(*statefulloadbalancingexporter.Config) {
@@ -1727,6 +1820,53 @@ func (s *exporterSUT) noteCallKind(kind string) {
 	s.callKinds[kind] = true
 }
 
+// noteAsked says whether a call of kind came with the asked header, and
+// notes its kind as signed or unsigned. Every call passes when no header
+// is asked for.
+func (s *exporterSUT) noteAsked(kind string, values []string) bool {
+	if s.asked.name == "" {
+		return true
+	}
+	signed := slices.Equal(values, []string{s.asked.value})
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	if s.signed == nil {
+		s.signed, s.unsigned = map[string]bool{}, map[string]bool{}
+	}
+	if signed {
+		s.signed[kind] = true
+	} else {
+		s.unsigned[kind] = true
+	}
+	return signed
+}
+
+// SignedCallKinds lists the kinds of call that came with the asked
+// header, as the call kind header names them; "" for a data call.
+func (s *exporterSUT) SignedCallKinds() []string {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	return slices.Sorted(maps.Keys(s.signed))
+}
+
+// UnsignedCallKinds lists the kinds of call refused for coming without
+// the asked header.
+func (s *exporterSUT) UnsignedCallKinds() []string {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	return slices.Sorted(maps.Keys(s.unsigned))
+}
+
+// extensionsWithStorage are the SUT's extensions, its storage among them.
+func (s *exporterSUT) extensionsWithStorage() map[component.ID]component.Component {
+	extensions := maps.Clone(s.extensions)
+	if extensions == nil {
+		extensions = map[component.ID]component.Component{}
+	}
+	extensions[storageID()] = s.storage
+	return extensions
+}
+
 func (s *exporterSUT) Encodings() []string {
 	s.lock.Lock()
 	defer s.lock.Unlock()
@@ -1748,6 +1888,10 @@ func (s *exporterSUT) startReceiver() *fakeReceiver {
 			s.receiveHTTP(receiver, w, r)
 		}))
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !s.noteAsked(r.Header.Get(s.callKindHeader), r.Header.Values(s.asked.name)) {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
 			s.noteCallKind(r.Header.Get(s.callKindHeader))
 			guarded.ServeHTTP(w, r)
 		}))
@@ -1786,7 +1930,7 @@ func (s *exporterSUT) startReceiverOnSocket() *fakeReceiver {
 func (s *exporterSUT) serveGRPC(receiver *fakeReceiver, listener net.Listener) {
 	guard := receiver.guard
 	server := grpc.NewServer(grpc.StatsHandler(encodingRecorder{s}),
-		grpc.UnaryInterceptor(guardInterceptor(guard, s.versionHeader, s.tokenHeader)))
+		grpc.ChainUnaryInterceptor(s.askInterceptor(), guardInterceptor(guard, s.versionHeader, s.tokenHeader)))
 	fake := &grpcReceiver{s: s, receiver: receiver}
 	ptraceotlp.RegisterGRPCServer(server, fake)
 	pmetricotlp.RegisterGRPCServer(server, &grpcMetrics{grpcReceiver: fake})
@@ -1954,6 +2098,19 @@ func (encodingRecorder) TagConn(ctx context.Context, _ *stats.ConnTagInfo) conte
 
 func (encodingRecorder) HandleConn(context.Context, stats.ConnStats) {}
 
+// askInterceptor refuses a call without the asked header, as an auth
+// extension in front of the guard does.
+func (s *exporterSUT) askInterceptor() grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, request any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		incoming, _ := metadata.FromIncomingContext(ctx)
+		kind := strings.Join(incoming.Get(strings.ToLower(s.callKindHeader)), ",")
+		if !s.noteAsked(kind, incoming.Get(strings.ToLower(s.asked.name))) {
+			return nil, status.Error(codes.Unauthenticated, "no token")
+		}
+		return handler(ctx, request)
+	}
+}
+
 // guardInterceptor puts the real guard in front of a fake gRPC receiver,
 // as the ring_guard extension does: an export without the version passes,
 // naming the floor and a closed guard's start token, an empty export is a
@@ -2004,10 +2161,29 @@ func guardInterceptor(guard *receiver.Guard, versionHeader, tokenHeader string) 
 func (s *exporterSUT) readBody(r *http.Request) []byte {
 	var reader io.Reader = r.Body
 	encoding := r.Header.Get("Content-Encoding")
-	if encoding == "gzip" {
+	switch encoding {
+	case "gzip":
 		unzipped, err := gzip.NewReader(r.Body)
 		Expect(err).NotTo(HaveOccurred())
 		reader = unzipped
+	case "deflate":
+		inflated, err := zlib.NewReader(r.Body)
+		Expect(err).NotTo(HaveOccurred())
+		reader = inflated
+	case "zstd":
+		decoder, err := zstd.NewReader(r.Body)
+		Expect(err).NotTo(HaveOccurred())
+		defer decoder.Close()
+		reader = decoder
+	case "lz4":
+		reader = lz4.NewReader(r.Body)
+	case "snappy":
+		// The Collector's client sends snappy as one block, not framed.
+		packed, err := io.ReadAll(r.Body)
+		Expect(err).NotTo(HaveOccurred())
+		unpacked, err := snappy.Decode(nil, packed)
+		Expect(err).NotTo(HaveOccurred())
+		reader = bytes.NewReader(unpacked)
 	}
 	s.lock.Lock()
 	s.encodings[encoding] = true

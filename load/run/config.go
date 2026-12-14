@@ -65,7 +65,7 @@ func CollectorConfig(line Line, setup Setup) []byte {
 			"http": map[string]any{"endpoint": "127.0.0.1:" + strconv.Itoa(setup.IngestPort)},
 		}}},
 		"exporters": map[string]any{"stateful_loadbalancing": map[string]any{
-			"protocol":    "http",
+			"http":        map[string]any{},
 			"receivers":   receivers,
 			"store":       map[string]any{"in_memory": map[string]any{}},
 			"routing_key": map[string]any{"default": []string{batch.KeyAttribute}, "traces": []string{"trace_id"}},

@@ -13,7 +13,6 @@ import (
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
 	"go.opentelemetry.io/collector/component"
-	"go.opentelemetry.io/collector/config/confighttp"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/pprofile"
@@ -92,10 +91,10 @@ func newHTTPTransport(ctx context.Context, host component.Host, telemetry compon
 			return nil, err
 		}
 	}
-	settings := confighttp.NewDefaultClientConfig()
+	// The http block holds the Collector's client settings; auth wraps the
+	// whole client, so data, probe and fence calls all carry it.
+	settings := *config.HTTP.Get()
 	settings.Timeout = config.Timeout
-	settings.Compression = config.Compression
-	settings.TLS = config.TLS
 	client, err := settings.ToClient(ctx, host.GetExtensions(), telemetry)
 	if err != nil {
 		return nil, err

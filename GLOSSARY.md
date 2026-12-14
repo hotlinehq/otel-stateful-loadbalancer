@@ -116,6 +116,16 @@ _Avoid_: cutover, flip, reload
 A receiver that can never accept a request again. Service discovery says which are gone, not the store. In Kubernetes: its pod object is deleted, not merely not ready. With `dns`, `dns_srv` or `file`: the last good lookup or read no longer lists it. A `static` receiver is never known to be gone.
 _Avoid_: down, dead, unhealthy, removed
 
+## Signing in
+
+**Client block**:
+The exporter's `http` or `grpc` setting: the Collector's own client settings for that protocol, the same for every receiver.
+_Avoid_: protocol settings, otlp settings
+
+**Auth extension**:
+A Collector extension that adds credentials, such as a token, to every call the exporter makes, named in the client block's `auth.authenticator`. On a receiver, one checks them before `ring_guard` runs.
+_Avoid_: authorizer, login
+
 ## Store
 
 **Store**:

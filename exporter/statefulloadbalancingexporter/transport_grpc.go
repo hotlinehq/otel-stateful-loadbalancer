@@ -13,8 +13,6 @@ import (
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
 	"go.opentelemetry.io/collector/component"
-	"go.opentelemetry.io/collector/config/configcompression"
-	"go.opentelemetry.io/collector/config/configgrpc"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
 	"go.opentelemetry.io/collector/pdata/pmetric"
@@ -27,8 +25,9 @@ import (
 	"google.golang.org/grpc/metadata"
 )
 
-// protocolGRPC is OTLP over gRPC.
-const protocolGRPC = "grpc"
+// trialAddress is where the connection built at start to check the
+// settings would go; it never makes a call.
+const trialAddress = "localhost:4317"
 
 // grpcTransport is OTLP over gRPC: one connection per receiver, the
 // version in the call's metadata. Only an OK answer counts as delivered.
@@ -60,18 +59,9 @@ func newGRPCTransport(ctx context.Context, host component.Host, telemetry compon
 			return nil, fmt.Errorf("%w: %q", ErrReceiverAddress, address)
 		}
 	}
-	// Connections open later, as receivers come; a TLS setting that
-	// cannot be loaded is refused now.
-	if _, err := config.TLS.LoadTLSConfig(ctx); err != nil {
-		return nil, err
-	}
-	settings := configgrpc.NewDefaultClientConfig()
-	settings.TLS = config.TLS
-	if config.Compression != compressNone {
-		settings.Compression = config.Compression
-	} else {
-		settings.Compression = configcompression.Type("")
-	}
+	// The grpc block holds the Collector's client settings; auth goes on
+	// each connection, so data, probe and fence calls all carry it.
+	settings := *config.GRPC.Get()
 	t := &grpcTransport{
 		versionHeader:  strings.ToLower(config.VersionHeader),
 		tokenHeader:    strings.ToLower(config.StartTokenHeader),
@@ -87,6 +77,16 @@ func newGRPCTransport(ctx context.Context, host component.Host, telemetry compon
 		},
 		connections: map[string]connection{},
 	}
+	// Connections open later, as receivers come. One built now, and closed
+	// unused, refuses at start what any would refuse: TLS settings that
+	// cannot be loaded, a compression gRPC cannot use, a missing
+	// authenticator. gRPC dials only on the first call.
+	trial, err := t.dial(trialAddress)
+	if err != nil {
+		return nil, err
+	}
+	// Closing a connection the first time cannot fail.
+	_ = trial.Close()
 	// A static address gRPC cannot dial is refused now, not at each send.
 	for _, address := range config.Receivers.Static {
 		if _, err := t.connectionTo(address); err != nil {

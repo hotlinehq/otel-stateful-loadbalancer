@@ -8,6 +8,7 @@ import (
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/config/configcompression"
+	"go.opentelemetry.io/collector/config/configopaque"
 	"go.opentelemetry.io/collector/config/configstorage"
 	"go.opentelemetry.io/collector/confmap"
 	"go.opentelemetry.io/collector/exporter"
@@ -31,15 +32,16 @@ var _ = Describe("The exporter's settings", func() {
 		Expect(componenttest.CheckConfigStruct(sut.Default())).To(Succeed())
 	})
 
-	It("names the header x-ring-version, waits 5 seconds and compresses with gzip by default", func() {
+	It("names the header x-ring-version, waits 5 seconds and compresses with gzip by default, over either protocol", func() {
 		Expect(sut.Default().VersionHeader).To(Equal("x-ring-version"))
 		Expect(sut.Default().Timeout.Seconds()).To(Equal(5.0))
-		Expect(sut.Default().Compression).To(Equal(configcompression.TypeGzip))
+		Expect(sut.FromYAML(map[string]any{"http": map[string]any{}}).HTTP.Get().Compression).To(Equal(configcompression.TypeGzip))
+		Expect(sut.OverGRPCFromYAML(map[string]any{}).GRPC.Get().Compression).To(Equal(configcompression.TypeGzip))
 	})
 
 	It("reads the YAML of the README", func() {
 		config := sut.FromYAML(map[string]any{
-			"protocol":    "http",
+			"http":        map[string]any{"tls": map[string]any{"insecure": true}},
 			"receivers":   map[string]any{"static": []any{"http://a:4318", "http://b:4318"}},
 			"store":       map[string]any{"in_memory": map[string]any{}},
 			"routing_key": map[string]any{"default": []any{"service.instance.id", "domain", "route"}, "traces": []any{"trace_id"}},
@@ -56,14 +58,60 @@ var _ = Describe("The exporter's settings", func() {
 		Expect(sut.Valid().Validate()).To(Succeed())
 	})
 
-	It("needs the protocol stated: grpc or http", func() {
-		config := sut.Valid()
-		config.Protocol = ""
-		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrProtocol))
-		config.Protocol = "udp"
-		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrProtocol))
-		config.Protocol = "grpc"
-		Expect(config.Validate()).To(Succeed())
+	It("needs the protocol stated: an http or a grpc block, exactly one (Q1, Peter, 2026-12-14)", func() {
+		Expect(sut.Default().Validate()).To(MatchError(statefulloadbalancingexporter.ErrProtocol))
+		Expect(sut.OverGRPCFromYAML(map[string]any{}).Validate()).To(Succeed())
+		Expect(sut.OverGRPCFromYAML(nil).Validate()).To(Succeed(), "grpc: with nothing under it takes the defaults")
+		Expect(sut.FromYAML(map[string]any{"grpc": map[string]any{}}).Validate()).To(MatchError(statefulloadbalancingexporter.ErrProtocol))
+	})
+
+	It("refuses the old protocol, tls and compression keys, which now live in the http or grpc block", func() {
+		for _, key := range []string{"protocol", "tls", "compression"} {
+			Expect(sut.ReadYAML(map[string]any{key: "http"})).NotTo(Succeed(), key)
+		}
+	})
+
+	It("reads the Collector's client settings for each protocol: auth, headers, tls, compression and the rest", func() {
+		block := map[string]any{
+			"auth":        map[string]any{"authenticator": "bearertokenauth"},
+			"headers":     map[string]any{"x-tenant": "blue"},
+			"tls":         map[string]any{"ca_file": "ca.pem"},
+			"compression": "zstd",
+		}
+		overHTTP := sut.FromYAML(map[string]any{"http": block})
+		Expect(overHTTP.Validate()).To(Succeed())
+		Expect(overHTTP.HTTP.Get().Auth.Get().AuthenticatorID).To(Equal(component.MustNewID("bearertokenauth")))
+		Expect(overHTTP.HTTP.Get().Headers).To(Equal(configopaque.MapList{{Name: "x-tenant", Value: "blue"}}))
+		Expect(overHTTP.HTTP.Get().TLS.CAFile).To(Equal("ca.pem"))
+		Expect(overHTTP.HTTP.Get().Compression).To(Equal(configcompression.TypeZstd))
+		Expect(overHTTP.HTTP.Get().ForceAttemptHTTP2).To(BeTrue(), "the Collector's defaults stay under what the YAML sets")
+		overGRPC := sut.OverGRPCFromYAML(block)
+		Expect(overGRPC.Validate()).To(Succeed())
+		Expect(overGRPC.GRPC.Get().Auth.Get().AuthenticatorID).To(Equal(component.MustNewID("bearertokenauth")))
+		Expect(overGRPC.GRPC.Get().Headers).To(Equal(configopaque.MapList{{Name: "x-tenant", Value: "blue"}}))
+		Expect(overGRPC.GRPC.Get().BalancerName).To(Equal("round_robin"), "the Collector's defaults stay under what the YAML sets")
+	})
+
+	It("refuses an endpoint in either block: the receivers list decides each call's address (Q2, Peter, 2026-12-14)", func() {
+		Expect(sut.FromYAML(map[string]any{"http": map[string]any{"endpoint": "http://a:4318"}}).Validate()).
+			To(MatchError(statefulloadbalancingexporter.ErrEndpoint))
+		Expect(sut.OverGRPCFromYAML(map[string]any{"endpoint": "a:4317"}).Validate()).
+			To(MatchError(statefulloadbalancingexporter.ErrEndpoint))
+	})
+
+	It("refuses a timeout in the http block: the timeout at the top holds for both protocols (Q5, Peter, 2026-12-14)", func() {
+		Expect(sut.FromYAML(map[string]any{"http": map[string]any{"timeout": "1s"}}).Validate()).
+			To(MatchError(statefulloadbalancingexporter.ErrHTTPTimeout))
+	})
+
+	It("refuses a fixed header named as one of the ring's own headers, in any case, over either protocol (Q3, Peter, 2026-12-14)", func() {
+		for _, name := range []string{"x-ring-version", "X-Ring-Start", "x-RING-call"} {
+			headers := map[string]any{"headers": map[string]any{"x-tenant": "blue", name: "7"}}
+			Expect(sut.FromYAML(map[string]any{"http": headers}).Validate()).To(MatchError(statefulloadbalancingexporter.ErrFixedHeader), name)
+			Expect(sut.OverGRPCFromYAML(headers).Validate()).To(MatchError(statefulloadbalancingexporter.ErrFixedHeader), name)
+		}
+		renamed := sut.FromYAML(map[string]any{"version_header": "x-v", "http": map[string]any{"headers": map[string]any{"x-v": "7"}}})
+		Expect(renamed.Validate()).To(MatchError(statefulloadbalancingexporter.ErrFixedHeader))
 	})
 
 	It("needs the receivers' addresses", func() {
@@ -282,12 +330,11 @@ var _ = Describe("The exporter's settings", func() {
 		Expect(config.Validate()).To(Succeed())
 	})
 
-	It("compresses with gzip or not at all", func() {
-		config := sut.Valid()
-		config.Compression = configcompression.Type("none")
-		Expect(config.Validate()).To(Succeed())
-		config.Compression = configcompression.TypeZstd
-		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrCompression))
+	It("takes every compression the Collector's client takes, and refuses one it does not know (Q4, Peter, 2026-12-14)", func() {
+		for _, kind := range []string{"none", "gzip", "zstd", "snappy", "deflate", "lz4"} {
+			Expect(sut.FromYAML(map[string]any{"http": map[string]any{"compression": kind}}).Validate()).To(Succeed(), kind)
+		}
+		Expect(sut.ReadYAML(map[string]any{"http": map[string]any{"compression": "brotli"}})).NotTo(Succeed())
 	})
 
 	It("needs a timeout above zero", func() {
@@ -344,7 +391,20 @@ func (s configSUT) Default() *statefulloadbalancingexporter.Config {
 func (s configSUT) FromYAML(settings map[string]any) *statefulloadbalancingexporter.Config {
 	config := s.Valid()
 	config.RoutingKey = statefulloadbalancingexporter.RoutingKeyConfig{}
+	if _, ok := settings["routing_key"]; !ok {
+		config.RoutingKey.Default = []string{"route"}
+	}
 	Expect(confmap.NewFromStringMap(settings).Unmarshal(config)).WithOffset(1).To(Succeed())
+	return config
+}
+
+// OverGRPCFromYAML reads a grpc block as the Collector reads its YAML
+// file, over the required settings of Valid with its http block taken out.
+func (s configSUT) OverGRPCFromYAML(block any) *statefulloadbalancingexporter.Config {
+	config := s.Valid()
+	config.HTTP = s.Default().HTTP
+	config.Receivers.Static = []string{"a:4317"}
+	Expect(confmap.NewFromStringMap(map[string]any{"grpc": block}).Unmarshal(config)).WithOffset(1).To(Succeed())
 	return config
 }
 
@@ -356,7 +416,7 @@ func (s configSUT) ReadYAML(settings map[string]any) error {
 // Valid is the default config plus every required setting.
 func (s configSUT) Valid() *statefulloadbalancingexporter.Config {
 	config := s.Default()
-	config.Protocol = "http"
+	config.HTTP.GetOrInsertDefault()
 	config.Receivers.Static = []string{"http://a:4318"}
 	config.Store.InMemory = &statefulloadbalancingexporter.InMemoryConfig{}
 	config.RoutingKey.Default = []string{"route"}
