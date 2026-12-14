@@ -10,6 +10,7 @@ Decisions already made, so a new session does not dig through old threads and pu
 - The build order, one pull request per step: [docs/work-plan.md](docs/work-plan.md).
 - Architecture: the README picture and the C4 model, [architecture/README.md](architecture/README.md). Update both when a part is added, removed or renamed.
 - How to work and test: [CLAUDE.md](CLAUDE.md).
+- Every test, new or changed, uses the SUT pattern: one `<area>SUT` struct per `Describe` or `Context`, with `for...` methods to build it and domain words to act and answer, never a shared value or a loose helper in the test body (Peter, 2026-12-14, after a Hotline pull request missed it). How: the [`sut-tests` skill](.claude/skills/sut-tests/SKILL.md).
 - Ask Peter every question with the decomplect skill, in its Interview shape (as CLAUDE.md describes): one numbered question per message, context, the pick and a tradeoff table. Never a multiple choice card (Peter, 2026-12-09).
 
 ## Decisions by topic
