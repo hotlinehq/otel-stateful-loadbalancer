@@ -81,8 +81,16 @@ A receiver raises its floor to a version and so refuses everything older.
 _Avoid_: lock, freeze, drain
 
 **Fence call**:
-An empty OTLP request from the proposer to one receiver, carrying only the version header (and, to open a started receiver, its start token). The receiver fences, then answers 200; the 200 is its acknowledgement.
-_Avoid_: ping, probe, control message, ack (on its own: say "answered the fence call")
+An empty OTLP request from the proposer to one receiver, carrying only the version header (and, to open a started receiver, its start token). The receiver fences, then answers 200; the 200 is its acknowledgement. Sent only while a ring change is pending, to the receivers of the ring in use.
+_Avoid_: ping, control message, ack (on its own: say "answered the fence call")
+
+**Probe call**:
+An empty OTLP request from the proposer to one receiver without the version header, every 2 seconds. It changes nothing: the receiver passes it to the service and names its floor and, while closed, its start token, so the proposer learns which receivers are up and which need opening. Like a Kafka broker's heartbeat, but asked for by the proposer.
+_Avoid_: ping, health check, heartbeat
+
+**Call kind header**:
+The header the proposer marks its calls with: `x-ring-call: probe` or `x-ring-call: fence`. Guards do not read it yet; it lets a service or a log tell these calls apart.
+_Avoid_: probe flag, marker
 
 **Start token**:
 A random value a receiver picks each time it starts. A started receiver is closed, refusing every request with a version header, until a fence call carrying its current token opens it. Like Kafka's broker epoch.
@@ -135,7 +143,7 @@ A write that happens only if the store still holds what the writer read; otherwi
 _Avoid_: CAS (spell it out), optimistic lock, conditional update
 
 **Round**:
-One turn of the proposer: a fence call to each receiver that is due, opening the closed ones, then a commit or a proposal. One every 2 seconds, or at once after a round that wrote the store.
+One turn of the proposer: a probe call to each receiver that is due, the fence calls a pending change needs, opening the closed ones, then a commit or a proposal. One every 2 seconds, or at once after a round that wrote the store.
 _Avoid_: tick, loop, heartbeat
 
 **Wanted receivers**:
@@ -145,6 +153,20 @@ _Avoid_: desired, target, members
 **Fresh read**:
 A read from the store itself, never from a cache. The proposer makes one after it gets a start token and before it opens that receiver.
 _Avoid_: sync, refresh
+
+## Model check
+
+**Model**:
+The algorithm written in TLA+ (`docs/tla/RingSwitch.tla`), small enough for the model checker, TLC, to try every order of its steps.
+_Avoid_: spec (that is `docs/spec.md`)
+
+**Trace**:
+The log of one test run of the real code: one JSON line per step, named as the model names it, with the state the code shows after it. The trace check has TLC follow each trace through the model. Not an OpenTelemetry trace; say "trace of a run" where both could be meant.
+_Avoid_: event log, history
+
+**Seed**:
+The number that picks every step of one test run, so the same seed takes the same steps.
+_Avoid_: random run
 
 ## Load test
 

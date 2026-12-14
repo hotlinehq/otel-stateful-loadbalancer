@@ -505,8 +505,13 @@ func readTraces(r *http.Request) ptrace.Traces {
 }
 
 // receive records each span's label, as delivered to the pod.
+// receive records what reached a pod's service. A call without the version
+// is a probe call, passed through, and records nothing.
 func (s *kubernetesSUT) receive(pod, versionText string, traces ptrace.Traces) {
 	defer GinkgoRecover()
+	if versionText == "" {
+		return
+	}
 	version, err := ring.ParseVersion(versionText)
 	Expect(err).NotTo(HaveOccurred())
 	s.lock.Lock()

@@ -115,6 +115,14 @@ var _ = Describe("The ring guard extension on a gRPC server", func() {
 		Expect(sut.Send(8)).To(Equal(codes.Unavailable))
 	})
 
+	It("names the start token while closed on a probe call, an empty export without the version, and passes it to the service", func() {
+		Expect(sut.Probe()).NotTo(BeEmpty())
+		Expect(sut.ServiceGot()).To(Equal(1))
+		sut.OpenAt(8)
+		Expect(sut.Probe()).To(BeEmpty())
+		Expect(sut.Send(8)).To(Equal(codes.OK))
+	})
+
 	It("passes an export without the version, as a sender that does not route by ring (spec rule 6)", func() {
 		Expect(sut.SendWithMetadata()).To(Equal(codes.OK))
 		Expect(sut.ServiceGot()).To(Equal(1))
@@ -211,6 +219,13 @@ func firstValue(md metadata.MD, name string) string {
 		return ""
 	}
 	return values[0]
+}
+
+// Probe sends a probe call, marked as the proposer marks it, and gives the
+// start token the answer names, if any.
+func (s *grpcGuardSUT) Probe() string {
+	_, answer := s.export(ptraceotlp.NewExportRequest(), []string{"x-ring-call", "probe"})
+	return firstValue(answer, s.tokenHeader)
 }
 
 // FenceWithToken sends a fence call at v carrying token.

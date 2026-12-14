@@ -10,7 +10,7 @@ MODULES = . exporter/statefulloadbalancingexporter extension/ringguardextension 
 CORE = github.com/hotlinehq/otel-stateful-loadbalancer
 BUILDER = $(shell go env GOPATH)/bin/builder
 
-.PHONY: test cover lint ocb-check contrib image upstream builder manifest-check tla-break tla-safety tla-check load load-build load-collector load-k6 load-runner load-test load-compare
+.PHONY: test cover lint ocb-check contrib image upstream builder manifest-check tla-break tla-safety tla-check tla-trace load load-build load-collector load-k6 load-runner load-test load-compare
 
 # test runs every module's tests with the race detector, on every pull
 # request (Peter, 2026-12-09, Q2), and gathers coverage in cover.out.
@@ -105,6 +105,18 @@ tla-check: docs/tla/tla2tools.jar
 TLA_TOOLS_VERSION = 1.8.0
 docs/tla/tla2tools.jar:
 	curl -fsSL -o $@ https://github.com/tlaplus/tlaplus/releases/download/v$(TLA_TOOLS_VERSION)/tla2tools.jar
+
+# The TLA+ Community Modules, for the Json module that reads a trace.
+COMMUNITY_MODULES_VERSION = 202612012002
+docs/tla/CommunityModules-deps.jar:
+	curl -fsSL -o $@ https://github.com/tlaplus/CommunityModules/releases/download/$(COMMUNITY_MODULES_VERSION)/CommunityModules-deps.jar
+
+# tla-trace runs the real proposer, guards and store for seeds 1 to SEEDS
+# (default 200), writes a trace of each run, and has the model checker
+# follow each through RingSwitch.tla; it runs on every pull request
+# (docs/tla/trace/README.md). More by hand: make tla-trace SEEDS=2000
+tla-trace: docs/tla/tla2tools.jar docs/tla/CommunityModules-deps.jar
+	docs/tla/trace/check.sh $(SEEDS)
 
 # The load test (load/README.md, docs/decisions/load-test.md). load-build
 # builds what it runs: the Collector it measures (load/otelcol.yaml), k6

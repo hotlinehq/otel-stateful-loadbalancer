@@ -92,6 +92,6 @@ for c in break-*.cfg; do java -cp tla2tools.jar tlc2.TLC -deadlock -config $c Ri
 
 ## What it does not cover
 
-- It checks the algorithm, not the Go code. The code needs its own fault tests (frozen sender, killed proposer, restarting receiver).
+- It checks the algorithm, not the Go code. The trace check ([trace/README.md](trace/README.md)) checks runs of the proposer, the guard and the in-memory store against this model on every pull request; the rest of the code needs its own fault tests (frozen sender, killed proposer, restarting receiver).
 - The store is modelled as correct, and each write as one atomic compare-and-swap. A store that cannot check and write as one step breaks this.
 - Small sizes only. The rules do not depend on the sizes, but that is an argument, not a proof.

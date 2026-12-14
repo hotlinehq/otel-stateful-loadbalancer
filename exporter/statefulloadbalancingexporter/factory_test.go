@@ -271,6 +271,17 @@ var _ = Describe("The exporter's settings", func() {
 		Expect(config.Validate()).To(Succeed())
 	})
 
+	It("refuses a call kind header name the guard would refuse, or the name of either other header", func() {
+		config := sut.Valid()
+		Expect(config.CallKindHeader).To(Equal("x-ring-call"))
+		for _, name := range []string{"", "ring-call", "x-ring call", "X-Ring-Version", "x-ring-start"} {
+			config.CallKindHeader = name
+			Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrCallKindHeader), name)
+		}
+		config.CallKindHeader = "x-call"
+		Expect(config.Validate()).To(Succeed())
+	})
+
 	It("compresses with gzip or not at all", func() {
 		config := sut.Valid()
 		config.Compression = configcompression.Type("none")

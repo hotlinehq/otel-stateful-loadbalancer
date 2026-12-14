@@ -1,8 +1,8 @@
 // Package proposer holds the rules of the one process that changes the
-// ring (docs/spec.md, "Changing the ring"): it fences every receiver, opens
+// ring (docs/spec.md, "Changing the ring"): it probes every receiver, opens
 // receivers that started closed, proposes a new ring when the wanted
-// receivers change, and commits it once every receiver of the old ring has
-// fenced at the new version or is gone. The caller holds the proposer role
+// receivers change, fences the old ring's receivers at the new version, and
+// commits once each has fenced or is gone. The caller holds the proposer role
 // and calls Round every 2 seconds (docs/decisions/store.md, decision 13).
 // It uses only Go's standard library, so another store can reuse it.
 package proposer
@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"hash/crc32"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -21,7 +22,7 @@ import (
 
 // The times of store decision 13, Kafka's broker heartbeat defaults.
 const (
-	// Interval is how often each receiver gets a fence call: the caller
+	// Interval is how often each receiver gets a probe call: the caller
 	// calls Round this often.
 	Interval = 2 * time.Second
 	// downAfter is how long a receiver can go without an answer before it
@@ -42,6 +43,10 @@ type Store interface {
 type Receivers interface {
 	// Wanted lists the receivers that should make up the ring.
 	Wanted() []string
+	// Probe asks a receiver, with a call that changes nothing, for its
+	// start token, which it names while it is closed. An error means it
+	// did not answer.
+	Probe(ctx context.Context, receiver string) (startToken string, err error)
 	// Fence sends a receiver a fence call at version v, carrying its start
 	// token or "". fenced is true when it answered 200; startToken is the
 	// token it names while it is closed. An error means it did not answer.
@@ -74,11 +79,11 @@ func New(s Store, receivers Receivers, shards int) *Proposer {
 	return &Proposer{store: s, receivers: receivers, shards: shards, health: map[string]*health{}, fencedAt: map[string]ring.Version{}}
 }
 
-// Round does one round at time now: it fences every receiver that is due,
-// opens those that are closed, then commits the pending change or proposes
-// a new one. wrote says it wrote the store, so the caller can run the next
-// round at once rather than wait: a proposal is fenced and committed in
-// milliseconds when every receiver answers. An error from the store ends
+// Round does one round at time now: it probes every receiver that is due,
+// fences those that need it, opens those that are closed, then commits the
+// pending change or proposes a new one. wrote says it wrote the store, so
+// the caller can run the next round at once rather than wait: a proposal
+// is fenced and committed in milliseconds when every receiver answers. An error from the store ends
 // the round early; the next round starts again from a fresh read.
 func (p *Proposer) Round(ctx context.Context, now time.Time) (wrote bool, err error) {
 	state, err := p.store.Read(ctx)
@@ -86,7 +91,8 @@ func (p *Proposer) Round(ctx context.Context, now time.Time) (wrote bool, err er
 		return false, err
 	}
 	wanted := p.receivers.Wanted()
-	closed := p.fence(ctx, now, state, wanted)
+	closed := p.probe(ctx, now, state, wanted)
+	maps.Copy(closed, p.fence(ctx, now, state))
 	if err := p.open(ctx, closed); err != nil {
 		return false, err
 	}
@@ -96,40 +102,74 @@ func (p *Proposer) Round(ctx context.Context, now time.Time) (wrote bool, err er
 	return p.propose(ctx, now, state, wanted)
 }
 
-// fence sends a fence call at the version the store holds to every
-// receiver that is due: the members of the ring in use and of the pending
-// one, and the wanted ones, so it can tell when they are up. It returns
-// the start tokens of those that answered closed.
-func (p *Proposer) fence(ctx context.Context, now time.Time, state store.State, wanted []string) map[string]string {
+// probe sends a probe call to every receiver that is due: the members of
+// the ring in use and of the pending one, and the wanted ones, so it can
+// tell when they are up. It returns the start tokens of those that answered
+// closed.
+func (p *Proposer) probe(ctx context.Context, now time.Time, state store.State, wanted []string) map[string]string {
 	called := union(members(state), wanted)
 	p.forgetAllBut(called, now)
-	v := target(state)
-	answers := make([]*answer, len(called))
-	var calls sync.WaitGroup
-	for i, receiver := range called {
-		if !p.health[receiver].due(now) {
-			continue
+	var due []string
+	for _, receiver := range called {
+		if p.health[receiver].due(now) {
+			due = append(due, receiver)
 		}
-		calls.Add(1)
-		// uncaught: Fence is the caller's send of one request, which the
-		// caller runs with no catcher on its own send path too.
-		go func() {
-			defer calls.Done()
-			answers[i] = p.call(ctx, receiver, v, "")
-		}()
 	}
-	calls.Wait()
+	answers := make([]*answer, len(due))
+	inParallel(due, func(i int, receiver string) {
+		startToken, err := p.receivers.Probe(ctx, receiver)
+		answers[i] = &answer{startToken: startToken, err: err}
+	})
+	closed := map[string]string{}
+	for i, receiver := range due {
+		p.health[receiver].heard(now, answers[i].err == nil)
+		if answers[i].err == nil && answers[i].startToken != "" {
+			closed[receiver] = answers[i].startToken
+		}
+	}
+	return closed
+}
+
+// fence sends a fence call at the pending version to each receiver of the
+// ring in use that is due and has not fenced at it yet, and returns the
+// start tokens of those that answered closed. With no change pending it
+// sends none.
+func (p *Proposer) fence(ctx context.Context, now time.Time, state store.State) map[string]string {
+	var called []string
+	if state.Next != 0 {
+		for _, receiver := range state.Receivers {
+			if p.fencedAt[receiver] < state.Next && p.health[receiver].due(now) {
+				called = append(called, receiver)
+			}
+		}
+	}
+	v := state.Next
+	answers := make([]*answer, len(called))
+	inParallel(called, func(i int, receiver string) {
+		answers[i] = p.call(ctx, receiver, v, "")
+	})
 	closed := map[string]string{}
 	for i, receiver := range called {
-		if answers[i] == nil {
-			continue
-		}
-		p.health[receiver].heard(now, answers[i].err == nil)
 		if answers[i].startToken != "" {
 			closed[receiver] = answers[i].startToken
 		}
 	}
 	return closed
+}
+
+// inParallel makes call for each receiver at once, and waits for all.
+func inParallel(receivers []string, call func(i int, receiver string)) {
+	var calls sync.WaitGroup
+	for i, receiver := range receivers {
+		calls.Add(1)
+		// uncaught: call is the caller's send of one request, which the
+		// caller runs with no catcher on its own send path too.
+		go func() {
+			defer calls.Done()
+			call(i, receiver)
+		}()
+	}
+	calls.Wait()
 }
 
 // open sends each closed receiver that is a member of the ring in use or
@@ -204,7 +244,7 @@ func (p *Proposer) swap(ctx context.Context, from, to store.State) (bool, error)
 	return true, nil
 }
 
-// answer is what one fence call got back.
+// answer is what one probe or fence call got back.
 type answer struct {
 	startToken string
 	err        error

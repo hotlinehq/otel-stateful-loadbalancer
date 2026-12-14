@@ -59,6 +59,19 @@ var _ = Describe("The Kubernetes store", Ordered, func() {
 		})
 	})
 
+	Context("when another process writes between its read and its update", func() {
+		It("refuses the write as a conflict, as the API server refuses an update made from an old copy", func() {
+			sut := server.forNamespace()
+			sut.StartAtRing(1, "r-0")
+			process := sut.ProcessOvertakenAtItsNextUpdate()
+			from := sut.Read()
+			to, err := store.Propose(from, []string{"r-0", "r-1"}, 64)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(process.Swap(context.Background(), from, to)).To(MatchError(store.ErrConflict))
+			Expect(sut.Read()).To(Equal(from))
+		})
+	})
+
 	Context("when it cannot reach the Kubernetes API server", func() {
 		It("gives the API server's error, never a state or a guess", func() {
 			sut := server.forNamespace()
@@ -228,6 +241,32 @@ func (s *kubeSUT) WatchFailingTwoReadsOf(text string) <-chan store.State {
 }
 
 var errReadFailed = errors.New("the read timed out")
+
+// ProcessOvertakenAtItsNextUpdate is a process whose next update of the
+// ConfigMap comes just after another process rewrote it, with the same
+// data: the update is made from an old copy. Without it, the API server
+// refuses such an update only when two processes happen to race.
+func (s *kubeSUT) ProcessOvertakenAtItsNextUpdate() *kube.Store {
+	var overtaken atomic.Bool
+	config := rest.CopyConfig(s.config)
+	config.Wrap(func(next http.RoundTripper) http.RoundTripper {
+		return roundTripper(func(request *http.Request) (*http.Response, error) {
+			if request.Method == http.MethodPut && strings.HasSuffix(request.URL.Path, "/configmaps/latency") && overtaken.CompareAndSwap(false, true) {
+				s.rewriteConfigMap()
+			}
+			return next.RoundTrip(request)
+		})
+	})
+	return kube.New(kubernetes.NewForConfigOrDie(config), s.namespace, "latency", "overtaken", leaseTimes())
+}
+
+// rewriteConfigMap writes the ConfigMap again with the data it holds, as
+// another process would: only its resourceVersion changes.
+func (s *kubeSUT) rewriteConfigMap() {
+	configMap, err := s.client.CoreV1().ConfigMaps(s.namespace).Get(context.Background(), "latency", metav1.GetOptions{})
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	s.ReplaceConfigMap(configMap.Data)
+}
 
 // ReplaceConfigMap writes the store's ConfigMap with data in one update,
 // so its watchers hear of one change.

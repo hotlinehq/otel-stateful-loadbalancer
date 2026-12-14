@@ -243,6 +243,13 @@ var _ = Describe("The exporter", func() {
 				Expect(sut.Versions()).To(ConsistOf(ring.Version(1)))
 			})
 
+			It("marks the proposer's probe and fence calls in the call kind header it is told to use, and data calls not at all", func() {
+				sut = forTunedExporterOver(protocol, "traces", func(c *statefulloadbalancingexporter.Config) { c.CallKindHeader = "x-call" }, "route")
+				sut.Send("a")
+				Eventually(sut.Delivered).Should(ConsistOf("a"))
+				Expect(sut.CallKinds()).To(Equal([]string{"", "fence", "probe"}))
+			})
+
 			It("sends without compression when told to", func() {
 				sut = forTunedExporterOver(protocol, "traces", func(c *statefulloadbalancingexporter.Config) { c.Compression = "none" }, "route")
 				sut.Send("a")
@@ -589,8 +596,9 @@ type exporterSUT struct {
 	running   map[string]component.Component
 	receivers []*fakeReceiver
 	// versionHeader and tokenHeader are the header names the receivers'
-	// guards read, as the config sets them.
-	versionHeader, tokenHeader string
+	// guards read, as the config sets them; callKindHeader is the one that
+	// marks the proposer's calls.
+	versionHeader, tokenHeader, callKindHeader string
 	// last is the version of the last ring the SUT expects: each start
 	// with another list of receivers changes the ring once.
 	last ring.Version
@@ -611,6 +619,9 @@ type exporterSUT struct {
 	metricCopies int
 	refusals     int
 	encodings    map[string]bool
+	// callKinds are the kinds of call the receivers were sent, as the call
+	// kind header names them.
+	callKinds map[string]bool
 	// split and foreign are the profiles checks: see SplitProfiles and
 	// ForeignTableEntries.
 	split     []string
@@ -759,7 +770,7 @@ func forExportersOn(storage *memoryStorage, last ring.Version, protocol string, 
 	if tune != nil {
 		tune(headers)
 	}
-	s.versionHeader, s.tokenHeader = headers.VersionHeader, headers.StartTokenHeader
+	s.versionHeader, s.tokenHeader, s.callKindHeader = headers.VersionHeader, headers.StartTokenHeader, headers.CallKindHeader
 	for range 4 {
 		s.receivers = append(s.receivers, s.startReceiver())
 	}
@@ -1699,6 +1710,23 @@ func (s *exporterSUT) Waiting() int {
 	return s.waiting
 }
 
+// CallKinds lists the kinds of call the receivers were sent, as the call
+// kind header names them; "" for a call without it.
+func (s *exporterSUT) CallKinds() []string {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	return slices.Sorted(maps.Keys(s.callKinds))
+}
+
+func (s *exporterSUT) noteCallKind(kind string) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	if s.callKinds == nil {
+		s.callKinds = map[string]bool{}
+	}
+	s.callKinds[kind] = true
+}
+
 func (s *exporterSUT) Encodings() []string {
 	s.lock.Lock()
 	defer s.lock.Unlock()
@@ -1716,9 +1744,13 @@ func (s *exporterSUT) startReceiver() *fakeReceiver {
 	Expect(err).WithOffset(2).NotTo(HaveOccurred())
 	receiver := &fakeReceiver{guard: guard}
 	if s.protocol == "http" {
-		server := httptest.NewServer(guard.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		guarded := guard.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			s.receiveHTTP(receiver, w, r)
-		})))
+		}))
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			s.noteCallKind(r.Header.Get(s.callKindHeader))
+			guarded.ServeHTTP(w, r)
+		}))
 		receiver.address, receiver.stop = server.URL, server.Close
 		DeferCleanup(server.Close)
 		return receiver
@@ -1807,8 +1839,15 @@ func (s *exporterSUT) receive(receiver *fakeReceiver, versionText, path string, 
 	return accepted, ""
 }
 
+// receiveHTTP is the service behind the guard. A call without the version
+// is a probe call, passed through: an empty export, which the service
+// answers with 200 and records nothing of.
 func (s *exporterSUT) receiveHTTP(receiver *fakeReceiver, w http.ResponseWriter, r *http.Request) {
 	defer GinkgoRecover()
+	if r.Header.Get(s.versionHeader) == "" {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	answer, redirectTo := s.receive(receiver, r.Header.Get(s.versionHeader), r.URL.Path, func() []byte { return s.readBody(r) })
 	switch answer {
 	case redirected:
@@ -1838,10 +1877,10 @@ type fenceCall struct{}
 
 func (g *grpcReceiver) answer(ctx context.Context, path string, body []byte) error {
 	defer GinkgoRecover()
-	if ctx.Value(fenceCall{}) != nil {
+	incoming, _ := metadata.FromIncomingContext(ctx)
+	if ctx.Value(fenceCall{}) != nil || len(incoming.Get(strings.ToLower(g.s.versionHeader))) == 0 {
 		return nil
 	}
-	incoming, _ := metadata.FromIncomingContext(ctx)
 	versions := incoming.Get(strings.ToLower(g.s.versionHeader))
 	Expect(versions).To(HaveLen(1))
 	if answer, _ := g.s.receive(g.receiver, versions[0], path, func() []byte { return body }); answer == refused {
@@ -1897,6 +1936,10 @@ type encodingRecorder struct{ s *exporterSUT }
 
 func (e encodingRecorder) HandleRPC(_ context.Context, event stats.RPCStats) {
 	if header, ok := event.(*stats.InHeader); ok {
+		e.s.noteCallKind(strings.Join(header.Header.Get(strings.ToLower(e.s.callKindHeader)), ","))
+		if len(header.Header.Get(strings.ToLower(e.s.versionHeader))) == 0 {
+			return
+		}
 		e.s.lock.Lock()
 		e.s.encodings[header.Compression] = true
 		e.s.lock.Unlock()
@@ -1912,13 +1955,22 @@ func (encodingRecorder) TagConn(ctx context.Context, _ *stats.ConnTagInfo) conte
 func (encodingRecorder) HandleConn(context.Context, stats.ConnStats) {}
 
 // guardInterceptor puts the real guard in front of a fake gRPC receiver,
-// as the ring_guard extension does: an empty export is a fence call, any
-// other passes only at or above the floor, and a closed guard names its
-// start token.
+// as the ring_guard extension does: an export without the version passes,
+// naming the floor and a closed guard's start token, an empty export is a
+// fence call, any other passes only at or above the floor, and a closed
+// guard names its start token.
 func guardInterceptor(guard *receiver.Guard, versionHeader, tokenHeader string) grpc.UnaryServerInterceptor {
 	versionHeader, tokenHeader = strings.ToLower(versionHeader), strings.ToLower(tokenHeader)
 	return func(ctx context.Context, request any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		incoming, _ := metadata.FromIncomingContext(ctx)
+		if len(incoming.Get(versionHeader)) == 0 {
+			reply := metadata.Pairs(versionHeader, strconv.FormatUint(uint64(guard.Floor()), 10))
+			if token := guard.ClosedToken(); token != "" {
+				reply.Set(tokenHeader, token)
+			}
+			Expect(grpc.SetHeader(ctx, reply)).To(Succeed())
+			return handler(ctx, request)
+		}
 		v, err := ring.ParseVersion(strings.Join(incoming.Get(versionHeader), ","))
 		if err != nil {
 			return nil, status.Error(codes.InvalidArgument, err.Error())

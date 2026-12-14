@@ -1,0 +1,25 @@
+# The trace check (docs/tla/trace/README.md): the real proposer, guards and
+# in-memory store run seeds 1 to 200, and the model checker follows each
+# run's trace through RingSwitch.tla. It runs on every pull request, so the
+# code cannot drift from the model unnoticed (Peter, 2026-12-13). The
+# runner's own Java runs the checker.
+name: tla-trace
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  tla-trace:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.27.4'
+          check-latest: false
+          cache-dependency-path: '**/go.sum'
+      - name: the model follows every trace of the code
+        run: make tla-trace
+        timeout-minutes: 15

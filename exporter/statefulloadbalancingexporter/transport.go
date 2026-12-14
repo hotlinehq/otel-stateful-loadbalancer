@@ -33,6 +33,10 @@ type transport interface {
 	// startToken the token a closed receiver names in its answer. An error
 	// means no answer came.
 	fence(ctx context.Context, owner string, version ring.Version, token string) (fenced bool, startToken string, err error)
+	// probe sends owner an empty request without the version: a probe
+	// call, which the guard passes to the service, and answers naming its
+	// start token while closed. An error means no answer came.
+	probe(ctx context.Context, owner string) (startToken string, err error)
 	// keepOnly closes what it holds open for any receiver not in owners,
 	// so receivers that left do not pile up.
 	keepOnly(owners []string)
@@ -43,6 +47,12 @@ type transport interface {
 // URL, for grpc host and port. Static receivers are named by their
 // address; Kubernetes receivers by pod name, whose address can change.
 type addressOf func(owner string) (string, error)
+
+// The kinds of call the proposer makes, as the call kind header names them.
+const (
+	callProbe = "probe"
+	callFence = "fence"
+)
 
 // errNotDelivered keeps a part a receiver did not answer with 200.
 var errNotDelivered = errors.New("not delivered")
@@ -58,10 +68,11 @@ const (
 
 // httpTransport is OTLP over HTTP.
 type httpTransport struct {
-	client        *http.Client
-	versionHeader string
-	tokenHeader   string
-	addressOf     addressOf
+	client         *http.Client
+	versionHeader  string
+	tokenHeader    string
+	callKindHeader string
+	addressOf      addressOf
 }
 
 // httpTarget reads a receiver's address. A user name or password would
@@ -92,7 +103,10 @@ func newHTTPTransport(ctx context.Context, host component.Host, telemetry compon
 	// A redirect would send data to an address that is not on the ring.
 	// The 3xx answer is kept, so the part counts as not delivered.
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &httpTransport{client: client, versionHeader: config.VersionHeader, tokenHeader: config.StartTokenHeader, addressOf: addressOf}, nil
+	return &httpTransport{
+		client: client, versionHeader: config.VersionHeader, tokenHeader: config.StartTokenHeader,
+		callKindHeader: config.CallKindHeader, addressOf: addressOf,
+	}, nil
 }
 
 // Marshalling data the Collector already holds cannot fail.
@@ -123,10 +137,11 @@ func (t *httpTransport) sendProfiles(ctx context.Context, owner string, version 
 }
 
 func (t *httpTransport) post(ctx context.Context, owner, path string, version ring.Version, body []byte) error {
-	request, err := t.request(ctx, owner, path, version, body)
+	request, err := t.request(ctx, owner, path, body)
 	if err != nil {
 		return err
 	}
+	t.setVersion(request, version)
 	status, _, err := t.do(request)
 	if err != nil {
 		return err
@@ -137,15 +152,13 @@ func (t *httpTransport) post(ctx context.Context, owner, path string, version ri
 	return nil
 }
 
-// fence sends an empty traces request. It goes uncompressed: a packed
-// empty body is not empty, and a guard that reads the body as it came
-// would take the call for data.
+// fence sends an empty traces request with the version.
 func (t *httpTransport) fence(ctx context.Context, owner string, version ring.Version, token string) (bool, string, error) {
-	request, err := t.request(ctx, owner, pathTraces, version, nil)
+	request, err := t.emptyCall(ctx, owner, callFence)
 	if err != nil {
 		return false, "", err
 	}
-	request.Header.Set("Content-Encoding", "identity")
+	t.setVersion(request, version)
 	if token != "" {
 		request.Header.Set(t.tokenHeader, token)
 	}
@@ -156,8 +169,41 @@ func (t *httpTransport) fence(ctx context.Context, owner string, version ring.Ve
 	return status == http.StatusOK, header.Get(t.tokenHeader), nil
 }
 
-// request makes a request to owner's address with the version.
-func (t *httpTransport) request(ctx context.Context, owner, path string, version ring.Version, body []byte) (*http.Request, error) {
+// probe sends an empty traces request without the version, uncompressed
+// as a fence call is. Any answer counts: the service's own answer to an
+// empty export does not matter, only the guard's headers on it.
+func (t *httpTransport) probe(ctx context.Context, owner string) (string, error) {
+	request, err := t.emptyCall(ctx, owner, callProbe)
+	if err != nil {
+		return "", err
+	}
+	_, header, err := t.do(request)
+	if err != nil {
+		return "", err
+	}
+	return header.Get(t.tokenHeader), nil
+}
+
+// emptyCall makes an empty traces request of the proposer's, marked with
+// its kind. It goes uncompressed: a packed empty body is not empty, and a
+// guard that reads the body as it came would take the call for data.
+func (t *httpTransport) emptyCall(ctx context.Context, owner, kind string) (*http.Request, error) {
+	request, err := t.request(ctx, owner, pathTraces, nil)
+	if err != nil {
+		return nil, err
+	}
+	request.Header.Set("Content-Encoding", "identity")
+	request.Header.Set(t.callKindHeader, kind)
+	return request, nil
+}
+
+// setVersion puts the ring's version in its header.
+func (t *httpTransport) setVersion(request *http.Request, version ring.Version) {
+	request.Header.Set(t.versionHeader, strconv.FormatUint(uint64(version), 10))
+}
+
+// request makes a request to owner's address.
+func (t *httpTransport) request(ctx context.Context, owner, path string, body []byte) (*http.Request, error) {
 	address, err := t.addressOf(owner)
 	if err != nil {
 		return nil, err
@@ -179,7 +225,6 @@ func (t *httpTransport) request(ctx context.Context, owner, path string, version
 	request.URL = target
 	request.Host = target.Host
 	request.Header.Set("Content-Type", "application/x-protobuf")
-	request.Header.Set(t.versionHeader, strconv.FormatUint(uint64(version), 10))
 	return request, nil
 }
 

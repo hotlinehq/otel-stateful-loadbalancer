@@ -19,6 +19,10 @@ import (
 // compressNone sends without compression.
 const compressNone = configcompression.Type("none")
 
+// defaultCallKindHeader names the header that says what a call from the
+// proposer is.
+const defaultCallKindHeader = "x-ring-call"
+
 // protocolHTTP is OTLP over HTTP (docs/decisions/exporter.md, decision
 // 10).
 const protocolHTTP = "http"
@@ -59,6 +63,9 @@ var (
 	// ErrStartTokenHeader refuses a start token header name
 	// receiver.ValidHeaderName refuses, or the version header's name.
 	ErrStartTokenHeader = errors.New("start_token_header: must start with x-, have only letters, digits, dashes, underscores and dots, and differ from version_header")
+	// ErrCallKindHeader refuses a call kind header name
+	// receiver.ValidHeaderName refuses, or the name of either other header.
+	ErrCallKindHeader = errors.New("call_kind_header: must start with x-, have only letters, digits, dashes, underscores and dots, and differ from version_header and start_token_header")
 	// ErrCompression refuses a compression other than gzip and none.
 	ErrCompression = errors.New("compression: must be gzip or none")
 	// ErrTimeout refuses a timeout of zero or less.
@@ -85,6 +92,10 @@ type Config struct {
 	// StartTokenHeader names the header that carries a receiver's start
 	// token, as the receivers' ring_guard names it.
 	StartTokenHeader string `mapstructure:"start_token_header"`
+	// CallKindHeader names the header that says what a call from the
+	// proposer is: probe or fence. Guards do not read it yet; it lets a
+	// service or a log tell these calls apart.
+	CallKindHeader string `mapstructure:"call_kind_header"`
 	// Timeout is how long one request to a receiver may take.
 	Timeout time.Duration `mapstructure:"timeout"`
 	// Compression is gzip or none.
@@ -318,6 +329,7 @@ func defaultConfig() component.Config {
 	return &Config{
 		VersionHeader:    receiver.DefaultVersionHeader,
 		StartTokenHeader: receiver.DefaultStartTokenHeader,
+		CallKindHeader:   defaultCallKindHeader,
 		Timeout:          5 * time.Second,
 		Compression:      configcompression.TypeGzip,
 		Shards:           64,
@@ -363,6 +375,10 @@ func (c *Config) Validate() error {
 	}
 	if !receiver.ValidHeaderName(c.StartTokenHeader) || strings.EqualFold(c.StartTokenHeader, c.VersionHeader) {
 		errs = append(errs, ErrStartTokenHeader)
+	}
+	if !receiver.ValidHeaderName(c.CallKindHeader) || strings.EqualFold(c.CallKindHeader, c.VersionHeader) ||
+		strings.EqualFold(c.CallKindHeader, c.StartTokenHeader) {
+		errs = append(errs, ErrCallKindHeader)
 	}
 	if c.Compression != configcompression.TypeGzip && c.Compression != compressNone {
 		errs = append(errs, ErrCompression)

@@ -6,7 +6,7 @@ Decisions already made, so a new session does not dig through old threads and pu
 
 - What it does and why it is safe: [docs/spec.md](docs/spec.md).
 - The project's own words, each with a short definition and the words to avoid: [GLOSSARY.md](GLOSSARY.md). Check every new name against it, and add a word there in the same change that brings it in (Peter, 2026-12-09).
-- The model check of the spec, and how to run it: [docs/tla/README.md](docs/tla/README.md). `make tla-break` runs the broken-on-purpose checks; `make tla-safety` the full run; `make tla-check CONFIG=<file>` one config. The `tla` workflow runs by hand only, one job per config.
+- The model check of the spec, and how to run it: [docs/tla/README.md](docs/tla/README.md). The trace check runs the real proposer, guards and store and has the model follow each run, on every pull request: `make tla-trace` ([docs/tla/trace/README.md](docs/tla/trace/README.md), scaffold decision 14). `make tla-break` runs the broken-on-purpose checks; `make tla-safety` the full run; `make tla-check CONFIG=<file>` one config. The `tla` workflow runs by hand only, one job per config.
 - The build order, one pull request per step: [docs/work-plan.md](docs/work-plan.md).
 - Architecture: the README picture and the C4 model, [architecture/README.md](architecture/README.md). Update both when a part is added, removed or renamed.
 - How to work and test: [CLAUDE.md](CLAUDE.md).
@@ -15,7 +15,7 @@ Decisions already made, so a new session does not dig through old threads and pu
 ## Decisions by topic
 
 - Scaffold: modules, guardrails taken from Hotline, the outside build check, the image (Peter, 2026-12-09): [docs/decisions/scaffold.md](docs/decisions/scaffold.md).
-- Store: where the change rules live, compare-and-swap by versions, fences, the ring's parity with upstream: [docs/decisions/store.md](docs/decisions/store.md).
+- Store: where the change rules live, compare-and-swap by versions, fences, the ring's parity with upstream; the proposer probes every receiver every 2 seconds and fences only during a change (decision 28): [docs/decisions/store.md](docs/decisions/store.md).
 - Protocol: `protocol` required, `grpc` or `http`; gRPC comes after the one-component rework: exporter decision 10.
 - Exporter: one component for every signal, its settings (`protocol`, `receivers`, `store`, `routing_key` map with `default` and per-signal lists, disk queue; profiles routed per profile) and how it builds keys: [docs/decisions/exporter.md](docs/decisions/exporter.md).
 - End-to-end tests: godog feature files in their own `e2e/` module; every other test is Ginkgo (scaffold decision 10, Peter, 2026-12-13).

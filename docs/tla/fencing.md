@@ -30,7 +30,7 @@ The fence makes the old owner refuse old versions before any pod uses the new ri
 
 ## How a closed receiver is opened
 
-The receiver makes its own start token: a fresh random value each time it starts, kept only in memory. The proposer never makes one. The token is not a secret: a closed receiver names it in every answer. The proposer sends every receiver a fence call every 2 seconds, so it hears the token within one round. It then reads the ring store fresh and sends the token back with the version it just read (`next` if a change is pending, otherwise `current`).
+The receiver makes its own start token: a fresh random value each time it starts, kept only in memory. The proposer never makes one. The token is not a secret: a closed receiver names it in every answer. The proposer sends every receiver a probe call every 2 seconds, an empty call without the version, which the receiver answers naming its token while closed, so it hears the token within one round. It then reads the ring store fresh and sends the token back with the version it just read (`next` if a change is pending, otherwise `current`).
 
 ![A restarted receiver makes its own token and names it in its answers. A data call gets a 503; a fence call without the token raises the floor and gets a 200, but leaves the receiver closed. The proposer reads the store, then opens the receiver with the version and the token](fencing/opening.svg)
 

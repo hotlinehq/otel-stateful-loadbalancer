@@ -41,6 +41,13 @@ var _ = Describe("The receiver guard", func() {
 			Expect(sut.LastToken()).NotTo(BeEmpty())
 		})
 
+		It("names its start token on a probe call too, an empty request without the version header, and passes it to the service unchanged", func() {
+			Expect(sut.Probe()).To(Equal(http.StatusOK))
+			Expect(sut.LastToken()).To(Equal(sut.Token()))
+			Expect(sut.ServiceGot()).To(Equal(1))
+			Expect(sut.ServiceRead()).To(BeEmpty())
+		})
+
 		It("picks a new start token on every start", func() {
 			Expect(sut.Token()).NotTo(Equal(forStartedGuard().Token()))
 		})
@@ -182,6 +189,14 @@ var _ = Describe("The receiver guard", func() {
 			Expect(sut.LastFloor()).To(Equal("9"))
 		})
 
+		It("answers a probe call with its floor alone once open, and never raises it", func() {
+			sut = forGuardOpenAt(8)
+			Expect(sut.Probe()).To(Equal(http.StatusOK))
+			Expect(sut.LastFloor()).To(Equal("8"))
+			Expect(sut.LastToken()).To(BeEmpty())
+			Expect(sut.Send(8)).To(Equal(http.StatusOK))
+		})
+
 		It("names its floor on a request without the version header too", func() {
 			sut = forGuardOpenAt(8)
 			Expect(sut.SendWithoutVersion()).To(Equal(http.StatusOK))
@@ -319,6 +334,12 @@ func (s *guardSUT) SendWithVersionHeaders(values ...string) int {
 
 func (s *guardSUT) SendWithoutVersion() int {
 	return s.do(data(), nil)
+}
+
+// Probe sends a probe call: an empty request without the version header,
+// marked as the proposer marks it.
+func (s *guardSUT) Probe() int {
+	return s.do(fenceCall(), map[string][]string{"x-ring-call": {"probe"}})
 }
 
 // FenceCall sends a fence call at v without a start token, as the proposer
