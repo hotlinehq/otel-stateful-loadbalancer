@@ -28,17 +28,26 @@ Each receiving Collector turns the guard on in front of its OTLP receiver, for H
 ```yaml
 extensions:
   ring_guard:
+  bearertokenauth:                         # optional: callers must show this token
+    token: ${env:RECEIVER_TOKEN}
 receivers:
   otlp:
     protocols:
       http:
+        auth:
+          authenticator: bearertokenauth   # checked before ring_guard
         middlewares:
           - id: ring_guard
       grpc:
+        tls:                               # bearertokenauth needs TLS over gRPC
+          cert_file: /etc/tls/tls.crt
+          key_file: /etc/tls/tls.key
+        auth:
+          authenticator: bearertokenauth
         middlewares:
           - id: ring_guard
 service:
-  extensions: [ring_guard]
+  extensions: [ring_guard, bearertokenauth]
 ```
 
 ## Sending
@@ -53,9 +62,13 @@ Every setting, with the defaults of the optional ones:
 extensions:
   file_storage:
     directory: /var/lib/otelcol/queue
+  bearertokenauth:                         # optional: the token the receivers check
+    token: ${env:RECEIVER_TOKEN}
 exporters:
   stateful_loadbalancing:
     http:                                  # or grpc: exactly one, the Collector's client settings
+      auth:
+        authenticator: bearertokenauth     # optional: on data, probe and fence calls
       tls:
         insecure: true                     # plain http, or grpc without TLS
       compression: gzip                    # the default; any kind the Collector offers
@@ -75,7 +88,7 @@ exporters:
     call_kind_header: x-ring-call          # marks probe and fence calls
     timeout: 5s                            # one request to a receiver
 service:
-  extensions: [file_storage]
+  extensions: [file_storage, bearertokenauth]
   telemetry:                               # the balancer's own metrics, here to Grafana Cloud
     resource:
       attributes:
@@ -106,63 +119,7 @@ The Grafana user name is the stack's instance id (on the stack's OTLP page), not
 
 The `http` or `grpc` block is the Collector's own client settings, as upstream's OTLP exporters take them: `auth`, `headers`, `tls`, `compression`, `keepalive`, `middlewares` and the rest. Upstream's `loadbalancing` exporter takes the same ones under `protocol.otlp`, for gRPC only. Every receiver gets the same settings, so they all need the same way to sign in and the same credentials: any shard can move to any receiver. Auth wraps the whole connection, so data, probe calls and fence calls all carry the credentials, and a receiver whose auth check runs before its `ring_guard` can be opened.
 
-A full example: a bearer token over gRPC. `bearertokenauth` adds the token to every call on the sender, and checks it on each receiver. Over gRPC it needs TLS, so both sides set it.
-
-Sender:
-
-```yaml
-extensions:
-  file_storage:
-    directory: /var/lib/otelcol/queue
-  bearertokenauth:                         # or basicauth, oauth2client, ...
-    token: ${env:RECEIVER_TOKEN}
-exporters:
-  stateful_loadbalancing:
-    grpc:
-      auth:
-        authenticator: bearertokenauth
-      headers:
-        x-tenant: blue                     # optional: added to every call
-      tls:
-        ca_file: /etc/receivers/ca.pem
-    receivers:
-      kubernetes: {service: latency-receiver, port: 4317, address: dns}
-    store:
-      kubernetes: {}
-    routing_key:
-      default: [service.instance.id, route]
-    queue:
-      storage: file_storage
-service:
-  extensions: [file_storage, bearertokenauth]
-  pipelines:
-    traces: {receivers: [otlp], exporters: [stateful_loadbalancing]}
-```
-
-Each receiver:
-
-```yaml
-extensions:
-  ring_guard:
-  bearertokenauth:
-    token: ${env:RECEIVER_TOKEN}
-receivers:
-  otlp:
-    protocols:
-      grpc:
-        endpoint: 0.0.0.0:4317
-        tls:
-          cert_file: /etc/tls/tls.crt
-          key_file: /etc/tls/tls.key
-        auth:
-          authenticator: bearertokenauth
-        middlewares:
-          - id: ring_guard
-service:
-  extensions: [ring_guard, bearertokenauth]
-```
-
-The receiver checks the token before `ring_guard`, so a call without it never reaches the guard. Over HTTP it is the same, with `http:` in place of `grpc:` on both sides and port 4318. `address: dns` reaches each pod by its DNS name, so the receiver's certificate can name it. With `basicauth` or `oauth2client`, only the extension's block changes.
+The configs above show it with a bearer token: `bearertokenauth` adds the token to every call on the sender and checks it on each receiver, before `ring_guard`, so a call without it never reaches the guard. With `basicauth` or `oauth2client`, only the extension's block changes. Over gRPC, `bearertokenauth` needs TLS on both sides; with `kubernetes` receivers, set `address: dns`, so each receiver's certificate can name its pod.
 
 These settings of the block are refused, as the exporter sets them itself: `endpoint`, `grpc.authority` and a fixed `Host` header (the receivers list decides each call's address), `http.timeout` (use `timeout` at the top, for both protocols), and a fixed header named as `version_header`, `start_token_header` or `call_kind_header`. An authenticator that asks for TLS, as `bearertokenauth` does over gRPC, does not start with `insecure: true`. Whoever can write the store can already choose where data goes with `static`, `file`, `dns` or `dns_srv` receivers; with auth set, those calls carry the credentials too, so guard the store as you guard the token. ([docs/decisions/exporter.md](docs/decisions/exporter.md), decision 35.)
 
