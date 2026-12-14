@@ -61,4 +61,4 @@ In CI every password is the one secret `GRAFANA_CLOUD_TOKEN`, a Grafana Cloud ac
 
 ## CI
 
-`.github/workflows/load-test.yml`. A pull request builds the load test and runs `make load-test`, which includes one tiny line through the real Collector and k6. A push to main runs every line on the new main. GitHub's machines by default; the repository variable `LOAD_RUNNER` (JSON labels) moves the measuring job to a runner of our own.
+`.github/workflows/load-test.yml`. A pull request builds the load test and runs `make load-test`, which includes one tiny line through the real Collector and k6. A push to main runs every line on the new main. The measuring job runs on our own machine, the Oracle ARM runner labelled `hotline-load` that Hotline shares (load test decision 2).

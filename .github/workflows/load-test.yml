@@ -9,12 +9,14 @@
 # - By hand (Actions tab, "load test", Run workflow) it runs every line, or
 #   the lines named, optionally side by side with a full commit id.
 #
-# The machine is GitHub's for now (Q1). Setting the repository variable
-# LOAD_RUNNER, as JSON, to a self-hosted runner's labels, for example
-# ["self-hosted", "linux", "arm64", "hotline-load"], moves the measuring job
-# there with no code change (Q1b). The repository is public, so the job that
-# may run there never runs for a pull request: only after a push to main or
-# when someone who can write to the repository starts it.
+# The measuring job runs on our own machine, the Oracle ARM computer with 2
+# cores that Hotline's load test uses too, labelled hotline-load (Q1b; Peter,
+# 2026-12-14). It takes one job at a time, so runs of both repositories, and
+# the model checks, wait their turn in GitHub's queue, for up to 24 hours;
+# there is on purpose no concurrency group, which would cancel waiting runs.
+# The repository is public, so that job never runs for a pull request: only
+# after a push to main or when someone who can write to the repository
+# starts it.
 #
 # Grafana: one secret, GRAFANA_CLOUD_TOKEN (a Grafana Cloud access policy
 # token that may write metrics, logs, traces and profiles), is the password
@@ -60,7 +62,7 @@ jobs:
 
   load:
     if: ${{ github.event_name != 'pull_request' }}
-    runs-on: ${{ fromJSON(vars.LOAD_RUNNER || '"ubuntu-24.04"') }}
+    runs-on: [self-hosted, linux, arm64, hotline-load]
     # Every line runs once more to take profiles, so a side-by-side run of
     # every line takes about two hours.
     timeout-minutes: 180

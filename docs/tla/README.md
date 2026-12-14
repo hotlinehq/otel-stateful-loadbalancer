@@ -77,7 +77,7 @@ A receiver that owns no key in any ring can never accept a call, so the model ha
 
 ## Run it
 
-`make tla-check CONFIG=fence-safety.cfg` runs one config and says whether it gave the answer it must: two writers for `vote.cfg` and `break-*.cfg`, no error for the rest. `make tla-break` and `make tla-safety` run each group. On GitHub, the `tla` workflow (Actions tab, Run workflow) runs every config as its own job, side by side. By hand:
+`make tla-check CONFIG=fence-safety.cfg` runs one config and says whether it gave the answer it must: two writers for `vote.cfg` and `break-*.cfg`, no error for the rest. `make tla-break` and `make tla-safety` run each group. On GitHub, the `tla` workflow (Actions tab, Run workflow) runs every config as its own job, one after another on our own 2-core ARM machine, which has no 6 hour limit (scaffold decision 15). By hand:
 
 ```
 curl -LO https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
