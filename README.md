@@ -69,6 +69,7 @@ exporters:
     shards: 64                             # groups of keys; each has one owner
     version_header: x-ring-version         # as the receivers' ring_guard names it
     start_token_header: x-ring-start       # as the receivers' ring_guard names it
+    call_kind_header: x-ring-call          # marks probe and fence calls
     timeout: 5s                            # one request to a receiver
     compression: gzip                      # gzip or none
     tls:

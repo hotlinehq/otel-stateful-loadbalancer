@@ -2,8 +2,9 @@
 // OTLP handler (docs/spec.md, "Normal work"; decisions 8 and 9 in
 // docs/decisions/store.md). It refuses versions below its floor, answers
 // fence calls from the proposer, and starts closed until a fence call with
-// its start token opens it. Every answer names its floor (decision 24). It never reads the store, and uses only Go's standard
-// library.
+// its start token opens it. Every answer names its floor (decision 24), and
+// while closed its start token. It never reads the store, and uses only
+// Go's standard library.
 package receiver
 
 import (
@@ -143,7 +144,7 @@ func (g *Guard) Wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		values := r.Header.Values(g.versionHeader)
 		if len(values) == 0 {
-			g.nameFloor(w.Header())
+			g.nameFloorAndToken(w.Header())
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -171,23 +172,29 @@ func (g *Guard) Wrap(next http.Handler) http.Handler {
 			return
 		}
 		defer done()
-		g.nameFloor(w.Header())
+		g.nameFloorAndToken(w.Header())
 		next.ServeHTTP(w, r)
 	})
 }
 
-// nameFloor puts the floor in the version header of an answer, so every
+// nameFloorAndToken puts the floor in the version header of an answer, so every
 // answer says how far the receiver has gone (decision 24). A header
-// carries no 0, so a guard that has seen no version names none.
-func (g *Guard) nameFloor(header http.Header) {
+// carries no 0, so a guard that has seen no version names none. While
+// closed it names the start token too, so the proposer can open the guard
+// from any answer, a probe call's included: an empty request without the
+// version header, which passes to the service.
+func (g *Guard) nameFloorAndToken(header http.Header) {
 	if floor := g.Floor(); floor > 0 {
 		header.Set(g.versionHeader, strconv.FormatUint(uint64(floor), 10))
+	}
+	if token := g.ClosedToken(); token != "" {
+		header.Set(g.tokenHeader, token)
 	}
 }
 
 // refuseBadRequest answers 400, naming the floor.
 func (g *Guard) refuseBadRequest(w http.ResponseWriter, why string) {
-	g.nameFloor(w.Header())
+	g.nameFloorAndToken(w.Header())
 	http.Error(w, why, http.StatusBadRequest)
 }
 
@@ -243,13 +250,9 @@ func (g *Guard) admit(v ring.Version) int {
 }
 
 // answer writes the guard's own reply: 200, or 503 when refused, naming
-// its floor. While closed it names the start token too, so the proposer
-// can open the guard.
+// its floor, and while closed its start token.
 func (g *Guard) answer(w http.ResponseWriter, ok bool) {
-	g.nameFloor(w.Header())
-	if token := g.ClosedToken(); token != "" {
-		w.Header().Set(g.tokenHeader, token)
-	}
+	g.nameFloorAndToken(w.Header())
 	if !ok {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return

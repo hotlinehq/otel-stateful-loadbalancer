@@ -14,8 +14,6 @@ Receivers never read the store (decisions 8 and 9 in [../decisions/store.md](../
 
 The constant `Proposers` names the pods that may act as proposer. Only one should at a time, but a frozen proposer can wake up after another took over, so the model lets several act at once. Each one reads the store, decides, and writes with compare-and-swap: the write goes through only if the store still holds the two versions it read (the committed one and the pending one). Otherwise it reads again (decision 2).
 
-The constant `FenceAll` widens the fence call to what the code does: the code fences every receiver it knows every 2 seconds, at the version it read, whether or not a change is pending, which is how it learns which receivers are up (store decision 13). With `FenceAll = FALSE` a proposer fences only the receivers of the ring in use, at the pending version, until each answers. The trace check ([trace/README.md](trace/README.md)) needs `FenceAll = TRUE`; `fenceall-safety.cfg` checks the rules with it.
-
 A frozen or slow pod needs no step of its own: a pod that takes no step for a while is frozen, and the checker tries every such order. A lost reply is a reply that is never taken.
 
 ## Rules checked
@@ -51,7 +49,6 @@ The real algorithm (`Break = "none"`): all must pass.
 | `ChangesFinish`, `AllSaved` | `fence-live.cfg` | 1 | | Running |
 | The four state rules and `NeverGoesDown`, two proposers | `cas-safety.cfg` | 1 | | Running |
 | The four state rules and `NeverGoesDown`, receivers keep their floor in a file (`FloorFile`) | `floorfile-safety.cfg` | 2 | 13.9 million | No error (5 minutes, 2026-12-11) |
-| The four state rules and `NeverGoesDown`, a proposer fences any receiver at any time, as the code does (`FenceAll`) | `fenceall-safety.cfg` | 2 | | Running |
 
 Broken on purpose: all must fail on `OneWriter`.
 

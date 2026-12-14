@@ -195,7 +195,8 @@ func usableBy(protocol string) func(address string) bool {
 }
 
 // fencing is what the proposer needs of the receivers: the list, the gone
-// check, and the fence call, sent over the exporter's own protocol.
+// check, and the probe and fence calls, sent over the exporter's own
+// protocol.
 type fencing struct {
 	receivers
 	transport transport
@@ -203,4 +204,8 @@ type fencing struct {
 
 func (f fencing) Fence(ctx context.Context, receiver string, v ring.Version, token string) (bool, string, error) {
 	return f.transport.fence(ctx, receiver, v, token)
+}
+
+func (f fencing) Probe(ctx context.Context, receiver string) (ring.Version, string, error) {
+	return f.transport.probe(ctx, receiver)
 }

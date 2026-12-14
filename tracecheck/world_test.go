@@ -388,7 +388,8 @@ func (w *world) state() shown {
 	return s
 }
 
-// lost says whether a fence call is lost on the way, before the calm. The
+// lost says whether a probe or fence call is lost on the way, before the
+// calm; a probe is version 0. The
 // chance depends only on the seed, the round and the call, never on the
 // order in which the proposer's goroutines make their calls.
 func (w *world) lost(name string, v ring.Version, start int) bool {
@@ -485,6 +486,24 @@ func (f *fakeReceivers) Wanted() []string {
 	f.lock.Lock()
 	defer f.lock.Unlock()
 	return slices.Clone(f.wanted)
+}
+
+// Probe asks the real guard for its floor and, while closed, its start
+// token, and changes nothing, so it is no step of the model and writes no
+// line. A token it names is logged with the proposer's next read, as the
+// model's GetToken. Probes are lost on the way as fence calls are.
+func (f *fakeReceivers) Probe(_ context.Context, name string) (ring.Version, string, error) {
+	f.lock.Lock()
+	defer f.lock.Unlock()
+	if !f.up[name] || f.lost(name, 0, f.starts[name]) {
+		return 0, "", errNoAnswer
+	}
+	guard := f.guards[name]
+	closedToken := guard.ClosedToken()
+	if closedToken != "" && !slices.Contains(f.named, name) {
+		f.named = append(f.named, name)
+	}
+	return guard.Floor(), closedToken, nil
 }
 
 func (f *fakeReceivers) Fence(_ context.Context, name string, v ring.Version, token string) (bool, string, error) {

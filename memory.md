@@ -15,7 +15,7 @@ Decisions already made, so a new session does not dig through old threads and pu
 ## Decisions by topic
 
 - Scaffold: modules, guardrails taken from Hotline, the outside build check, the image (Peter, 2026-12-09): [docs/decisions/scaffold.md](docs/decisions/scaffold.md).
-- Store: where the change rules live, compare-and-swap by versions, fences, the ring's parity with upstream: [docs/decisions/store.md](docs/decisions/store.md).
+- Store: where the change rules live, compare-and-swap by versions, fences, the ring's parity with upstream; the proposer probes every receiver every 2 seconds and fences only during a change (decision 28): [docs/decisions/store.md](docs/decisions/store.md).
 - Protocol: `protocol` required, `grpc` or `http`; gRPC comes after the one-component rework: exporter decision 10.
 - Exporter: one component for every signal, its settings (`protocol`, `receivers`, `store`, `routing_key` map with `default` and per-signal lists, disk queue; profiles routed per profile) and how it builds keys: [docs/decisions/exporter.md](docs/decisions/exporter.md).
 - End-to-end tests: godog feature files in their own `e2e/` module; every other test is Ginkgo (scaffold decision 10, Peter, 2026-12-13).

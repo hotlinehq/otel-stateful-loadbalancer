@@ -19,6 +19,7 @@ The OpenTelemetry Collector's `loadbalancing` exporter routes by key, but when t
 - **Adapter**: the piece that talks to the store. Kubernetes first (a ConfigMap and Leases); others can follow.
 - **Fence**: to refuse everything older than a given version, so an old sender is recognised and turned away.
 - **Fence call**: an empty OTLP request from the proposer to one receiver, with the version header. The receiver raises its floor, then answers 200; the 200 is its acknowledgement.
+- **Probe call**: an empty OTLP request from the proposer to one receiver, without the version header, every 2 seconds. It changes nothing; the answer shows the receiver is up and, while it is closed, names its start token.
 - **Start token**: a random value a receiver picks each time it starts. A started receiver is closed (it refuses every request with a version header) until a fence call with its current token opens it.
 - **Floor**: the lowest version a receiver accepts.
 - **Proposer**: the one process that starts a ring change, picked through the adapter (in Kubernetes: one sender holding a Lease, a small object that says "pod X holds this role until time T").
@@ -66,8 +67,8 @@ Store (Kubernetes adapter: ConfigMap + Leases)
 4. 200: done. Anything else: keep and retry, forever. A retry goes to the owner in the ring current at that moment.
 
 **Receiver**
-1. On start it is closed: floor 0, a new start token, not ready. It refuses every request with a version header and puts its token in a reply header of every answer while closed. The proposer sees it is not ready, gets the token, reads the store fresh, and sends a fence call with the version (`next` if a change is pending, else `current`) and the token. Only the current token opens it. The receiver never reads the store.
-2. Request with a version below the floor: 503. Request with a higher version: accept and raise the floor. No header: accept. Fence call: wait until the requests already let through are saved, raise the floor, then answer 200. Every answer names its floor in the version header (store decision 24).
+1. On start it is closed: floor 0, a new start token, not ready. It refuses every request with a version header and puts its token in a reply header of every answer while closed. The proposer's next probe call gets the token; the proposer reads the store fresh, and sends a fence call with the version (`next` if a change is pending, else `current`) and the token. Only the current token opens it. The receiver never reads the store.
+2. Request with a version below the floor: 503. Request with a higher version: accept and raise the floor. No header: accept, a probe call included. Fence call: wait until the requests already let through are saved, raise the floor, then answer 200. Every answer names its floor in the version header (store decision 24).
 3. Saves the data, then answers 200. Repeats are possible (a lost reply is retried), so the receiver must be able to drop them, for example by trace ID.
 
 ## Changing the ring, for example 8 to 9

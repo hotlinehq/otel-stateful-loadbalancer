@@ -18,7 +18,7 @@ import (
 )
 
 // The proposer of docs/spec.md, "Changing the ring", with the in-memory
-// store and receivers behind the real guard. Each round is one fence call
+// store and receivers behind the real guard. Each round is one probe call
 // every 2 seconds (store decision 13), on a clock the test owns.
 var _ = Describe("The proposer", func() {
 	var sut *proposerSUT
@@ -109,6 +109,27 @@ var _ = Describe("The proposer", func() {
 			Expect(sut.Accepts("r-3", 8)).To(BeFalse())
 			sut.Start("r-0")
 			sut.WaitUntilRing(9)
+		})
+
+		It("sends no fence call while no change is pending: a probe call changes no floor", func() {
+			sut.Wait(10 * time.Second)
+			Expect(sut.FenceCallsTo("r-0")).To(BeZero())
+			Expect(sut.Accepts("r-0", 8)).To(BeTrue())
+		})
+
+		It("fences only the receivers of the ring in use while a change is pending", func() {
+			sut.Want("r-0", "r-1", "r-2", "r-3")
+			sut.WaitUntilRing(9)
+			Expect(sut.FenceCallsTo("r-0")).To(Equal(1))
+			Expect(sut.FenceCallsTo("r-3")).To(BeZero())
+		})
+
+		It("opens a restarted receiver whose guard names its start token only to a fence call, as guards before probe calls do", func() {
+			sut.Wait(4 * time.Second)
+			sut.RestartWithOldGuard("r-0")
+			sut.Wait(4 * time.Second)
+			Expect(sut.Accepts("r-0", 8)).To(BeTrue())
+			Expect(sut.Accepts("r-0", 7)).To(BeFalse())
 		})
 
 		It("scales down once the removed receiver fenced at the new version", func() {
@@ -240,7 +261,7 @@ func forState(start store.State, wanted []string) *proposerSUT {
 	s := &proposerSUT{
 		memory:    memory,
 		store:     &breakableStore{Memory: memory, readsLeft: -1},
-		receivers: &fakeReceivers{guards: map[string]*receiver.Guard{}, stopped: map[string]bool{}, calls: map[string]int{}, deleted: map[string]bool{}},
+		receivers: &fakeReceivers{guards: map[string]*receiver.Guard{}, stopped: map[string]bool{}, old: map[string]bool{}, calls: map[string]int{}, fenceCalls: map[string]int{}, deleted: map[string]bool{}},
 		now:       time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC),
 		seen:      start,
 	}
@@ -270,6 +291,14 @@ func (s *proposerSUT) Start(name string) { s.receivers.setStopped(name, false) }
 // Restart replaces a receiver by a new one of the same name: closed, floor
 // 0, a new start token.
 func (s *proposerSUT) Restart(name string) { s.receivers.start(name) }
+
+// RestartWithOldGuard restarts a receiver behind a guard from before probe
+// calls, which names its start token only in its own answers, so a probe
+// call, passed through to the service, learns neither floor nor token.
+func (s *proposerSUT) RestartWithOldGuard(name string) {
+	s.receivers.start(name)
+	s.receivers.setOld(name)
+}
 
 // Delete deletes a receiver's pod: it is gone for good.
 func (s *proposerSUT) Delete(name string) { s.receivers.delete(name) }
@@ -361,7 +390,11 @@ func (s *proposerSUT) TwoOwnersSeen() []string { return s.twoOwners }
 func (s *proposerSUT) Writes() int             { return s.writes }
 func (s *proposerSUT) LastError() error        { return s.lastErr }
 func (s *proposerSUT) CallsTo(name string) int { return s.receivers.callsTo(name) }
-func (s *proposerSUT) ForgetCalls()            { s.receivers.forgetCalls() }
+
+// FenceCallsTo counts the fence calls without a start token to a receiver:
+// those that only raise its floor.
+func (s *proposerSUT) FenceCallsTo(name string) int { return s.receivers.fenceCallsTo(name) }
+func (s *proposerSUT) ForgetCalls()                 { s.receivers.forgetCalls() }
 
 // AnotherProposerWritesFirst makes the next write lose to another
 // proposer, which proposes r-0 alone in between.
@@ -423,14 +456,18 @@ func (b *breakableStore) setReadsLeft(n int) {
 	b.readsLeft = n
 }
 
-// fakeReceivers answers fence calls as receivers do over the wire: through
-// the real guard, refusing a version 0, which no header can carry.
+// fakeReceivers answers probe and fence calls as receivers do over the
+// wire, through the real guard.
 type fakeReceivers struct {
 	lock    sync.Mutex
 	wanted  []string
 	guards  map[string]*receiver.Guard
 	stopped map[string]bool
-	calls   map[string]int
+	// old are the receivers behind a guard from before probe calls.
+	old   map[string]bool
+	calls map[string]int
+	// fenceCalls counts the fence calls without a start token.
+	fenceCalls map[string]int
 	// deleted are the receivers whose pod is deleted.
 	deleted    map[string]bool
 	goneBroken bool
@@ -447,16 +484,33 @@ func (f *fakeReceivers) Wanted() []string {
 	return slices.Clone(f.wanted)
 }
 
+// Probe passes an empty export to the service, and the guard names its
+// floor and, while closed, its start token; an old guard names only its
+// floor.
+func (f *fakeReceivers) Probe(_ context.Context, name string) (ring.Version, string, error) {
+	f.lock.Lock()
+	f.calls[name]++
+	guard, stopped, old := f.guards[name], f.stopped[name], f.old[name]
+	f.lock.Unlock()
+	if guard == nil || stopped {
+		return 0, "", errNoAnswer
+	}
+	if old {
+		return guard.Floor(), "", nil
+	}
+	return guard.Floor(), guard.ClosedToken(), nil
+}
+
 func (f *fakeReceivers) Fence(_ context.Context, name string, v ring.Version, token string) (bool, string, error) {
 	f.lock.Lock()
 	f.calls[name]++
+	if token == "" {
+		f.fenceCalls[name]++
+	}
 	guard, stopped := f.guards[name], f.stopped[name]
 	f.lock.Unlock()
 	if guard == nil || stopped {
 		return false, "", errNoAnswer
-	}
-	if v == 0 {
-		return false, guard.ClosedToken(), nil
 	}
 	fenced := guard.Fence(v, token)
 	return fenced, guard.ClosedToken(), nil
@@ -497,6 +551,13 @@ func (f *fakeReceivers) start(name string) {
 	f.lock.Lock()
 	defer f.lock.Unlock()
 	f.guards[name] = guard
+	delete(f.old, name)
+}
+
+func (f *fakeReceivers) setOld(name string) {
+	f.lock.Lock()
+	defer f.lock.Unlock()
+	f.old[name] = true
 }
 
 func (f *fakeReceivers) known(name string) bool {
@@ -537,6 +598,12 @@ func (f *fakeReceivers) callsTo(name string) int {
 	f.lock.Lock()
 	defer f.lock.Unlock()
 	return f.calls[name]
+}
+
+func (f *fakeReceivers) fenceCallsTo(name string) int {
+	f.lock.Lock()
+	defer f.lock.Unlock()
+	return f.fenceCalls[name]
 }
 
 func (f *fakeReceivers) forgetCalls() {

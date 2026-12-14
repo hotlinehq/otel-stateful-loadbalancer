@@ -35,16 +35,16 @@ func (g grpcGuard) intercept(ctx context.Context, request any, _ *grpc.UnaryServ
 	incoming, _ := metadata.FromIncomingContext(ctx)
 	values := incoming.Get(g.versionHeader)
 	if len(values) == 0 {
-		g.setHeader(ctx, g.floorMetadata())
+		g.setHeader(ctx, g.floorAndTokenMetadata())
 		return handler(ctx, request)
 	}
 	if len(values) > 1 {
-		g.setHeader(ctx, g.floorMetadata())
+		g.setHeader(ctx, g.floorAndTokenMetadata())
 		return nil, status.Error(codes.InvalidArgument, "more than one "+g.versionHeader)
 	}
 	v, err := ring.ParseVersion(values[0])
 	if err != nil {
-		g.setHeader(ctx, g.floorMetadata())
+		g.setHeader(ctx, g.floorAndTokenMetadata())
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	if isEmpty(request) {
@@ -59,17 +59,23 @@ func (g grpcGuard) intercept(ctx context.Context, request any, _ *grpc.UnaryServ
 		return g.answer(ctx, false)
 	}
 	defer done()
-	g.setHeader(ctx, g.floorMetadata())
+	g.setHeader(ctx, g.floorAndTokenMetadata())
 	return handler(ctx, request)
 }
 
-// floorMetadata names the floor under the version header, so every answer
-// says how far the receiver has gone (store decision 24). A header carries
-// no 0, so a guard that has seen no version names none.
-func (g grpcGuard) floorMetadata() metadata.MD {
+// floorAndTokenMetadata names the floor under the version header, so every
+// answer says how far the receiver has gone (store decision 24). A header
+// carries no 0, so a guard that has seen no version names none. While
+// closed it names the start token too, so the proposer can open the guard
+// from any answer, a probe call's included: an empty export without the
+// version, which passes to the service.
+func (g grpcGuard) floorAndTokenMetadata() metadata.MD {
 	reply := metadata.MD{}
 	if floor := g.guard.Floor(); floor > 0 {
 		reply.Set(g.versionHeader, strconv.FormatUint(uint64(floor), 10))
+	}
+	if token := g.guard.ClosedToken(); token != "" {
+		reply.Set(g.tokenHeader, token)
 	}
 	return reply
 }
@@ -90,14 +96,10 @@ func isEmpty(request any) bool {
 	return ok && sized.SizeProto() == 0
 }
 
-// answer gives the guard's own reply. It names the floor, and while closed
-// the start token too, so the proposer can open the guard.
+// answer gives the guard's own reply, naming the floor, and while closed
+// the start token.
 func (g grpcGuard) answer(ctx context.Context, ok bool) (any, error) {
-	reply := g.floorMetadata()
-	if token := g.guard.ClosedToken(); token != "" {
-		reply.Set(g.tokenHeader, token)
-	}
-	g.setHeader(ctx, reply)
+	g.setHeader(ctx, g.floorAndTokenMetadata())
 	if !ok {
 		return nil, status.Error(codes.Unavailable, "refused by the ring guard")
 	}

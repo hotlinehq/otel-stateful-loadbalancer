@@ -17,7 +17,7 @@ You don't have to write these rules yourself. The guard does it for you: in a Co
 
 ## How calls travel
 
-Plain OTLP, over HTTP or gRPC, as the exporter's `protocol` says. There is no protocol of our own, only two headers.
+Plain OTLP, over HTTP or gRPC, as the exporter's `protocol` says. There is no protocol of our own, only two headers the receiver reads, and one it may read to tell the proposer's calls apart.
 
 - **HTTP**: `POST` with a protobuf body (`Content-Type: application/x-protobuf`) to `/v1/traces`, `/v1/metrics`, `/v1/logs` or `/v1development/profiles`. A data call may be sent compressed with gzip.
 - **gRPC**: the OTLP `Export` call of each signal. The headers travel as gRPC metadata, with names in small letters.
@@ -27,17 +27,19 @@ Plain OTLP, over HTTP or gRPC, as the exporter's `protocol` says. There is no pr
 | Header (default name) | On a call from the load balancer | On the receiver's answer |
 |---|---|---|
 | `x-ring-version` | Always. The version of the ring that picked this receiver as the owner. A whole number from 1 up, with no sign, spaces or leading zero. | The receiver's floor, on every answer: accepted, refused or bad, data call or fence call, and on calls without the header too. Left out only while the floor is 0, as a header carries no 0. The load balancer does not rely on it today; it is there so a later algorithm can. |
-| `x-ring-start` | Only on the fence call that opens a receiver: the start token the receiver named. | The receiver's start token, on every answer of its own while it is closed. |
+| `x-ring-start` | Only on the fence call that opens a receiver: the start token the receiver named. | The receiver's start token, on every answer while it is closed, calls without `x-ring-version` included. |
+| `x-ring-call` | On the proposer's calls only: `probe` on a probe call, `fence` on a fence call and an opening call. Not on data calls. The guard does not read it today; a service or a log can use it to tell these calls apart. | Never. |
 
-Both names can be changed (`version_header` and `start_token_header`), and both sides must use the same names. A name starts with `x-`, has only letters, digits, `-`, `_` and `.`, doesn't end in `-bin`, and the two names differ.
+All three names can be changed (`version_header`, `start_token_header` and `call_kind_header`), and both sides must use the same names. A name starts with `x-`, has only letters, digits, `-`, `_` and `.`, doesn't end in `-bin`, and the names differ.
 
-## The three kinds of call
+## The four kinds of call
 
 1. **Data call**: telemetry, with `x-ring-version`. The load balancer sends it only to the receiver that owns its key in that ring.
-2. **Fence call**: an empty body, with `x-ring-version`, and no start token. Over HTTP it is sent uncompressed (`Content-Encoding: identity`) to `/v1/traces`. Over gRPC it is a traces export with nothing in it. The proposer sends one to each receiver every 2 seconds, and before every ring change.
-3. **Opening call**: a fence call that also carries `x-ring-start` with the receiver's current start token.
+2. **Probe call**: an empty body, without `x-ring-version`, sent like a fence call: over HTTP uncompressed (`Content-Encoding: identity`) to `/v1/traces`, over gRPC a traces export with nothing in it. The proposer sends one to each receiver every 2 seconds, to learn which are up and which are closed. The receiver passes it to the service, which takes an empty export as nothing, and names its floor and, while closed, its start token in the answer. It changes nothing.
+3. **Fence call**: an empty body, with `x-ring-version`, and no start token, sent the same way. The proposer sends one, while a ring change is pending, to each receiver of the ring in use until it answers at the new version. It also sends one to a receiver whose answer to a probe call names neither a floor nor a start token, as a guard from before probe calls answers while closed, to learn its token.
+4. **Opening call**: a fence call that also carries `x-ring-start` with the receiver's current start token.
 
-A call without `x-ring-version` doesn't come from the load balancer. The receiver passes it on as it is (spec rule 6).
+Any other call without `x-ring-version` doesn't come from the load balancer. The receiver passes it on as it is (spec rule 6).
 
 ## What the receiver answers
 
@@ -51,7 +53,7 @@ The load balancer keeps every call it hasn't got a 200 for, and sends it again l
 
 ## What the receiver must hold
 
-1. **Start closed, every time it starts.** Floor 0, a new random start token made by the receiver itself, and a 503 for every call with a version. Name the start token in every answer while closed.
+1. **Start closed, every time it starts.** Floor 0, a new random start token made by the receiver itself, and a 503 for every call with a version. Name the start token in every answer while closed, also on a call it passes to the service.
 2. **Open only with the current start token.** An opening call with any other token gets a 503 and changes nothing. A fence call without a token raises the floor and leaves the receiver closed.
 3. **Refuse anything below the floor.** A data call with a version below the floor gets a 503 and never reaches the service.
 4. **Raise the floor, never lower it.** A data call or fence call at a higher version raises the floor to that version. Nothing lowers it.

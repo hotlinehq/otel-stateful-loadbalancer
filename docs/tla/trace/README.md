@@ -14,15 +14,15 @@ Words:
 3. Each step is logged with the state the code shows after it: the store's versions, each guard's floor and whether it is closed, which receivers are up, each sender's ring version and queue. What the code keeps to itself, such as the proposer's acknowledgements or the requests on the wire, is left out; the checker fills it in any way that fits.
 4. [`RingSwitchTrace.tla`](RingSwitchTrace.tla) reads one trace and checks that each line is a step of `RingSwitch.tla`, or a step that changes nothing the model keeps (such as a read of a store that did not change). If no path fits, the checker prints the first line it cannot follow.
 
-The proposer makes its fence calls from several goroutines at once. Calls to different receivers can come in any order, so the test logs them in receiver order, which keeps each seed's trace the same every time.
+A probe call changes nothing, so it writes no line; a start token it learns is logged with the proposer's next read of the store, as the model's `GetToken`. The proposer makes its fence calls from several goroutines at once. Calls to different receivers can come in any order, so the test logs them in receiver order, which keeps each seed's trace the same every time.
 
 ## Broken on purpose
 
 Five more runs use a fake that answers a fence call without raising the guard's floor (the model's `ackFirst`). The checker must refuse each of their traces. This shows the check can fail.
 
-## The fence calls of the code
+## What the first run found
 
-The code fences every receiver it knows every 2 seconds, at the version it read, so it learns which receivers are up (store decision 13). The model's usual fence call is narrower: only the receivers of the ring in use, only at the pending version, only until each answers. With `FenceAll = TRUE` the model lets a proposer fence any receiver at any time, at the version it read, and the trace check uses that. `fenceall-safety.cfg` checks the model's rules with it.
+The first version of the check refused every trace at its first fence call: the code then fenced every receiver every 2 seconds, which the model never does. The code now sends a probe call every 2 seconds instead, and fence calls only while a change is pending, as the model does (store decision 28).
 
 ## Run it
 

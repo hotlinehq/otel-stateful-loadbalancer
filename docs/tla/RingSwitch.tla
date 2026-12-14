@@ -94,17 +94,10 @@ EXTENDS Naturals, FiniteSets, TLC
 \*                confirmed write (repair/README.md, rule 4). FALSE: a
 \*                restart starts at floor 0. Not the same as Break
 \*                "diskFloor", where the kept floor replaces the closed start.
-\*   FenceAll   = TRUE: a proposer may send any receiver a fence call at any
-\*                time, at the version it read (the pending one, else the
-\*                committed one), answered or not. That is what the code
-\*                does: it fences every receiver it knows every 2 seconds,
-\*                which is also how it learns which are up (store decision
-\*                13). The trace check (trace/README.md) needs it. FALSE:
-\*                only the fence calls a change needs, as described below.
 \*   ta, tb, a, b = the names of the two senders and their two calls, given
 \*                as plain names (ta = ta) so the checker may swap them (see
 \*                ProposerAndSenderSymmetry).
-CONSTANTS Mode, MaxCrashes, Break, FloorFile, FenceAll, Proposers, ta, tb, a, b
+CONSTANTS Mode, MaxCrashes, Break, FloorFile, Proposers, ta, tb, a, b
 
 (*****************************************************************************)
 (* THE TINY WORLD                                                            *)
@@ -383,18 +376,17 @@ ReadStore(q) ==
                  closed, inc, tok>>
 
 \* The version proposer q fences receivers at: the pending one it read, or
-\* else the committed one. Used to open a started receiver, and with FenceAll
-\* for every fence call.
+\* else the committed one. Used to open a started receiver.
 FenceVersion(q) == IF seen[q][2] # 0 THEN seen[q][2] ELSE seen[q][1]
 
 \* Proposer q sends receiver p a fence call.
 \* WHEN: p is in the ring q read as committed, and p has not answered for
-\*       the pending version yet. With FenceAll: any receiver, at any time,
-\*       at FenceVersion(q).
+\*       the pending version yet.
 FenceCall(q, p) ==
   /\ Mode = "fence"
-  /\ FenceAll \/ (p \in Members[seen[q][1]] /\ seen[q][2] # 0 /\ acks[q][p] < seen[q][2])
-  /\ LET fm == [q |-> q, d |-> p, v |-> IF FenceAll THEN FenceVersion(q) ELSE seen[q][2], t |-> 0]
+  /\ p \in Members[seen[q][1]]
+  /\ seen[q][2] # 0 /\ acks[q][p] < seen[q][2]
+  /\ LET fm == [q |-> q, d |-> p, v |-> seen[q][2], t |-> 0]
      IN /\ fm \notin fmsgs
         /\ fmsgs' = fmsgs \cup {fm}
   /\ UNCHANGED <<current, next, acks, voted, up, floor, view, queue, msgs,
