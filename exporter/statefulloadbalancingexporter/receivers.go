@@ -206,6 +206,6 @@ func (f fencing) Fence(ctx context.Context, receiver string, v ring.Version, tok
 	return f.transport.fence(ctx, receiver, v, token)
 }
 
-func (f fencing) Probe(ctx context.Context, receiver string) (ring.Version, string, error) {
+func (f fencing) Probe(ctx context.Context, receiver string) (string, error) {
 	return f.transport.probe(ctx, receiver)
 }

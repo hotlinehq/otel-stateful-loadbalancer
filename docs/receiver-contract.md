@@ -36,10 +36,12 @@ All three names can be changed (`version_header`, `start_token_header` and `call
 
 1. **Data call**: telemetry, with `x-ring-version`. The load balancer sends it only to the receiver that owns its key in that ring.
 2. **Probe call**: an empty body, without `x-ring-version`, sent like a fence call: over HTTP uncompressed (`Content-Encoding: identity`) to `/v1/traces`, over gRPC a traces export with nothing in it. The proposer sends one to each receiver every 2 seconds, to learn which are up and which are closed. The receiver passes it to the service, which takes an empty export as nothing, and names its floor and, while closed, its start token in the answer. It changes nothing.
-3. **Fence call**: an empty body, with `x-ring-version`, and no start token, sent the same way. The proposer sends one, while a ring change is pending, to each receiver of the ring in use until it answers at the new version. It also sends one to a receiver whose answer to a probe call names neither a floor nor a start token, as a guard from before probe calls answers while closed, to learn its token.
+3. **Fence call**: an empty body, with `x-ring-version`, and no start token, sent the same way. The proposer sends one, while a ring change is pending, to each receiver of the ring in use until it answers at the new version.
 4. **Opening call**: a fence call that also carries `x-ring-start` with the receiver's current start token.
 
 Any other call without `x-ring-version` doesn't come from the load balancer. The receiver passes it on as it is (spec rule 6).
+
+Upgrade the receivers before the senders, or together. A guard from before probe calls never names its start token on a call it passes on, so a newer proposer never learns it and never opens that receiver (store decision 28).
 
 ## What the receiver answers
 

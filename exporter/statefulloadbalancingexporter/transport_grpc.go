@@ -205,17 +205,15 @@ func (t *grpcTransport) fence(ctx context.Context, owner string, version ring.Ve
 
 // probe sends an empty traces export without the version. The guard
 // passes it to the service and names its floor, and while closed its start
-// token, in the answer's metadata. An error that names neither means no
-// guard answered.
-func (t *grpcTransport) probe(ctx context.Context, owner string) (ring.Version, string, error) {
+// token, in the answer's metadata. An error whose answer names neither
+// means no guard answered.
+func (t *grpcTransport) probe(ctx context.Context, owner string) (string, error) {
 	header, err := t.emptyExport(metadata.AppendToOutgoingContext(ctx, t.callKindHeader, callProbe), owner)
-	// A floor that is not a version is no floor.
-	floor, _ := ring.ParseVersion(firstValue(header, t.versionHeader))
 	startToken := firstValue(header, t.tokenHeader)
-	if err != nil && floor == 0 && startToken == "" {
-		return 0, "", err
+	if err != nil && startToken == "" && len(header.Get(t.versionHeader)) == 0 {
+		return "", err
 	}
-	return floor, startToken, nil
+	return startToken, nil
 }
 
 // emptyExport sends an empty traces export and gives the answer's metadata.

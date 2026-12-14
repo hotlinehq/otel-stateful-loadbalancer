@@ -488,22 +488,21 @@ func (f *fakeReceivers) Wanted() []string {
 	return slices.Clone(f.wanted)
 }
 
-// Probe asks the real guard for its floor and, while closed, its start
-// token, and changes nothing, so it is no step of the model and writes no
+// Probe asks the real guard for its start token, named while it is
+// closed, and changes nothing, so it is no step of the model and writes no
 // line. A token it names is logged with the proposer's next read, as the
 // model's GetToken. Probes are lost on the way as fence calls are.
-func (f *fakeReceivers) Probe(_ context.Context, name string) (ring.Version, string, error) {
+func (f *fakeReceivers) Probe(_ context.Context, name string) (string, error) {
 	f.lock.Lock()
 	defer f.lock.Unlock()
 	if !f.up[name] || f.lost(name, 0, f.starts[name]) {
-		return 0, "", errNoAnswer
+		return "", errNoAnswer
 	}
-	guard := f.guards[name]
-	closedToken := guard.ClosedToken()
+	closedToken := f.guards[name].ClosedToken()
 	if closedToken != "" && !slices.Contains(f.named, name) {
 		f.named = append(f.named, name)
 	}
-	return guard.Floor(), closedToken, nil
+	return closedToken, nil
 }
 
 func (f *fakeReceivers) Fence(_ context.Context, name string, v ring.Version, token string) (bool, string, error) {

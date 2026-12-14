@@ -35,9 +35,8 @@ type transport interface {
 	fence(ctx context.Context, owner string, version ring.Version, token string) (fenced bool, startToken string, err error)
 	// probe sends owner an empty request without the version: a probe
 	// call, which the guard passes to the service, and answers naming its
-	// floor (0 for none) and, while closed, its start token. An error
-	// means no answer came.
-	probe(ctx context.Context, owner string) (floor ring.Version, startToken string, err error)
+	// start token while closed. An error means no answer came.
+	probe(ctx context.Context, owner string) (startToken string, err error)
 	// keepOnly closes what it holds open for any receiver not in owners,
 	// so receivers that left do not pile up.
 	keepOnly(owners []string)
@@ -173,18 +172,16 @@ func (t *httpTransport) fence(ctx context.Context, owner string, version ring.Ve
 // probe sends an empty traces request without the version, uncompressed
 // as a fence call is. Any answer counts: the service's own answer to an
 // empty export does not matter, only the guard's headers on it.
-func (t *httpTransport) probe(ctx context.Context, owner string) (ring.Version, string, error) {
+func (t *httpTransport) probe(ctx context.Context, owner string) (string, error) {
 	request, err := t.emptyCall(ctx, owner, callProbe)
 	if err != nil {
-		return 0, "", err
+		return "", err
 	}
 	_, header, err := t.do(request)
 	if err != nil {
-		return 0, "", err
+		return "", err
 	}
-	// A floor that is not a version is no floor.
-	floor, _ := ring.ParseVersion(header.Get(t.versionHeader))
-	return floor, header.Get(t.tokenHeader), nil
+	return header.Get(t.tokenHeader), nil
 }
 
 // emptyCall makes an empty traces request of the proposer's, marked with

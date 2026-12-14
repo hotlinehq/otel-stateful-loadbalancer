@@ -43,10 +43,10 @@ type Store interface {
 type Receivers interface {
 	// Wanted lists the receivers that should make up the ring.
 	Wanted() []string
-	// Probe asks a receiver for its floor and, while it is closed, its
-	// start token, with a call that changes nothing. floor is 0 when it
-	// names none. An error means it did not answer.
-	Probe(ctx context.Context, receiver string) (floor ring.Version, startToken string, err error)
+	// Probe asks a receiver, with a call that changes nothing, for its
+	// start token, which it names while it is closed. An error means it
+	// did not answer.
+	Probe(ctx context.Context, receiver string) (startToken string, err error)
 	// Fence sends a receiver a fence call at version v, carrying its start
 	// token or "". fenced is true when it answered 200; startToken is the
 	// token it names while it is closed. An error means it did not answer.
@@ -81,9 +81,9 @@ func New(s Store, receivers Receivers, shards int) *Proposer {
 
 // Round does one round at time now: it probes every receiver that is due,
 // fences those that need it, opens those that are closed, then commits the
-// pending change or proposes a new one. wrote says it wrote the store, so the caller can run the next
-// round at once rather than wait: a proposal is fenced and committed in
-// milliseconds when every receiver answers. An error from the store ends
+// pending change or proposes a new one. wrote says it wrote the store, so
+// the caller can run the next round at once rather than wait: a proposal
+// is fenced and committed in milliseconds when every receiver answers. An error from the store ends
 // the round early; the next round starts again from a fresh read.
 func (p *Proposer) Round(ctx context.Context, now time.Time) (wrote bool, err error) {
 	state, err := p.store.Read(ctx)
@@ -91,8 +91,8 @@ func (p *Proposer) Round(ctx context.Context, now time.Time) (wrote bool, err er
 		return false, err
 	}
 	wanted := p.receivers.Wanted()
-	closed, unnamed := p.probe(ctx, now, state, wanted)
-	maps.Copy(closed, p.fence(ctx, now, state, unnamed))
+	closed := p.probe(ctx, now, state, wanted)
+	maps.Copy(closed, p.fence(ctx, now, state))
 	if err := p.open(ctx, closed); err != nil {
 		return false, err
 	}
@@ -105,8 +105,8 @@ func (p *Proposer) Round(ctx context.Context, now time.Time) (wrote bool, err er
 // probe sends a probe call to every receiver that is due: the members of
 // the ring in use and of the pending one, and the wanted ones, so it can
 // tell when they are up. It returns the start tokens of those that answered
-// closed, and those that answered naming neither a floor nor a token.
-func (p *Proposer) probe(ctx context.Context, now time.Time, state store.State, wanted []string) (closed map[string]string, unnamed []string) {
+// closed.
+func (p *Proposer) probe(ctx context.Context, now time.Time, state store.State, wanted []string) map[string]string {
 	called := union(members(state), wanted)
 	p.forgetAllBut(called, now)
 	var due []string
@@ -115,34 +115,26 @@ func (p *Proposer) probe(ctx context.Context, now time.Time, state store.State, 
 			due = append(due, receiver)
 		}
 	}
-	answers := make([]probeAnswer, len(due))
+	answers := make([]*answer, len(due))
 	inParallel(due, func(i int, receiver string) {
-		floor, startToken, err := p.receivers.Probe(ctx, receiver)
-		answers[i] = probeAnswer{floor: floor, startToken: startToken, err: err}
+		startToken, err := p.receivers.Probe(ctx, receiver)
+		answers[i] = &answer{startToken: startToken, err: err}
 	})
-	closed = map[string]string{}
+	closed := map[string]string{}
 	for i, receiver := range due {
-		a := answers[i]
-		p.health[receiver].heard(now, a.err == nil)
-		switch {
-		case a.err != nil:
-		case a.startToken != "":
-			closed[receiver] = a.startToken
-		case a.floor == 0:
-			unnamed = append(unnamed, receiver)
+		p.health[receiver].heard(now, answers[i].err == nil)
+		if answers[i].err == nil && answers[i].startToken != "" {
+			closed[receiver] = answers[i].startToken
 		}
 	}
-	return closed, unnamed
+	return closed
 }
 
-// fence sends a fence call at the version the store holds to each receiver
-// that needs one, and returns the start tokens of those that answered
-// closed. While a change is pending, those are the receivers of the ring in
-// use that are due and have not fenced at the pending version. Any time,
-// they are the unnamed ones: a guard that names its token only in its own
-// answers, as guards did before probe calls, answers a probe naming nothing
-// while it is closed, and names its token in the answer to a fence call.
-func (p *Proposer) fence(ctx context.Context, now time.Time, state store.State, unnamed []string) map[string]string {
+// fence sends a fence call at the pending version to each receiver of the
+// ring in use that is due and has not fenced at it yet, and returns the
+// start tokens of those that answered closed. With no change pending it
+// sends none.
+func (p *Proposer) fence(ctx context.Context, now time.Time, state store.State) map[string]string {
 	var called []string
 	if state.Next != 0 {
 		for _, receiver := range state.Receivers {
@@ -151,8 +143,7 @@ func (p *Proposer) fence(ctx context.Context, now time.Time, state store.State, 
 			}
 		}
 	}
-	called = union(called, unnamed)
-	v := target(state)
+	v := state.Next
 	answers := make([]*answer, len(called))
 	inParallel(called, func(i int, receiver string) {
 		answers[i] = p.call(ctx, receiver, v, "")
@@ -253,14 +244,7 @@ func (p *Proposer) swap(ctx context.Context, from, to store.State) (bool, error)
 	return true, nil
 }
 
-// probeAnswer is what one probe call got back.
-type probeAnswer struct {
-	floor      ring.Version
-	startToken string
-	err        error
-}
-
-// answer is what one fence call got back.
+// answer is what one probe or fence call got back.
 type answer struct {
 	startToken string
 	err        error
