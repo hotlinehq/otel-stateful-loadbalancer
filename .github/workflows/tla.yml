@@ -1,8 +1,14 @@
 # The model check of the spec (docs/tla/README.md). It takes hours, so it
 # runs by hand only, never on a pull request or a schedule (Peter,
 # 2026-12-10): Actions tab, "tla", Run workflow. Each config runs as its own
-# job, so GitHub runs them side by side on separate machines, and one that
-# fails does not stop the others.
+# job, so one that fails does not stop the others.
+#
+# The checks run on our own machine, the Oracle ARM computer with 2 cores
+# that Hotline's load test uses too (labelled hotline-load; Peter,
+# 2026-12-14). It takes one job at a time, so the configs, and Hotline's and
+# our load tests, wait their turn in GitHub's queue, for up to 24 hours. A
+# job there is not held to GitHub's 6 hours. The repository is public, so
+# this workflow must never get a pull_request trigger.
 name: tla
 on:
   workflow_dispatch:
@@ -22,32 +28,34 @@ jobs:
   check:
     needs: configs
     name: ${{ matrix.config }}
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, linux, arm64, hotline-load]
+    # The longest check, cas-safety.cfg, took about 3.5 hours on GitHub's 4
+    # cores, so about twice that here.
+    timeout-minutes: 720
     strategy:
       fail-fast: false
       matrix:
         config: ${{ fromJSON(needs.configs.outputs.list) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      # The machine has no Java of its own.
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
       # The states the checker has seen can grow to tens of gigabytes; two
-      # broken configs filled 36 GB on a Mac. The machine comes with about
-      # 14 GB free, so delete preinstalled tools this job never uses, then
-      # keep the states on whichever disk has the most room.
-      - name: make room for the checker's states
+      # broken configs filled 36 GB on a Mac. They go in the job's own temp
+      # folder, which the runner empties before each job, and are deleted
+      # after it, so the shared machine's disk does not fill up.
+      - name: keep the checker's states in the job's temp folder
         run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-          dir=$RUNNER_TEMP/tla-states
-          if [ -d /mnt ] && [ "$(df --output=avail /mnt | tail -1)" -gt "$(df --output=avail / | tail -1)" ]; then
-            dir=/mnt/tla-states
-            sudo mkdir -p "$dir" && sudo chown "$USER" "$dir"
-          fi
-          echo "TLA_STATES_DIR=$dir" >> "$GITHUB_ENV"
-          df -h / /mnt 2>/dev/null || df -h /
+          echo "TLA_STATES_DIR=$RUNNER_TEMP/tla-states" >> "$GITHUB_ENV"
+          df -h "$RUNNER_TEMP"
       - name: ${{ matrix.config }} gives the answer it must
         run: make tla-check CONFIG=${{ matrix.config }}
-        # GitHub stops a job at 6 hours; stopping this step at 5 leaves time
-        # to save the log.
-        timeout-minutes: 300
+        # Stopping this step before the job's limit leaves time to save the
+        # log.
+        timeout-minutes: 700
       - name: keep the log
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -55,3 +63,6 @@ jobs:
           name: ${{ matrix.config }}.log
           path: docs/tla/${{ matrix.config }}.log
           if-no-files-found: ignore
+      - name: delete the checker's states
+        if: always()
+        run: rm -rf "$TLA_STATES_DIR"
