@@ -492,10 +492,13 @@ func (f *fakeReceivers) Fence(_ context.Context, name string, v ring.Version, to
 	defer f.lock.Unlock()
 	start := f.tokens[token]
 	sent := line{Receiver: name, Version: v, Token: start}
-	f.pending = append(f.pending, pendingLine{step: "fence-sent", line: sent})
+	// A call that never reaches its receiver is no step of the model: the
+	// model's network only holds calls that will be handled or may be.
 	if !f.up[name] || f.lost(name, v, start) {
+		f.pending = append(f.pending, pendingLine{step: "fence-lost", line: sent})
 		return false, "", errNoAnswer
 	}
+	f.pending = append(f.pending, pendingLine{step: "fence-sent", line: sent})
 	guard := f.guards[name]
 	var fenced bool
 	if f.breakFences && token == "" && guard.Floor() < v {

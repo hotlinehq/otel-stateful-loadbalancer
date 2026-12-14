@@ -92,6 +92,10 @@ FenceSentLine ==
 \* The receiver handles that fence call.
 FenceHandledLine == HandleFence(FenceMsg)
 
+\* A fence call lost before it reached its receiver, or sent to one that is
+\* down, changes nothing: the model leaves it out.
+FenceLostLine == Unchanged
+
 ProposeLine == Propose(Q)
 CommitLine == Commit(Q)
 
@@ -106,6 +110,7 @@ Step ==
     [] Line.step = "token"         -> TokenLine
     [] Line.step = "fence-sent"    -> FenceSentLine
     [] Line.step = "fence-handled" -> FenceHandledLine
+    [] Line.step = "fence-lost"    -> FenceLostLine
     [] Line.step = "propose"       -> ProposeLine
     [] Line.step = "commit"        -> CommitLine
 
