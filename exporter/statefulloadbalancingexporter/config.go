@@ -26,9 +26,10 @@ const defaultCallKindHeader = "x-ring-call"
 var (
 	// ErrProtocol refuses a config without a client block, or with both.
 	ErrProtocol = errors.New("http or grpc: exactly one of them is required, holding the client settings of that protocol")
-	// ErrEndpoint refuses an endpoint in the client block: the receivers
-	// list decides each call's address (exporter decision 35).
-	ErrEndpoint = errors.New("endpoint: not a setting here, as the receivers list decides each call's address")
+	// ErrEndpoint refuses a setting of the client block that names where
+	// calls go: endpoint, grpc.authority or a fixed Host header. The
+	// receivers list decides each call's address (exporter decision 35).
+	ErrEndpoint = errors.New("endpoint, authority and a fixed Host header: not settings here, as the receivers list decides each call's address")
 	// ErrHTTPTimeout refuses a timeout in the http block: the timeout at
 	// the top holds for both protocols.
 	ErrHTTPTimeout = errors.New("http.timeout: not a setting here, use timeout at the top")
@@ -408,7 +409,7 @@ func (c *Config) Validate() error {
 // 35). The Collector checks the rest of the block itself.
 func (c *Config) clientErrors() []error {
 	var errs []error
-	var endpoint string
+	var endpoint, authority string
 	var headers configopaque.MapList
 	overHTTP, overGRPC := c.HTTP.Get(), c.GRPC.Get()
 	switch {
@@ -420,16 +421,21 @@ func (c *Config) clientErrors() []error {
 			errs = append(errs, ErrHTTPTimeout)
 		}
 	default:
-		endpoint, headers = overGRPC.Endpoint, overGRPC.Headers
+		endpoint, authority, headers = overGRPC.Endpoint, overGRPC.Authority, overGRPC.Headers
 	}
-	if endpoint != "" {
+	// The Collector's HTTP client sends a fixed Host header as the
+	// request's host, and gRPC's authority stands for it too.
+	fixedHost, fixedRingHeader := false, false
+	for name := range headers.Iter {
+		fixedHost = fixedHost || strings.EqualFold(name, "host")
+		fixedRingHeader = fixedRingHeader || strings.EqualFold(name, c.VersionHeader) ||
+			strings.EqualFold(name, c.StartTokenHeader) || strings.EqualFold(name, c.CallKindHeader)
+	}
+	if endpoint != "" || authority != "" || fixedHost {
 		errs = append(errs, ErrEndpoint)
 	}
-	for name := range headers.Iter {
-		if strings.EqualFold(name, c.VersionHeader) || strings.EqualFold(name, c.StartTokenHeader) || strings.EqualFold(name, c.CallKindHeader) {
-			errs = append(errs, ErrFixedHeader)
-			break
-		}
+	if fixedRingHeader {
+		errs = append(errs, ErrFixedHeader)
 	}
 	return errs
 }

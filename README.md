@@ -121,7 +121,7 @@ exporters:
         ca_file: /etc/receivers/ca.pem
 ```
 
-Three settings of the block are refused, as the exporter sets them itself: `endpoint` (the receivers list decides each call's address), `http.timeout` (use `timeout` at the top, for both protocols), and a fixed header named as `version_header`, `start_token_header` or `call_kind_header`. An authenticator that asks for TLS, as `bearertokenauth` does over gRPC, does not start with `insecure: true`. Whoever can write the store can already choose where data goes with `static`, `file`, `dns` or `dns_srv` receivers; with auth set, those calls carry the credentials too, so guard the store as you guard the token. ([docs/decisions/exporter.md](docs/decisions/exporter.md), decision 35.)
+These settings of the block are refused, as the exporter sets them itself: `endpoint`, `grpc.authority` and a fixed `Host` header (the receivers list decides each call's address), `http.timeout` (use `timeout` at the top, for both protocols), and a fixed header named as `version_header`, `start_token_header` or `call_kind_header`. An authenticator that asks for TLS, as `bearertokenauth` does over gRPC, does not start with `insecure: true`. Whoever can write the store can already choose where data goes with `static`, `file`, `dns` or `dns_srv` receivers; with auth set, those calls carry the credentials too, so guard the store as you guard the token. ([docs/decisions/exporter.md](docs/decisions/exporter.md), decision 35.)
 
 ### Shards and their queues
 

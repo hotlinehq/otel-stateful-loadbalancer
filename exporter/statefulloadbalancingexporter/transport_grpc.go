@@ -26,8 +26,9 @@ import (
 )
 
 // trialAddress is where the connection built at start to check the
-// settings would go; it never makes a call.
-const trialAddress = "localhost:4317"
+// settings goes: the Collector's client connects at once, so it names a
+// socket file that cannot exist, and no service ever sees it.
+const trialAddress = "unix:///dev/null/no-such-socket"
 
 // grpcTransport is OTLP over gRPC: one connection per receiver, the
 // version in the call's metadata. Only an OK answer counts as delivered.
@@ -80,7 +81,7 @@ func newGRPCTransport(ctx context.Context, host component.Host, telemetry compon
 	// Connections open later, as receivers come. One built now, and closed
 	// unused, refuses at start what any would refuse: TLS settings that
 	// cannot be loaded, a compression gRPC cannot use, a missing
-	// authenticator. gRPC dials only on the first call.
+	// authenticator.
 	trial, err := t.dial(trialAddress)
 	if err != nil {
 		return nil, err

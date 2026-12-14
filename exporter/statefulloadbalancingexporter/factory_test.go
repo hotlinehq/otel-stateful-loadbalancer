@@ -99,6 +99,16 @@ var _ = Describe("The exporter's settings", func() {
 			To(MatchError(statefulloadbalancingexporter.ErrEndpoint))
 	})
 
+	It("refuses the other settings that name where calls go: a fixed Host header, in any case, and grpc's authority (code review)", func() {
+		for _, name := range []string{"Host", "host"} {
+			headers := map[string]any{"headers": map[string]any{name: "r0.example"}}
+			Expect(sut.FromYAML(map[string]any{"http": headers}).Validate()).To(MatchError(statefulloadbalancingexporter.ErrEndpoint), name)
+			Expect(sut.OverGRPCFromYAML(headers).Validate()).To(MatchError(statefulloadbalancingexporter.ErrEndpoint), name)
+		}
+		Expect(sut.OverGRPCFromYAML(map[string]any{"authority": "r0.example"}).Validate()).
+			To(MatchError(statefulloadbalancingexporter.ErrEndpoint))
+	})
+
 	It("refuses a timeout in the http block: the timeout at the top holds for both protocols (Q5, Peter, 2026-12-14)", func() {
 		Expect(sut.FromYAML(map[string]any{"http": map[string]any{"timeout": "1s"}}).Validate()).
 			To(MatchError(statefulloadbalancingexporter.ErrHTTPTimeout))
