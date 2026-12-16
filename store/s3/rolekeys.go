@@ -21,10 +21,10 @@ import (
 )
 
 var (
-	// ErrNoRole refuses a pod with no AWS role to get keys for.
-	ErrNoRole = errors.New("no AWS role in the pod's environment: it needs AWS_WEB_IDENTITY_TOKEN_FILE and AWS_ROLE_ARN, or AWS_CONTAINER_CREDENTIALS_FULL_URI")
-	// ErrRoleKeys is an answer with no keys in it, or a refusal.
-	ErrRoleKeys = errors.New("could not get keys for the pod's AWS role")
+	// ErrNoAWSRole refuses a pod with no AWS role to get keys for.
+	ErrNoAWSRole = errors.New("no AWS role in the pod's environment: it needs AWS_WEB_IDENTITY_TOKEN_FILE and AWS_ROLE_ARN, or AWS_CONTAINER_CREDENTIALS_FULL_URI")
+	// ErrAWSRoleKeys is an answer with no keys in it, or a refusal.
+	ErrAWSRoleKeys = errors.New("could not get keys for the pod's AWS role")
 )
 
 // renewBefore is how long before keys end they are fetched again, as the
@@ -34,13 +34,13 @@ const renewBefore = 5 * time.Minute
 // maxAnswer is the most read of a sign-in answer: keys are under 4 KiB.
 const maxAnswer = 64 << 10
 
-// RoleKeys are short-lived keys for the pod's AWS role, fetched when
+// AWSRoleKeys are short-lived keys for the pod's AWS role, fetched when
 // first asked for and again shortly before they end (store decision 29).
 // Two sources, in the AWS SDK's order: the Kubernetes service account
 // role, where the pod trades its token file for keys with AWS's sign-in
 // service (STS); and EKS Pod Identity, where the pod asks the node's
 // agent. Both rotate their tokens, so the token is read at each fetch.
-type RoleKeys struct {
+type AWSRoleKeys struct {
 	fetch func(context.Context) (sigv4.Keys, time.Time, error)
 
 	lock sync.Mutex
@@ -48,9 +48,9 @@ type RoleKeys struct {
 	ends time.Time
 }
 
-// NewRoleKeys finds the pod's role in its environment, read with getenv,
+// NewAWSRoleKeys finds the pod's role in its environment, read with getenv,
 // and fetches its keys through client.
-func NewRoleKeys(getenv func(string) string, client *http.Client) (*RoleKeys, error) {
+func NewAWSRoleKeys(getenv func(string) string, client *http.Client) (*AWSRoleKeys, error) {
 	if tokenFile, role := getenv("AWS_WEB_IDENTITY_TOKEN_FILE"), getenv("AWS_ROLE_ARN"); tokenFile != "" && role != "" {
 		session := getenv("AWS_ROLE_SESSION_NAME")
 		if session == "" {
@@ -64,7 +64,7 @@ func NewRoleKeys(getenv func(string) string, client *http.Client) (*RoleKeys, er
 		default:
 			address = "https://sts.amazonaws.com"
 		}
-		return &RoleKeys{fetch: func(ctx context.Context) (sigv4.Keys, time.Time, error) {
+		return &AWSRoleKeys{fetch: func(ctx context.Context) (sigv4.Keys, time.Time, error) {
 			return fromServiceAccount(ctx, client, address, tokenFile, role, session)
 		}}, nil
 	}
@@ -73,16 +73,16 @@ func NewRoleKeys(getenv func(string) string, client *http.Client) (*RoleKeys, er
 			return nil, err
 		}
 		tokenFile, token := getenv("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE"), getenv("AWS_CONTAINER_AUTHORIZATION_TOKEN")
-		return &RoleKeys{fetch: func(ctx context.Context) (sigv4.Keys, time.Time, error) {
+		return &AWSRoleKeys{fetch: func(ctx context.Context) (sigv4.Keys, time.Time, error) {
 			return fromAgent(ctx, client, address, tokenFile, token)
 		}}, nil
 	}
-	return nil, ErrNoRole
+	return nil, ErrNoAWSRole
 }
 
 // Keys gives keys that last at least five more minutes, fetching new ones
 // when the ones it holds end sooner.
-func (r *RoleKeys) Keys(ctx context.Context) (sigv4.Keys, error) {
+func (r *AWSRoleKeys) Keys(ctx context.Context) (sigv4.Keys, error) {
 	r.lock.Lock()
 	defer r.lock.Unlock()
 	if r.held.ID != "" && time.Until(r.ends) > renewBefore {
@@ -102,13 +102,13 @@ func (r *RoleKeys) Keys(ctx context.Context) (sigv4.Keys, error) {
 func checkAgent(address string) error {
 	parsed, err := url.Parse(address)
 	if err != nil {
-		return fmt.Errorf("%w: AWS_CONTAINER_CREDENTIALS_FULL_URI: %w", ErrRoleKeys, err)
+		return fmt.Errorf("%w: AWS_CONTAINER_CREDENTIALS_FULL_URI: %w", ErrAWSRoleKeys, err)
 	}
 	host := parsed.Hostname()
 	if ip := net.ParseIP(host); parsed.Scheme == "https" || slices.Contains([]string{"169.254.170.2", "169.254.170.23", "fd00:ec2::23", "localhost"}, host) || (ip != nil && ip.IsLoopback()) {
 		return nil
 	}
-	return fmt.Errorf("%w: AWS_CONTAINER_CREDENTIALS_FULL_URI %q is neither HTTPS nor the node's agent", ErrRoleKeys, address)
+	return fmt.Errorf("%w: AWS_CONTAINER_CREDENTIALS_FULL_URI %q is neither HTTPS nor the node's agent", ErrAWSRoleKeys, address)
 }
 
 // stsAnswer is the part of STS's answer to AssumeRoleWithWebIdentity that
@@ -142,7 +142,7 @@ func fromServiceAccount(ctx context.Context, client *http.Client, address, token
 	}
 	var answer stsAnswer
 	if err := xml.Unmarshal(body, &answer); err != nil {
-		return sigv4.Keys{}, time.Time{}, fmt.Errorf("%w: %w", ErrRoleKeys, err)
+		return sigv4.Keys{}, time.Time{}, fmt.Errorf("%w: %w", ErrAWSRoleKeys, err)
 	}
 	return keysOf(answer.ID, answer.Secret, answer.Token, answer.Expires)
 }
@@ -156,7 +156,7 @@ func fromAgent(ctx context.Context, client *http.Client, address, tokenFile, tok
 		}
 		token = strings.TrimSpace(string(read))
 	}
-	// It cannot fail: NewRoleKeys parsed the address.
+	// It cannot fail: NewAWSRoleKeys parsed the address.
 	request, _ := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
 	if token != "" {
 		request.Header.Set("Authorization", token)
@@ -168,7 +168,7 @@ func fromAgent(ctx context.Context, client *http.Client, address, tokenFile, tok
 	// The agent's answer is one JSON object of strings, in its own names.
 	var answer map[string]any
 	if err := json.Unmarshal(body, &answer); err != nil {
-		return sigv4.Keys{}, time.Time{}, fmt.Errorf("%w: %w", ErrRoleKeys, err)
+		return sigv4.Keys{}, time.Time{}, fmt.Errorf("%w: %w", ErrAWSRoleKeys, err)
 	}
 	text := func(name string) string {
 		value, _ := answer[name].(string)
@@ -189,7 +189,7 @@ func fetchAnswer(client *http.Client, request *http.Request) ([]byte, error) {
 		return nil, err
 	}
 	if answer.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%w: %s answered %d: %.200s", ErrRoleKeys, request.URL.Host, answer.StatusCode, body)
+		return nil, fmt.Errorf("%w: %s answered %d: %.200s", ErrAWSRoleKeys, request.URL.Host, answer.StatusCode, body)
 	}
 	return body, nil
 }
@@ -198,7 +198,7 @@ func fetchAnswer(client *http.Client, request *http.Request) ([]byte, error) {
 func keysOf(id, secret, token, expires string) (sigv4.Keys, time.Time, error) {
 	ends, err := time.Parse(time.RFC3339, expires)
 	if id == "" || secret == "" || token == "" || err != nil {
-		return sigv4.Keys{}, time.Time{}, fmt.Errorf("%w: the answer holds no keys, or no time they end", ErrRoleKeys)
+		return sigv4.Keys{}, time.Time{}, fmt.Errorf("%w: the answer holds no keys, or no time they end", ErrAWSRoleKeys)
 	}
 	return sigv4.Keys{ID: id, Secret: secret, Token: token}, ends, nil
 }

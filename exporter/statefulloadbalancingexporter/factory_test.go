@@ -5,6 +5,7 @@ import (
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store"
+	"github.com/hotlinehq/otel-stateful-loadbalancer/store/s3"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/config/configcompression"
@@ -274,10 +275,6 @@ var _ = Describe("The exporter's settings", func() {
 			{Region: "eu-central-1", FilePath: "rings/latency.json"},
 			{Bucket: "ring-store", FilePath: "rings/latency.json"},
 			{Bucket: "ring-store", Region: "eu-central-1"},
-			// The lease sits next to it, named after a JSON file.
-			{Bucket: "ring-store", Region: "eu-central-1", FilePath: "rings/latency"},
-			{Bucket: "ring-store", Region: "eu-central-1", FilePath: "/rings/latency.json"},
-			{Bucket: "ring-store", Region: "eu-central-1", FilePath: "rings/latency.json", Endpoint: "minio:9000"},
 			// A key with no secret, or a secret with no key, signs nothing.
 			{Bucket: "ring-store", Region: "eu-central-1", FilePath: "rings/latency.json", AccessKeyID: "key"},
 			{Bucket: "ring-store", Region: "eu-central-1", FilePath: "rings/latency.json", SecretAccessKey: "secret"},
@@ -285,6 +282,11 @@ var _ = Describe("The exporter's settings", func() {
 			config.Store.S3 = &broken
 			Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrS3Store))
 		}
+		// The S3 store says what it takes, so its own words reach the user.
+		config.Store.S3 = &statefulloadbalancingexporter.S3StoreConfig{Bucket: "ring-store", Region: "eu-central-1", FilePath: "/rings/latency.json"}
+		Expect(config.Validate()).To(MatchError(s3.ErrPath))
+		config.Store.S3 = &statefulloadbalancingexporter.S3StoreConfig{Bucket: "ring-store", Region: "eu-central-1", FilePath: "rings/latency.json", Endpoint: "minio:9000"}
+		Expect(config.Validate()).To(MatchError(s3.ErrEndpoint))
 		config.Store.S3 = &statefulloadbalancingexporter.S3StoreConfig{
 			Bucket: "ring-store", Region: "auto", FilePath: "rings/latency.json", Endpoint: "https://storage.example.com",
 			ForcePathStyle: true, AccessKeyID: "key", SecretAccessKey: "secret",

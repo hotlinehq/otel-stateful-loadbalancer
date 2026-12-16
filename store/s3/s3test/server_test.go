@@ -20,8 +20,8 @@ var _ = Describe("The fake S3 service", func() {
 		Expect(sut.StatusOf(http.MethodGet, "/ring-store/state.json", false)).To(Equal(http.StatusForbidden))
 	})
 
-	It("refuses a call outside its bucket, or of the bucket itself", func() {
-		Expect(sut.StatusOf(http.MethodGet, "/other/state.json", true)).To(Equal(http.StatusBadRequest))
+	It("answers that a bucket other than its own does not exist, and refuses a call of the bucket itself", func() {
+		Expect(sut.StatusOf(http.MethodGet, "/other/state.json", true)).To(Equal(http.StatusNotFound))
 		Expect(sut.StatusOf(http.MethodGet, "/ring-store/", true)).To(Equal(http.StatusBadRequest))
 	})
 

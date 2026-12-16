@@ -71,7 +71,17 @@ var _ = Describe("The S3 store", func() {
 			Expect(sut.CheckObjectWasWritten()).To(BeTrue())
 		})
 
-		It("writes nothing when the check's conditional write fails for another reason", func() {
+		It("puts a condition on every write of the check, so a bucket policy that refuses writes with none lets it through", func() {
+			Expect(sut.TryProposeFirstRingIn(sut.ProcessUnderConditionsPolicy(), "r-0")).To(Succeed())
+			Expect(sut.TryProposeFirstRingIn(sut.ProcessUnderConditionsPolicy(), "r-0")).To(MatchError(store.ErrConflict))
+		})
+
+		It("writes nothing when a write of the check that must be refused fails for another reason", func() {
+			Expect(sut.TryProposeFirstRingIn(sut.ProcessWhoseIfMatchWritesFail(), "r-0")).To(MatchError(ContainSubstring("503")))
+			Expect(sut.StateWasWritten()).To(BeFalse())
+		})
+
+		It("writes nothing when the check file cannot be made", func() {
 			sut.RefuseNextConditionalWrites(1, http.StatusServiceUnavailable)
 			Expect(sut.TryProposeFirstRingIn(sut.Process(), "r-0")).To(MatchError(s3.ErrAnswer))
 			Expect(sut.StateWasWritten()).To(BeFalse())
@@ -107,6 +117,16 @@ var _ = Describe("The S3 store", func() {
 			err := sut.TryProposeFrom(sut.Read(), "r-0", "r-1")
 			Expect(err).To(MatchError(s3.ErrAnswer))
 			Expect(err).To(MatchError(ContainSubstring("403")))
+		})
+
+		It("counts a missing bucket as the service's answer, not as no ring yet or a conflict, so a wrong bucket name shows", func() {
+			Expect(sut.TryReadIn(sut.ProcessOfAnotherBucket())).To(MatchError(s3.ErrAnswer))
+			Expect(sut.TryProposeFirstRingIn(sut.ProcessOfAnotherBucket(), "r-0")).To(MatchError(s3.ErrAnswer))
+		})
+
+		It("refuses an answer with no ETag, as its next write would have no condition to rest on", func() {
+			Expect(sut.TryReadIn(sut.ProcessWithoutETags())).To(MatchError(s3.ErrAnswer))
+			Expect(sut.TryProposeFrom(sut.Read(), "r-0", "r-1")).To(Succeed())
 		})
 
 		It("refuses a step that is neither a proposal nor a commit before it calls the service", func() {
@@ -272,6 +292,14 @@ var _ = Describe("The S3 store", func() {
 			Eventually(held.Done()).Should(BeClosed())
 		})
 
+		It("learns it lost the role before another process could take the lease, when a renewal's answer never comes", func() {
+			holder, taker := sut.Process(), sut.Process()
+			held := sut.BecomeProposer(holder)
+			sut.Stall(holder)
+			Eventually(sut.StartBecomingProposer(taker)).WithTimeout(5 * time.Second).Should(BeClosed())
+			Expect(held.Done()).To(BeClosed())
+		})
+
 		It("has given the lease up by the time it tells the holder the role ended", func() {
 			held, resign := sut.BecomeProposerUntilResigned(sut.Process())
 			resign()
@@ -307,21 +335,24 @@ var _ = Describe("The S3 store", func() {
 		BeforeEach(func() { sut = forS3() })
 
 		It("refuses times where the holder could not renew the lease before it ends, or a watch that never reads", func() {
-			for _, times := range []s3.Times{
-				{RoleDuration: time.Second, ReadEvery: time.Second},
-				{RoleDuration: time.Second, RetryPeriod: time.Second, ReadEvery: time.Second},
-				{RoleDuration: time.Second, RetryPeriod: time.Millisecond},
-			} {
-				Expect(sut.TryMakeWithTimes(times)).To(MatchError(s3.ErrTimes))
-			}
+			Expect(sut.TryMakeWithTimes(s3.LeaseTimes{Duration: time.Second}, time.Second)).To(MatchError(s3.ErrTimes))
+			Expect(sut.TryMakeWithTimes(s3.LeaseTimes{Duration: time.Second, RetryPeriod: time.Second}, time.Second)).To(MatchError(s3.ErrTimes))
+			Expect(sut.TryMakeWithTimes(s3.LeaseTimes{Duration: time.Second, RetryPeriod: time.Millisecond}, 0)).To(MatchError(s3.ErrTimes))
 		})
 
 		It("refuses a path that is not a JSON file in the bucket", func() {
-			for _, path := range []string{"", "latency", "/rings/latency.json", "rings/latency.json/", strings.Repeat("r", 1020) + ".json"} {
+			for _, path := range []string{"", "latency", "/rings/latency.json", "rings/latency.json/", strings.Repeat("r", 1011) + ".json"} {
 				Expect(s3.CheckPath(path)).To(MatchError(s3.ErrPath), path)
 				Expect(sut.TryMakeAt(path)).To(MatchError(s3.ErrPath), path)
 			}
 			Expect(s3.CheckPath("rings/team-a/latency.json")).To(Succeed())
+			Expect(s3.CheckPath(strings.Repeat("r", 1010) + ".json")).To(Succeed())
+		})
+
+		It("refuses a path that is another ring's lease or check file, which that ring would write over", func() {
+			for _, path := range []string{"rings/latency.proposer.json", "rings/latency.check.json"} {
+				Expect(s3.CheckPath(path)).To(MatchError(s3.ErrPath), path)
+			}
 		})
 
 		It("refuses an endpoint that is not an http or https address", func() {
@@ -389,11 +420,14 @@ func forS3() *s3SUT {
 	return &s3SUT{server: server, links: map[*s3.Store]*link{}}
 }
 
-// testTimes are short, so a test of a lost lease waits a few renewals of
-// 20 milliseconds and a lease of 300, not of 2 and 15 seconds.
-func testTimes() s3.Times {
-	return s3.Times{RoleDuration: 300 * time.Millisecond, RetryPeriod: 20 * time.Millisecond, ReadEvery: 20 * time.Millisecond}
+// testLease is short, so a test of a lost lease waits a few renewals of
+// 20 milliseconds and a lease of 300, not of 2 and 15 seconds; a watch
+// reads every 20 milliseconds.
+func testLease() s3.LeaseTimes {
+	return s3.LeaseTimes{Duration: 300 * time.Millisecond, RetryPeriod: 20 * time.Millisecond}
 }
+
+const testReadEvery = 20 * time.Millisecond
 
 func (s *s3SUT) bucket() s3.Bucket {
 	return s3.Bucket{Endpoint: s.server.URL(), Region: "us-east-1", Name: bucket, PathStyle: true}
@@ -405,11 +439,7 @@ func fixedKeys(context.Context) (sigv4.Keys, error) {
 
 // Process is one sender's view of the store, over a network of its own.
 func (s *s3SUT) Process() *s3.Store {
-	network := &link{}
-	process, err := s3.New(&http.Client{Transport: network}, s.bucket(), statePath, fixedKeys, testTimes())
-	Expect(err).WithOffset(1).NotTo(HaveOccurred())
-	s.links[process] = network
-	return process
+	return s.processOver(&link{}, s.bucket())
 }
 
 // UnreachableProcess is a process whose network is down.
@@ -422,7 +452,7 @@ func (s *s3SUT) UnreachableProcess() *s3.Store {
 // ProcessWithoutKeys is a process that cannot get keys to sign with.
 func (s *s3SUT) ProcessWithoutKeys() *s3.Store {
 	noKeys := func(context.Context) (sigv4.Keys, error) { return sigv4.Keys{}, errNoKeys }
-	process, err := s3.New(&http.Client{Transport: &link{}}, s.bucket(), statePath, noKeys, testTimes())
+	process, err := s3.New(&http.Client{Transport: &link{}}, s.bucket(), statePath, noKeys, testLease(), testReadEvery)
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	return process
 }
@@ -430,7 +460,7 @@ func (s *s3SUT) ProcessWithoutKeys() *s3.Store {
 // ProcessWithAnswersCutOff is a process whose every answer breaks off
 // in its body.
 func (s *s3SUT) ProcessWithAnswersCutOff() *s3.Store {
-	process, err := s3.New(&http.Client{Transport: cutOff{}}, s.bucket(), statePath, fixedKeys, testTimes())
+	process, err := s3.New(&http.Client{Transport: cutOff{}}, s.bucket(), statePath, fixedKeys, testLease(), testReadEvery)
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	return process
 }
@@ -439,20 +469,57 @@ func (s *s3SUT) ProcessWithAnswersCutOff() *s3.Store {
 // lets go of nothing.
 func (s *s3SUT) Kill(process *s3.Store) { s.links[process].down.Store(true) }
 
-func (s *s3SUT) TryMakeWithTimes(times s3.Times) error {
-	_, err := s3.New(http.DefaultClient, s.bucket(), statePath, fixedKeys, times)
+func (s *s3SUT) TryMakeWithTimes(lease s3.LeaseTimes, readEvery time.Duration) error {
+	_, err := s3.New(http.DefaultClient, s.bucket(), statePath, fixedKeys, lease, readEvery)
 	return err
 }
 
+// ProcessUnderConditionsPolicy is a process whose bucket refuses, with
+// 403, every write with no condition, as the README's policy does.
+func (s *s3SUT) ProcessUnderConditionsPolicy() *s3.Store {
+	return s.processOver(&link{refuseUnconditional: true}, s.bucket())
+}
+
+// ProcessWhoseIfMatchWritesFail is a process whose writes with If-Match
+// the service answers with 503.
+func (s *s3SUT) ProcessWhoseIfMatchWritesFail() *s3.Store {
+	return s.processOver(&link{failIfMatch: true}, s.bucket())
+}
+
+// ProcessOfAnotherBucket is a process whose bucket the service does not
+// have.
+func (s *s3SUT) ProcessOfAnotherBucket() *s3.Store {
+	where := s.bucket()
+	where.Name = "no-such-bucket"
+	return s.processOver(&link{}, where)
+}
+
+// ProcessWithoutETags is a process whose answers lose their ETag on the
+// way, as behind a proxy that drops it.
+func (s *s3SUT) ProcessWithoutETags() *s3.Store {
+	return s.processOver(&link{dropETags: true}, s.bucket())
+}
+
+func (s *s3SUT) processOver(network *link, where s3.Bucket) *s3.Store {
+	process, err := s3.New(&http.Client{Transport: network}, where, statePath, fixedKeys, testLease(), testReadEvery)
+	Expect(err).WithOffset(2).NotTo(HaveOccurred())
+	s.links[process] = network
+	return process
+}
+
+// Stall makes every call of process wait until it is given up, as a
+// service that stores a write but whose answer never comes back.
+func (s *s3SUT) Stall(process *s3.Store) { s.links[process].stalled.Store(true) }
+
 func (s *s3SUT) TryMakeAt(path string) error {
-	_, err := s3.New(http.DefaultClient, s.bucket(), path, fixedKeys, testTimes())
+	_, err := s3.New(http.DefaultClient, s.bucket(), path, fixedKeys, testLease(), testReadEvery)
 	return err
 }
 
 func (s *s3SUT) TryMakeWithEndpoint(endpoint string) error {
 	where := s.bucket()
 	where.Endpoint = endpoint
-	_, err := s3.New(http.DefaultClient, where, statePath, fixedKeys, testTimes())
+	_, err := s3.New(http.DefaultClient, where, statePath, fixedKeys, testLease(), testReadEvery)
 	return err
 }
 
@@ -502,8 +569,10 @@ func (s *s3SUT) TrySwap(from, to store.State) error {
 	return s.Process().Swap(context.Background(), from, to)
 }
 
-func (s *s3SUT) TryRead() error {
-	_, err := s.Process().Read(context.Background())
+func (s *s3SUT) TryRead() error { return s.TryReadIn(s.Process()) }
+
+func (s *s3SUT) TryReadIn(process *s3.Store) error {
+	_, err := process.Read(context.Background())
 	return err
 }
 
@@ -584,9 +653,7 @@ func (s *s3SUT) WatchIn(process *s3.Store) <-chan store.State {
 // ProcessReadingHourly is a process whose watches read the state on their
 // own only once an hour.
 func (s *s3SUT) ProcessReadingHourly() *s3.Store {
-	times := testTimes()
-	times.ReadEvery = time.Hour
-	process, err := s3.New(&http.Client{Transport: &link{}}, s.bucket(), statePath, fixedKeys, times)
+	process, err := s3.New(&http.Client{Transport: &link{}}, s.bucket(), statePath, fixedKeys, testLease(), time.Hour)
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	return process
 }
@@ -645,21 +712,47 @@ func (s *s3SUT) AuthorizationCalled(where s3.Bucket) string {
 // answers that the object does not exist.
 func (s *s3SUT) firstCall(where s3.Bucket) *http.Request {
 	recorder := &recorder{}
-	process, err := s3.New(&http.Client{Transport: recorder}, where, statePath, fixedKeys, testTimes())
+	process, err := s3.New(&http.Client{Transport: recorder}, where, statePath, fixedKeys, testLease(), testReadEvery)
 	Expect(err).WithOffset(2).NotTo(HaveOccurred())
 	_, err = process.Read(context.Background())
 	Expect(err).WithOffset(2).NotTo(HaveOccurred())
 	return recorder.first()
 }
 
-// link is one process's network: it carries calls until it is cut.
-type link struct{ down atomic.Bool }
+// link is one process's network: it carries calls until it is cut, or
+// stalls after passing each call on. It can also act as a bucket policy
+// that refuses writes with no condition, fail writes with If-Match, or
+// lose the ETag of each answer.
+type link struct {
+	down, stalled       atomic.Bool
+	refuseUnconditional bool
+	failIfMatch         bool
+	dropETags           bool
+}
 
 func (l *link) RoundTrip(r *http.Request) (*http.Response, error) {
 	if l.down.Load() {
 		return nil, errUnreachable
 	}
-	return http.DefaultTransport.RoundTrip(r)
+	if l.refuseUnconditional && r.Method == http.MethodPut && r.Header.Get("If-Match") == "" && r.Header.Get("If-None-Match") == "" {
+		return &http.Response{StatusCode: http.StatusForbidden, Body: io.NopCloser(strings.NewReader("AccessDenied")), Request: r}, nil
+	}
+	if l.failIfMatch && r.Method == http.MethodPut && r.Header.Get("If-Match") != "" {
+		return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader("SlowDown")), Request: r}, nil
+	}
+	answer, err := http.DefaultTransport.RoundTrip(r)
+	if err != nil {
+		return nil, err
+	}
+	if l.dropETags {
+		answer.Header.Del("ETag")
+	}
+	if l.stalled.Load() {
+		_ = answer.Body.Close()
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	}
+	return answer, nil
 }
 
 // cutOff answers 200 with a body that breaks off.

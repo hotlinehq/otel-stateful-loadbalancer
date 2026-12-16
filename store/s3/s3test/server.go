@@ -4,7 +4,7 @@
 // GET of an object, with If-None-Match, and PUT of an object, with
 // If-Match or If-None-Match: *. Like S3, it gives each stored copy an ETag
 // that changes with its content, answers 304 when nothing changed, 404 for
-// no object, and 412 when a condition fails. Unlike S3, an If-Match on an
+// no object or another bucket, and 412 when a condition fails. Unlike S3, an If-Match on an
 // object that does not exist answers 412, not 404. It checks that each call is
 // signed with the expected key and that the body is the one signed for,
 // but not the signature itself: AWS's published examples test that. It
@@ -121,7 +121,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	key, inBucket := strings.CutPrefix(r.URL.Path, "/"+s.bucket+"/")
 	body, err := io.ReadAll(r.Body)
 	switch {
-	case err != nil || !inBucket || key == "":
+	case !inBucket:
+		answer(w, http.StatusNotFound, "NoSuchBucket")
+	case err != nil || key == "":
 		answer(w, http.StatusBadRequest, "InvalidRequest")
 	case !s.signedForUs(r, body):
 		answer(w, http.StatusForbidden, "AccessDenied")

@@ -9,10 +9,10 @@ import (
 )
 
 // Watch sends the state now, then the newest state after each change. S3
-// tells no one of a change, so it reads the state every ReadEvery, with
+// tells no one of a change, so it reads the state every readEvery, with
 // If-None-Match on the ETag it last read: the service then answers 304,
 // with no body, while nothing changed. A sender that has not seen a commit
-// yet only gets 503 and retries, so this adds at most ReadEvery to the
+// yet only gets 503 and retries, so this adds at most readEvery to the
 // pause of a ring change. A write of this same process is read at once.
 // The channel closes when ctx ends.
 func (s *Store) Watch(ctx context.Context) (<-chan store.State, error) {
@@ -25,7 +25,7 @@ func (s *Store) Watch(ctx context.Context) (<-chan store.State, error) {
 	// uncaught: it only reads the store and sends what it read.
 	go func() {
 		defer close(watch)
-		every := time.NewTicker(s.times.ReadEvery)
+		every := time.NewTicker(s.readEvery)
 		defer every.Stop()
 		last := state
 		for {
@@ -37,12 +37,12 @@ func (s *Store) Watch(ctx context.Context) (<-chan store.State, error) {
 			}
 			// A failed read, or a state it cannot read, is tried again at
 			// the next tick.
-			read, found, changed, err := s.get(ctx, s.statePath, etag)
-			if err != nil || !changed {
+			read, err := s.get(ctx, s.statePath, etag)
+			if err != nil || read.etag == etag {
 				continue
 			}
 			next := store.State{}
-			if found {
+			if read.etag != "" {
 				if next, err = parse(read.body); err != nil {
 					continue
 				}

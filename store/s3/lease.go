@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-// The lease is the proposer role's object, two lines of text: the token
+// The lease is the proposer role's file, two lines of text: the token
 // of the process that holds the role, empty once it was given up, and a
 // count of its writes. Each write counts up, so each one is a new body and
 // a new ETag: others see the holder is alive by the ETag changing, with no
@@ -26,17 +26,20 @@ func (s *Store) BecomeProposer(ctx context.Context) (context.Context, error) {
 	// held ends only once the role is given up, so a caller that waits for
 	// it knows the lease is free.
 	held, lose := context.WithCancel(context.WithoutCancel(ctx))
-	// uncaught: it only renews and gives up one S3 object.
+	// uncaught: it only renews and gives up one file.
 	go func() {
 		defer lose()
 		// The lease is given up, even when ctx has ended, before held ends.
 		defer func() {
-			release, done := context.WithTimeout(context.WithoutCancel(ctx), s.times.RetryPeriod)
+			release, done := context.WithTimeout(context.WithoutCancel(ctx), s.lease.RetryPeriod)
 			defer done()
-			_, _ = s.put(release, s.leasePath, leaseBody("", renewals+1), "If-Match", etag)
+			_, _ = s.put(release, s.leasePath, leaseBody("", renewals+1), onlyIf(etag))
 		}()
-		renew := time.NewTicker(s.times.RetryPeriod)
+		renew := time.NewTicker(s.lease.RetryPeriod)
 		defer renew.Stop()
+		// renewed is when the last renewal that went through was sent: the
+		// lease cannot have been written later than that.
+		renewed := time.Now()
 		for {
 			select {
 			case <-ctx.Done():
@@ -45,59 +48,75 @@ func (s *Store) BecomeProposer(ctx context.Context) (context.Context, error) {
 			}
 			// A failed renewal ends the role at once: safety never rests on
 			// the role, and the next try to take it is a retry period away.
-			next, err := s.put(ctx, s.leasePath, leaseBody(token, renewals+1), "If-Match", etag)
+			// A slow one ends it too, a retry period before another process
+			// could take the lease, which leaves that period to give it up.
+			sent := time.Now()
+			next, err := s.renew(ctx, renewed.Add(s.lease.Duration-s.lease.RetryPeriod), leaseBody(token, renewals+1), etag)
 			if err != nil || next == "" {
 				return
 			}
-			etag, renewals = next, renewals+1
+			etag, renewals, renewed = next, renewals+1, sent
 		}
 	}()
 	return held, nil
 }
 
+// renew writes the lease with body over the copy etag, giving up at
+// deadline.
+func (s *Store) renew(ctx context.Context, deadline time.Time, body []byte, etag string) (string, error) {
+	renewal, done := context.WithDeadline(ctx, deadline)
+	defer done()
+	return s.put(renewal, s.leasePath, body, onlyIf(etag))
+}
+
 // takeLease tries every RetryPeriod until it writes the lease with token:
 // when there is none, when it was given up, or when it has not changed
-// for RoleDuration, timed on this process's own clock. Each write has a
-// condition, so of two processes that try at once only one wins. It gives
-// the ETag and the count of the lease it wrote.
+// for the lease's Duration, timed on this process's own clock. Each write
+// has a condition, so of two processes that try at once only one wins.
+// It gives the ETag and the count of the lease it wrote.
 func (s *Store) takeLease(ctx context.Context, token string) (string, uint64, error) {
-	var seen string
-	var seenAt time.Time
+	var last lastSeen
 	for {
-		if etag, renewals, taken := s.tryLease(ctx, token, &seen, &seenAt); taken {
+		etag, renewals, taken, seen := s.tryLease(ctx, token, last)
+		if taken {
 			return etag, renewals, nil
 		}
+		last = seen
 		select {
 		case <-ctx.Done():
 			return "", 0, ctx.Err()
-		case <-time.After(s.times.RetryPeriod):
+		case <-time.After(s.lease.RetryPeriod):
 		}
 	}
 }
 
-// tryLease reads the lease once and writes it with token if it may.
-// seen and seenAt are the ETag last seen and when it was first seen.
-func (s *Store) tryLease(ctx context.Context, token string, seen *string, seenAt *time.Time) (string, uint64, bool) {
-	read, found, _, err := s.get(ctx, s.leasePath, "")
+// lastSeen is the lease's ETag as last read, and when this process first
+// read it.
+type lastSeen struct {
+	etag string
+	at   time.Time
+}
+
+// tryLease reads the lease once and writes it with token if it may. It
+// gives what it saw, for the next try.
+func (s *Store) tryLease(ctx context.Context, token string, last lastSeen) (etag string, renewals uint64, taken bool, seen lastSeen) {
+	read, err := s.get(ctx, s.leasePath, "")
 	if err != nil {
-		return "", 0, false
+		return "", 0, false, last
 	}
 	holder, count, readable := parseLease(read.body)
-	condition, value := "If-Match", read.etag
 	switch {
-	case !found:
-		condition, value = "If-None-Match", "*"
+	case read.etag == "":
 	// A lease it cannot read counts as held by someone it cannot name.
 	case readable && holder == "":
-	case read.etag != *seen:
-		*seen, *seenAt = read.etag, time.Now()
-		return "", 0, false
-	case time.Since(*seenAt) < s.times.RoleDuration:
-		return "", 0, false
+	case read.etag != last.etag:
+		return "", 0, false, lastSeen{etag: read.etag, at: time.Now()}
+	case time.Since(last.at) < s.lease.Duration:
+		return "", 0, false, last
 	}
-	renewals := count + 1
-	etag, err := s.put(ctx, s.leasePath, leaseBody(token, renewals), condition, value)
-	return etag, renewals, err == nil && etag != ""
+	renewals = count + 1
+	etag, err = s.put(ctx, s.leasePath, leaseBody(token, renewals), onlyIf(read.etag))
+	return etag, renewals, err == nil && etag != "", last
 }
 
 func leaseBody(holder string, renewals uint64) []byte {

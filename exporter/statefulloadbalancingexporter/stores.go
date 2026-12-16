@@ -170,16 +170,18 @@ const s3ReadEvery = time.Second
 // secret or, without them, with the keys of the pod's AWS role, found in
 // the environment with getenv.
 func s3Store(config *S3StoreConfig, getenv func(string) string) (*s3.Store, error) {
-	client := &http.Client{Timeout: s3CallTimeout}
+	// It follows no redirect: a redirect would carry the session token,
+	// or the pod's token to the sign-in service, to wherever it points.
+	client := &http.Client{Timeout: s3CallTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	fixed := sigv4.Keys{ID: config.AccessKeyID, Secret: string(config.SecretAccessKey)}
 	keys := func(context.Context) (sigv4.Keys, error) { return fixed, nil }
 	if config.AccessKeyID == "" {
-		role, err := s3.NewRoleKeys(getenv, client)
+		role, err := s3.NewAWSRoleKeys(getenv, client)
 		if err != nil {
 			return nil, fmt.Errorf("store.s3: no access_key_id and secret_access_key: %w", err)
 		}
 		keys = role.Keys
 	}
 	bucket := s3.Bucket{Endpoint: config.Endpoint, Region: config.Region, Name: config.Bucket, PathStyle: config.ForcePathStyle}
-	return s3.New(client, bucket, config.FilePath, keys, s3.Times{RoleDuration: roleDuration, RetryPeriod: roleRetryPeriod, ReadEvery: s3ReadEvery})
+	return s3.New(client, bucket, config.FilePath, keys, s3.LeaseTimes{Duration: roleDuration, RetryPeriod: roleRetryPeriod}, s3ReadEvery)
 }

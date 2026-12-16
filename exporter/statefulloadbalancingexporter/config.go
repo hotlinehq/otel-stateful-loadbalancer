@@ -2,6 +2,7 @@ package statefulloadbalancingexporter
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -55,10 +56,9 @@ var (
 	// kept, or says it twice.
 	ErrNoStore = errors.New("store: one of in_memory, kubernetes or s3 is required")
 	// ErrS3Store refuses an S3 store without a bucket, a region or a file
-	// path, with a file path or an endpoint it cannot use, or with a key
-	// and no secret, or a secret and no key.
-	ErrS3Store = errors.New("store.s3: bucket, region and file_path are required, file_path must end in .json and not start with /, " +
-		"endpoint must be an http or https address, and access_key_id and secret_access_key go together")
+	// path, or with a key and no secret, or a secret and no key. The S3
+	// store itself says what file path and endpoint it takes.
+	ErrS3Store = errors.New("store.s3: bucket, region and file_path are required, and access_key_id and secret_access_key go together")
 	// ErrNoQueueStorage refuses a config whose queue is not on disk: a
 	// restart would lose what is queued.
 	ErrNoQueueStorage = errors.New("queue.storage: the name of a storage extension, such as file_storage, is required")
@@ -330,9 +330,20 @@ type S3StoreConfig struct {
 	SecretAccessKey configopaque.String `mapstructure:"secret_access_key"`
 }
 
-func (c *S3StoreConfig) valid() bool {
-	return c.Bucket != "" && c.Region != "" && s3.CheckPath(c.FilePath) == nil && s3.CheckEndpoint(c.Endpoint) == nil &&
-		(c.AccessKeyID == "") == (c.SecretAccessKey == "")
+// problems are what is wrong with the settings, nil when nothing is.
+func (c *S3StoreConfig) problems() error {
+	var errs []error
+	if c.Bucket == "" || c.Region == "" || c.FilePath == "" || (c.AccessKeyID == "") != (c.SecretAccessKey == "") {
+		errs = append(errs, ErrS3Store)
+	}
+	var path error
+	if c.FilePath != "" {
+		path = s3.CheckPath(c.FilePath)
+	}
+	if err := errors.Join(path, s3.CheckEndpoint(c.Endpoint)); err != nil {
+		errs = append(errs, fmt.Errorf("store.s3: %w", err))
+	}
+	return errors.Join(errs...)
 }
 
 // QueueConfig is the shard queues' settings.
@@ -383,8 +394,8 @@ func (c *Config) Validate() error {
 	if c.Store.kinds() != 1 {
 		errs = append(errs, ErrNoStore)
 	}
-	if c.Store.S3 != nil && !c.Store.S3.valid() {
-		errs = append(errs, ErrS3Store)
+	if c.Store.S3 != nil {
+		errs = append(errs, c.Store.S3.problems())
 	}
 	if c.Queue.Storage == (configstorage.ID{}) {
 		errs = append(errs, ErrNoQueueStorage)

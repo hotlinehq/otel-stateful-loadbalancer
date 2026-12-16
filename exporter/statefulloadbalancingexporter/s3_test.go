@@ -52,6 +52,10 @@ var _ = Describe("The exporter with its ring in S3", func() {
 			Expect(startWith(inS3("http://127.0.0.1:1", "key", "secret"))).NotTo(Succeed())
 		})
 
+		It("follows no redirect, so its signed calls never go to another host", func() {
+			Expect(startWith(inS3(startRedirector(startS3("").URL()), "test-key", "test-secret"))).To(MatchError(ContainSubstring("307")))
+		})
+
 		It("fails with no key and no AWS role in the pod, rather than call unsigned", func() {
 			GinkgoT().Setenv("AWS_WEB_IDENTITY_TOKEN_FILE", "")
 			GinkgoT().Setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", "")
@@ -104,6 +108,16 @@ func startS3(token string) *s3test.Server {
 	server := s3test.Start("ring-store", key, token)
 	DeferCleanup(server.Close)
 	return server
+}
+
+// startRedirector starts a service that sends every call on to target.
+func startRedirector(target string) string {
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", target)
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	DeferCleanup(redirector.Close)
+	return redirector.URL
 }
 
 // startPodIdentityAgent starts a fake EKS Pod Identity agent on this

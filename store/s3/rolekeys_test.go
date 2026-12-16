@@ -63,17 +63,17 @@ var _ = Describe("Role keys", func() {
 
 		It("gives the sign-in service's refusal", func() {
 			sut.RefuseSignIn()
-			Expect(sut.TryKeys()).To(MatchError(s3.ErrRoleKeys))
+			Expect(sut.TryKeys()).To(MatchError(s3.ErrAWSRoleKeys))
 		})
 
 		It("refuses an answer it cannot read", func() {
 			sut.AnswerSignInWith("<not xml")
-			Expect(sut.TryKeys()).To(MatchError(s3.ErrRoleKeys))
+			Expect(sut.TryKeys()).To(MatchError(s3.ErrAWSRoleKeys))
 		})
 
 		It("refuses an answer with no keys in it", func() {
 			sut.AnswerSignInWith("<AssumeRoleWithWebIdentityResponse></AssumeRoleWithWebIdentityResponse>")
-			Expect(sut.TryKeys()).To(MatchError(s3.ErrRoleKeys))
+			Expect(sut.TryKeys()).To(MatchError(s3.ErrAWSRoleKeys))
 		})
 
 		It("gives the error of a token file it cannot read", func() {
@@ -138,17 +138,17 @@ var _ = Describe("Role keys", func() {
 
 		It("gives the agent's refusal", func() {
 			sut.RefuseSignIn()
-			Expect(sut.TryKeys()).To(MatchError(s3.ErrRoleKeys))
+			Expect(sut.TryKeys()).To(MatchError(s3.ErrAWSRoleKeys))
 		})
 
 		It("refuses an answer it cannot read", func() {
 			sut.AnswerSignInWith("{not json")
-			Expect(sut.TryKeys()).To(MatchError(s3.ErrRoleKeys))
+			Expect(sut.TryKeys()).To(MatchError(s3.ErrAWSRoleKeys))
 		})
 
 		It("refuses an answer with no keys in it", func() {
 			sut.AnswerSignInWith("{}")
-			Expect(sut.TryKeys()).To(MatchError(s3.ErrRoleKeys))
+			Expect(sut.TryKeys()).To(MatchError(s3.ErrAWSRoleKeys))
 		})
 
 		It("gives the error of a token file it cannot read", func() {
@@ -163,25 +163,25 @@ var _ = Describe("Role keys", func() {
 
 		It("refuses an agent on another machine over plain HTTP, which could be anyone's", func() {
 			for _, address := range []string{"http://agent.example.com/v1/credentials", "http://10.0.0.1/v1/credentials", "::not an address"} {
-				Expect(s3.NewRoleKeys(envOf(map[string]string{"AWS_CONTAINER_CREDENTIALS_FULL_URI": address}), http.DefaultClient)).
-					Error().To(MatchError(s3.ErrRoleKeys), address)
+				Expect(s3.NewAWSRoleKeys(envOf(map[string]string{"AWS_CONTAINER_CREDENTIALS_FULL_URI": address}), http.DefaultClient)).
+					Error().To(MatchError(s3.ErrAWSRoleKeys), address)
 			}
 		})
 
 		It("takes the agent at EKS's and ECS's own addresses, and any over HTTPS", func() {
 			for _, address := range []string{"http://169.254.170.23/v1/credentials", "http://[fd00:ec2::23]/v1/credentials", "http://169.254.170.2/v2/credentials", "https://agent.example.com/v1/credentials"} {
-				Expect(s3.NewRoleKeys(envOf(map[string]string{"AWS_CONTAINER_CREDENTIALS_FULL_URI": address}), http.DefaultClient)).
+				Expect(s3.NewAWSRoleKeys(envOf(map[string]string{"AWS_CONTAINER_CREDENTIALS_FULL_URI": address}), http.DefaultClient)).
 					Error().NotTo(HaveOccurred(), address)
 			}
 		})
 	})
 
 	It("refuses a pod with no AWS role", func() {
-		Expect(s3.NewRoleKeys(envOf(map[string]string{}), http.DefaultClient)).Error().To(MatchError(s3.ErrNoRole))
+		Expect(s3.NewAWSRoleKeys(envOf(map[string]string{}), http.DefaultClient)).Error().To(MatchError(s3.ErrNoAWSRole))
 	})
 
 	It("refuses a service account role with no role named", func() {
-		Expect(s3.NewRoleKeys(envOf(map[string]string{"AWS_WEB_IDENTITY_TOKEN_FILE": "/token"}), http.DefaultClient)).Error().To(MatchError(s3.ErrNoRole))
+		Expect(s3.NewAWSRoleKeys(envOf(map[string]string{"AWS_WEB_IDENTITY_TOKEN_FILE": "/token"}), http.DefaultClient)).Error().To(MatchError(s3.ErrNoAWSRole))
 	})
 })
 
@@ -192,7 +192,7 @@ func stsAddressFor(env map[string]string) string {
 	env["AWS_ROLE_ARN"] = "arn:aws:iam::123456789012:role/ring-store"
 	Expect(os.WriteFile(env["AWS_WEB_IDENTITY_TOKEN_FILE"], []byte("t"), 0o600)).WithOffset(1).To(Succeed())
 	called := &recorder{}
-	keys, err := s3.NewRoleKeys(envOf(env), &http.Client{Transport: called})
+	keys, err := s3.NewAWSRoleKeys(envOf(env), &http.Client{Transport: called})
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	_, err = keys.Keys(context.Background())
 	Expect(err).WithOffset(1).To(HaveOccurred())
@@ -208,7 +208,7 @@ type roleKeysSUT struct {
 	server    *httptest.Server
 	env       map[string]string
 	tokenFile string
-	keys      *s3.RoleKeys
+	keys      *s3.AWSRoleKeys
 
 	lock sync.Mutex
 	// lasts is how long the keys it hands out last.
@@ -298,7 +298,7 @@ func (s *roleKeysSUT) Keys() sigv4.Keys {
 
 // TryKeysThrough asks for keys over client.
 func (s *roleKeysSUT) TryKeysThrough(client *http.Client) error {
-	keys, err := s3.NewRoleKeys(envOf(s.env), client)
+	keys, err := s3.NewAWSRoleKeys(envOf(s.env), client)
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	_, err = keys.Keys(context.Background())
 	return err
@@ -308,7 +308,7 @@ func (s *roleKeysSUT) TryKeysThrough(client *http.Client) error {
 // pod's environment as it is then.
 func (s *roleKeysSUT) ask() (sigv4.Keys, error) {
 	if s.keys == nil {
-		keys, err := s3.NewRoleKeys(envOf(s.env), http.DefaultClient)
+		keys, err := s3.NewAWSRoleKeys(envOf(s.env), http.DefaultClient)
 		Expect(err).WithOffset(2).NotTo(HaveOccurred())
 		s.keys = keys
 	}

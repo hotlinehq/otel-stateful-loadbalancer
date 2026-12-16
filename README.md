@@ -224,7 +224,7 @@ store:
 
 Outside a cluster, the sender reads the kubeconfig file `KUBECONFIG` names.
 
-**`s3`**: any number of senders share the ring in one JSON file in a bucket of any service that speaks S3's API: AWS S3, MinIO, Cloudflare R2, OVHcloud and others. Each write is conditional: it goes through only if the file is still the copy the writer read (`If-Match` on its ETag, a tag the service gives each stored copy), so two proposers cannot both win. Before its first write, the store checks that the service refuses a write whose condition fails, and writes nothing to one that does not. The proposer role is a lease file next to it: `rings/team-a/latency.proposer.json` for the example below, and a check file, `latency.check.json`. Senders read the ring every second, so a ring change may take a second longer to reach them. Calls are signed by the exporter itself, with no AWS SDK.
+**`s3`**: any number of senders share the ring in one JSON file in a bucket of any service that speaks S3's API: AWS S3, MinIO, Cloudflare R2, OVHcloud and others. Each write is conditional: it goes through only if the file is still the copy the writer read (`If-Match` on its ETag, a tag the service gives each stored copy), so two proposers cannot both win. Before its first write, the store checks that the service refuses a write whose condition fails, and writes nothing to one that does not. The proposer role is a lease file next to it: `rings/team-a/latency.proposer.json` for the example below, and a check file, `latency.check.json`, so `file_path` must not end in `.proposer.json` or `.check.json`. Senders read the ring every second, so a ring change may take a second longer to reach them. Calls are signed by the exporter itself, with no AWS SDK.
 
 ```yaml
 store:
@@ -257,7 +257,7 @@ Treat the right to write those files as the right to route data, as with the Con
 }
 ```
 
-The store writes its check file once without a condition, so that file needs a `Deny` of its own left out: name `latency.json` and `latency.proposer.json` in `Resource` instead of the wildcard if you want the check to keep working.
+Every write the store makes has a condition, its check file's too, so the policy covers all three files.
 
 ### Routing key
 
