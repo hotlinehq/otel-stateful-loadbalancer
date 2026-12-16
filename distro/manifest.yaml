@@ -287,7 +287,7 @@ providers:
 replaces:
   # The core module, from this checkout until it is tagged.
   - github.com/hotlinehq/otel-stateful-loadbalancer => ../../../
-  # The Kubernetes and S3 stores and their test module, the same.
+  # The Kubernetes, S3 and folder stores and their test module, the same.
   - github.com/hotlinehq/otel-stateful-loadbalancer/store/kube => ../../../store/kube
   - github.com/hotlinehq/otel-stateful-loadbalancer/store/folder => ../../../store/folder
   - github.com/hotlinehq/otel-stateful-loadbalancer/store/s3 => ../../../store/s3
