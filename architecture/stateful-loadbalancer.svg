@@ -146,11 +146,11 @@
   <!-- Store -->
   <rect x="900" y="625" width="520" height="180" rx="20" fill="#EEF4FF" stroke="#2563EB" stroke-width="2" filter="url(#shadow)"/>
   <text x="924" y="662" font-size="20" font-weight="700" fill="#1E3A8A">Store</text>
-  <text x="992" y="662" font-size="14" fill="#1E40AF">in_memory, or Kubernetes: a ConfigMap and a Lease</text>
+  <text x="992" y="662" font-size="14" fill="#1E40AF">in_memory, kubernetes (ConfigMap, Lease) or s3 (files)</text>
   <g style="white-space: pre" font-size="15" fill="#1E3A8A" font-family="'SF Mono', Menlo, Consolas, monospace">
     <text x="924" y="696">current = 8   [r-0, r-1, r-2]</text>
     <text x="924" y="722">next    = 9   [r-0, r-1, r-2, r-3]</text>
-    <text x="924" y="748">proposer:     sender-1 (Lease)</text>
+    <text x="924" y="748">proposer:     sender-1 (lease)</text>
   </g>
   <text x="924" y="784" font-size="14" fill="#1E40AF">Holds only the ring; every write is a compare-and-swap.</text>
   <!-- Service discovery -->
