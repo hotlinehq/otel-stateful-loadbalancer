@@ -1,0 +1,668 @@
+package s3_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
+	"github.com/hotlinehq/otel-stateful-loadbalancer/store"
+	"github.com/hotlinehq/otel-stateful-loadbalancer/store/s3"
+	"github.com/hotlinehq/otel-stateful-loadbalancer/store/s3/s3test"
+	"github.com/hotlinehq/otel-stateful-loadbalancer/store/s3/sigv4"
+	"github.com/hotlinehq/otel-stateful-loadbalancer/store/storetest"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+)
+
+// The S3 store, against a fake S3 service that runs inside the test: the
+// state in one object written with conditional writes, the proposer role
+// in a lease object next to it, and changes found by reading every so
+// often (store decision 29).
+var _ = Describe("The S3 store", func() {
+	storetest.ItKeepsTheStorePromises(func() storetest.Subject {
+		sut := forS3()
+		sut.StartAtRing(8, "r-0", "r-1", "r-2")
+		return storetest.Subject{Store: sut.Process(), SecondProcess: sut.Process()}
+	})
+
+	Context("with no ring written yet", func() {
+		var sut *s3SUT
+		BeforeEach(func() { sut = forS3() })
+
+		It("reads an empty state, and writes the first ring", func() {
+			Expect(sut.Read()).To(Equal(store.State{}))
+			sut.StartAtRing(1, "r-0")
+			Expect(sut.Read()).To(Equal(store.State{Current: 1, Receivers: []string{"r-0"}, Shards: 64}))
+		})
+
+		It("lets only one of two processes write the first ring", func() {
+			first, second := sut.Process(), sut.Process()
+			Expect(sut.TryProposeFirstRingIn(first, "r-0")).To(Succeed())
+			Expect(sut.TryProposeFirstRingIn(second, "r-0")).To(MatchError(store.ErrConflict))
+		})
+
+		It("keeps the state as JSON, at the path it was given", func() {
+			sut.StartAtRing(1, "r-0")
+			Expect(sut.StoredState()).To(MatchJSON(`{"current":1,"receivers":["r-0"],"next":0,"next_receivers":null,"shards":64,"next_shards":0}`))
+		})
+	})
+
+	Context("when the service may ignore conditional writes", func() {
+		var sut *s3SUT
+		BeforeEach(func() { sut = forS3() })
+
+		It("writes nothing to a service that ignores If-Match and If-None-Match, as its every write would be blind", func() {
+			sut.IgnoreConditions()
+			Expect(sut.TryProposeFirstRingIn(sut.Process(), "r-0")).To(MatchError(s3.ErrNoConditionalWrites))
+			Expect(sut.StateWasWritten()).To(BeFalse())
+		})
+
+		It("checks with an object of its own, next to the state", func() {
+			sut.StartAtRing(1, "r-0")
+			Expect(sut.CheckObjectWasWritten()).To(BeTrue())
+		})
+
+		It("writes nothing when the check's conditional write fails for another reason", func() {
+			sut.RefuseNextConditionalWrites(1, http.StatusServiceUnavailable)
+			Expect(sut.TryProposeFirstRingIn(sut.Process(), "r-0")).To(MatchError(s3.ErrAnswer))
+			Expect(sut.StateWasWritten()).To(BeFalse())
+		})
+
+		It("writes nothing when the check cannot be made", func() {
+			sut.FailEveryCall()
+			Expect(sut.TryProposeFirstRingIn(sut.Process(), "r-0")).To(MatchError(s3.ErrAnswer))
+			sut.AnswerAgain()
+			Expect(sut.StateWasWritten()).To(BeFalse())
+		})
+	})
+
+	Context("when a write races another", func() {
+		var sut *s3SUT
+		BeforeEach(func() {
+			sut = forS3()
+			sut.StartAtRing(1, "r-0")
+		})
+
+		It("counts a 409, a write that raced a delete, as a conflict, so the caller reads again", func() {
+			sut.RefuseNextConditionalWrites(1, http.StatusConflict)
+			Expect(sut.TryProposeFrom(sut.Read(), "r-0", "r-1")).To(MatchError(store.ErrConflict))
+		})
+
+		It("counts a 404 on a write, the state deleted since it was read, as a conflict", func() {
+			sut.RefuseNextConditionalWrites(1, http.StatusNotFound)
+			Expect(sut.TryProposeFrom(sut.Read(), "r-0", "r-1")).To(MatchError(store.ErrConflict))
+		})
+
+		It("gives any other refusal as the service's answer, never a conflict", func() {
+			sut.RefuseNextConditionalWrites(1, http.StatusForbidden)
+			err := sut.TryProposeFrom(sut.Read(), "r-0", "r-1")
+			Expect(err).To(MatchError(s3.ErrAnswer))
+			Expect(err).To(MatchError(ContainSubstring("403")))
+		})
+
+		It("refuses a step that is neither a proposal nor a commit before it calls the service", func() {
+			Expect(sut.TrySwap(store.State{Current: 1}, store.State{Current: 3})).To(MatchError(store.ErrNotAStep))
+		})
+	})
+
+	Context("with a state it cannot read", func() {
+		var sut *s3SUT
+		BeforeEach(func() { sut = forS3() })
+
+		It("refuses a state that is not JSON, rather than guess a ring", func() {
+			sut.WriteStateByHand(`current: 8`)
+			Expect(sut.TryRead()).To(MatchError(s3.ErrUnreadable))
+		})
+
+		It("refuses a version that is not a number", func() {
+			sut.WriteStateByHand(`{"current":"eight","receivers":["r-0"],"next":0,"next_receivers":null}`)
+			Expect(sut.TryRead()).To(MatchError(s3.ErrUnreadable))
+		})
+
+		It("refuses a state with fields missing, as an empty object would read as no ring at all", func() {
+			sut.WriteStateByHand(`{"receivers":["r-0"]}`)
+			Expect(sut.TryRead()).To(MatchError(s3.ErrUnreadable))
+		})
+
+		It("reads a state with no shard count as shard count 0", func() {
+			sut.WriteStateByHand(`{"current":8,"receivers":["r-0"],"next":0,"next_receivers":null}`)
+			Expect(sut.TryRead()).To(Succeed())
+		})
+
+		It("refuses a state far larger than any ring, rather than read it all", func() {
+			sut.WriteStateByHand(`{"current":8,"receivers":["` + strings.Repeat("r", 5<<20) + `"],"next":0,"next_receivers":null}`)
+			Expect(sut.TryRead()).To(MatchError(s3.ErrTooLarge))
+		})
+
+		It("refuses to write over it", func() {
+			sut.WriteStateByHand(`{"receivers":["r-0"]}`)
+			Expect(sut.TrySwap(store.State{}, store.State{Next: 1, NextReceivers: []string{"r-0"}, NextShards: 64})).To(MatchError(s3.ErrUnreadable))
+		})
+
+		It("refuses to start a watch on it", func() {
+			sut.WriteStateByHand(`current: 8`)
+			Expect(sut.TryWatch()).To(MatchError(s3.ErrUnreadable))
+		})
+	})
+
+	Context("when the service fails", func() {
+		var sut *s3SUT
+		BeforeEach(func() {
+			sut = forS3()
+			sut.StartAtRing(1, "r-0")
+		})
+
+		It("gives the service's answer, never a state or a guess", func() {
+			sut.FailEveryCall()
+			Expect(sut.TryRead()).To(MatchError(ContainSubstring("503")))
+			Expect(sut.TryProposeFrom(store.State{Current: 1, Receivers: []string{"r-0"}, Shards: 64}, "r-1")).To(MatchError(s3.ErrAnswer))
+			Expect(sut.TryWatch()).To(MatchError(s3.ErrAnswer))
+		})
+
+		It("gives the error of a service it cannot reach", func() {
+			process := sut.UnreachableProcess()
+			_, err := process.Read(context.Background())
+			Expect(err).To(MatchError(errUnreachable))
+			Expect(process.Swap(context.Background(), store.State{}, store.State{Next: 1})).To(MatchError(errUnreachable))
+		})
+
+		It("gives the error of an answer cut off midway", func() {
+			_, err := sut.ProcessWithAnswersCutOff().Read(context.Background())
+			Expect(err).To(MatchError(io.ErrUnexpectedEOF))
+		})
+
+		It("gives the error of keys it cannot get, and calls nothing", func() {
+			process := sut.ProcessWithoutKeys()
+			_, err := process.Read(context.Background())
+			Expect(err).To(MatchError(errNoKeys))
+		})
+	})
+
+	Context("watching", func() {
+		var sut *s3SUT
+		BeforeEach(func() {
+			sut = forS3()
+			sut.StartAtRing(1, "r-0")
+		})
+
+		It("sees a change no process of its own made, as it reads the state again and again", func() {
+			watch := sut.Watch()
+			Eventually(watch).Should(Receive(HaveField("Current", ring.Version(1))))
+			sut.WriteStateByHand(`{"current":2,"receivers":["r-1"],"next":0,"next_receivers":null,"shards":64}`)
+			Eventually(watch).Should(Receive(HaveField("Current", ring.Version(2))))
+		})
+
+		It("keeps reading after reads fail, so the sender still gets the new ring", func() {
+			watch := sut.Watch()
+			Eventually(watch).Should(Receive(HaveField("Current", ring.Version(1))))
+			sut.FailEveryCall()
+			sut.WriteStateByHand(`{"current":2,"receivers":["r-1"],"next":0,"next_receivers":null,"shards":64}`)
+			sut.WaitForCalls(2)
+			sut.AnswerAgain()
+			Eventually(watch).Should(Receive(HaveField("Current", ring.Version(2))))
+		})
+
+		It("skips a state it cannot read, and sends the next good one", func() {
+			watch := sut.Watch()
+			Eventually(watch).Should(Receive(HaveField("Current", ring.Version(1))))
+			sut.WriteStateByHand(`current: 2`)
+			sut.WaitForCalls(2)
+			sut.WriteStateByHand(`{"current":2,"receivers":["r-1"],"next":0,"next_receivers":null,"shards":64}`)
+			Eventually(watch).Should(Receive(HaveField("Current", ring.Version(2))))
+		})
+
+		It("keeps only the newest state for a watcher that does not keep up", func() {
+			watch := sut.Watch()
+			sut.WriteStateByHand(`{"current":2,"receivers":["r-1"],"next":0,"next_receivers":null,"shards":64}`)
+			sut.WaitForCalls(3)
+			Expect(watch).To(Receive(HaveField("Current", ring.Version(2))))
+		})
+
+		It("sends nothing while the state does not change", func() {
+			watch := sut.Watch()
+			Eventually(watch).Should(Receive(HaveField("Current", ring.Version(1))))
+			sut.WaitForCalls(3)
+			Expect(watch).NotTo(Receive())
+		})
+
+		It("sends nothing when the state is written again unchanged", func() {
+			watch := sut.Watch()
+			Eventually(watch).Should(Receive(HaveField("Current", ring.Version(1))))
+			sut.WriteStateByHand(`{"current":1,"receivers":["r-0"],"next":0,"next_receivers":null,"shards":64}`)
+			sut.WaitForCalls(3)
+			Expect(watch).NotTo(Receive())
+		})
+	})
+
+	Context("holding the proposer role", func() {
+		var sut *s3SUT
+		BeforeEach(func() { sut = forS3() })
+
+		It("keeps the lease next to the state, named for it", func() {
+			sut.BecomeProposer(sut.Process())
+			Expect(sut.LeaseHolder()).NotTo(BeEmpty())
+		})
+
+		It("learns it lost the role when another process took the lease", func() {
+			held := sut.BecomeProposer(sut.Process())
+			sut.GiveTheLeaseToSomeoneElse()
+			Eventually(held.Done()).Should(BeClosed())
+		})
+
+		It("learns it lost the role when it cannot renew the lease", func() {
+			held := sut.BecomeProposer(sut.Process())
+			sut.FailEveryCall()
+			Eventually(held.Done()).Should(BeClosed())
+		})
+
+		It("has given the lease up by the time it tells the holder the role ended", func() {
+			held, resign := sut.BecomeProposerUntilResigned(sut.Process())
+			resign()
+			Eventually(held.Done()).Should(BeClosed())
+			Expect(sut.LeaseHolder()).To(BeEmpty())
+		})
+
+		It("passes the role on once a holder that died stops renewing the lease, as timed on the taker's own clock", func() {
+			first, second := sut.Process(), sut.Process()
+			sut.BecomeProposer(first)
+			sut.Kill(first)
+			waiting := sut.StartBecomingProposer(second)
+			Consistently(waiting).ShouldNot(BeClosed())
+			Eventually(waiting).WithTimeout(5 * time.Second).Should(BeClosed())
+		})
+
+		It("takes a lease it cannot read once it stops changing, as a broken lease must not stop ring changes for good", func() {
+			sut.WriteLeaseByHand("not a lease")
+			Eventually(sut.StartBecomingProposer(sut.Process())).WithTimeout(5 * time.Second).Should(BeClosed())
+		})
+
+		It("keeps trying while the service fails, and takes the role once it answers", func() {
+			sut.FailEveryCall()
+			waiting := sut.StartBecomingProposer(sut.Process())
+			sut.WaitForCalls(2)
+			sut.AnswerAgain()
+			Eventually(waiting).Should(BeClosed())
+		})
+	})
+
+	Context("being made", func() {
+		var sut *s3SUT
+		BeforeEach(func() { sut = forS3() })
+
+		It("refuses times where the holder could not renew the lease before it ends, or a watch that never reads", func() {
+			for _, times := range []s3.Times{
+				{RoleDuration: time.Second, ReadEvery: time.Second},
+				{RoleDuration: time.Second, RetryPeriod: time.Second, ReadEvery: time.Second},
+				{RoleDuration: time.Second, RetryPeriod: time.Millisecond},
+			} {
+				Expect(sut.TryMakeWithTimes(times)).To(MatchError(s3.ErrTimes))
+			}
+		})
+
+		It("refuses a path that is not a JSON file in the bucket", func() {
+			for _, path := range []string{"", "latency", "/rings/latency.json", "rings/latency.json/", strings.Repeat("r", 1020) + ".json"} {
+				Expect(s3.CheckPath(path)).To(MatchError(s3.ErrPath), path)
+				Expect(sut.TryMakeAt(path)).To(MatchError(s3.ErrPath), path)
+			}
+			Expect(s3.CheckPath("rings/team-a/latency.json")).To(Succeed())
+		})
+
+		It("refuses an endpoint that is not an http or https address", func() {
+			for _, endpoint := range []string{"minio:9000", "ftp://minio", "http://", "http://minio:9000?x=1", "http://%zz"} {
+				Expect(s3.CheckEndpoint(endpoint)).To(MatchError(s3.ErrEndpoint), endpoint)
+				Expect(sut.TryMakeWithEndpoint(endpoint)).To(MatchError(s3.ErrEndpoint), endpoint)
+			}
+			Expect(s3.CheckEndpoint("")).To(Succeed())
+		})
+	})
+
+	Context("addressing the bucket", func() {
+		var sut *s3SUT
+		BeforeEach(func() { sut = forS3() })
+
+		It("calls AWS in the bucket's region when no endpoint is given, with the bucket in the host name", func() {
+			Expect(sut.AddressCalled(s3.Bucket{Region: "eu-central-1", Name: "ring-store"})).
+				To(Equal("https://ring-store.s3.eu-central-1.amazonaws.com/rings/team-a/latency.json"))
+		})
+
+		It("puts the bucket in the host name of another service's endpoint", func() {
+			Expect(sut.AddressCalled(s3.Bucket{Endpoint: "https://storage.example.com", Region: "auto", Name: "ring-store"})).
+				To(Equal("https://ring-store.storage.example.com/rings/team-a/latency.json"))
+		})
+
+		It("puts the bucket in the path when asked, as MinIO needs, after the endpoint's own path", func() {
+			Expect(sut.AddressCalled(s3.Bucket{Endpoint: "http://minio:9000/base/", Region: "us-east-1", Name: "ring-store", PathStyle: true})).
+				To(Equal("http://minio:9000/base/ring-store/rings/team-a/latency.json"))
+		})
+
+		It("signs for the bucket's region and for S3", func() {
+			Expect(sut.AuthorizationCalled(s3.Bucket{Region: "eu-central-1", Name: "ring-store"})).
+				To(MatchRegexp(`^AWS4-HMAC-SHA256 Credential=test-key/\d{8}/eu-central-1/s3/aws4_request, `))
+		})
+	})
+})
+
+// The bucket, the keys and the paths every test uses.
+const (
+	bucket    = "ring-store"
+	keyID     = "test-key"
+	statePath = "rings/team-a/latency.json"
+	leasePath = "rings/team-a/latency.proposer.json"
+	checkPath = "rings/team-a/latency.check.json"
+)
+
+var (
+	errUnreachable = errors.New("the network is down")
+	errNoKeys      = errors.New("no keys to sign with")
+)
+
+type s3SUT struct {
+	server *s3test.Server
+	// writer is the process StartAtRing wrote with: it has checked the
+	// service's conditional writes already.
+	writer *s3.Store
+	// links are the processes' own networks, so a test can cut one.
+	links map[*s3.Store]*link
+}
+
+// forS3 starts an S3 service of its own, with one empty bucket.
+func forS3() *s3SUT {
+	server := s3test.Start(bucket, keyID, "")
+	DeferCleanup(server.Close)
+	return &s3SUT{server: server, links: map[*s3.Store]*link{}}
+}
+
+// testTimes are short, so a test of a lost lease waits a few renewals of
+// 20 milliseconds and a lease of 300, not of 2 and 15 seconds.
+func testTimes() s3.Times {
+	return s3.Times{RoleDuration: 300 * time.Millisecond, RetryPeriod: 20 * time.Millisecond, ReadEvery: 20 * time.Millisecond}
+}
+
+func (s *s3SUT) bucket() s3.Bucket {
+	return s3.Bucket{Endpoint: s.server.URL(), Region: "us-east-1", Name: bucket, PathStyle: true}
+}
+
+func fixedKeys(context.Context) (sigv4.Keys, error) {
+	return sigv4.Keys{ID: keyID, Secret: "test-secret"}, nil
+}
+
+// Process is one sender's view of the store, over a network of its own.
+func (s *s3SUT) Process() *s3.Store {
+	network := &link{}
+	process, err := s3.New(&http.Client{Transport: network}, s.bucket(), statePath, fixedKeys, testTimes())
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	s.links[process] = network
+	return process
+}
+
+// UnreachableProcess is a process whose network is down.
+func (s *s3SUT) UnreachableProcess() *s3.Store {
+	process := s.Process()
+	s.Kill(process)
+	return process
+}
+
+// ProcessWithoutKeys is a process that cannot get keys to sign with.
+func (s *s3SUT) ProcessWithoutKeys() *s3.Store {
+	noKeys := func(context.Context) (sigv4.Keys, error) { return sigv4.Keys{}, errNoKeys }
+	process, err := s3.New(&http.Client{Transport: &link{}}, s.bucket(), statePath, noKeys, testTimes())
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	return process
+}
+
+// ProcessWithAnswersCutOff is a process whose every answer breaks off
+// in its body.
+func (s *s3SUT) ProcessWithAnswersCutOff() *s3.Store {
+	process, err := s3.New(&http.Client{Transport: cutOff{}}, s.bucket(), statePath, fixedKeys, testTimes())
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	return process
+}
+
+// Kill cuts process's network, as a sender that dies stops calling: it
+// lets go of nothing.
+func (s *s3SUT) Kill(process *s3.Store) { s.links[process].down.Store(true) }
+
+func (s *s3SUT) TryMakeWithTimes(times s3.Times) error {
+	_, err := s3.New(http.DefaultClient, s.bucket(), statePath, fixedKeys, times)
+	return err
+}
+
+func (s *s3SUT) TryMakeAt(path string) error {
+	_, err := s3.New(http.DefaultClient, s.bucket(), path, fixedKeys, testTimes())
+	return err
+}
+
+func (s *s3SUT) TryMakeWithEndpoint(endpoint string) error {
+	where := s.bucket()
+	where.Endpoint = endpoint
+	_, err := s3.New(http.DefaultClient, where, statePath, fixedKeys, testTimes())
+	return err
+}
+
+// StartAtRing writes rings one by one up to version with receivers, as
+// a store's history would, so the versions only go up.
+func (s *s3SUT) StartAtRing(version ring.Version, receivers ...string) {
+	writer := s.Process()
+	s.writer = writer
+	for {
+		from, err := writer.Read(context.Background())
+		Expect(err).WithOffset(1).NotTo(HaveOccurred())
+		if from.Current == version {
+			return
+		}
+		list := receivers
+		if from.Current+1 < version {
+			list = []string{fmt.Sprintf("setup-%d", from.Current)}
+		}
+		proposed, err := store.Propose(from, list, 64)
+		Expect(err).WithOffset(1).NotTo(HaveOccurred())
+		Expect(writer.Swap(context.Background(), from, proposed)).WithOffset(1).To(Succeed())
+		fenced := map[string]ring.Version{}
+		for _, receiver := range from.Receivers {
+			fenced[receiver] = proposed.Next
+		}
+		committed, err := store.Commit(proposed, fenced, nil)
+		Expect(err).WithOffset(1).NotTo(HaveOccurred())
+		Expect(writer.Swap(context.Background(), proposed, committed)).WithOffset(1).To(Succeed())
+	}
+}
+
+func (s *s3SUT) TryProposeFirstRingIn(process *s3.Store, receivers ...string) error {
+	to, err := store.Propose(store.State{}, receivers, 64)
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	return process.Swap(context.Background(), store.State{}, to)
+}
+
+// TryProposeFrom proposes through the process that started the ring, so
+// the call is the proposal alone.
+func (s *s3SUT) TryProposeFrom(from store.State, receivers ...string) error {
+	to, err := store.Propose(from, receivers, 64)
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	return s.writer.Swap(context.Background(), from, to)
+}
+
+func (s *s3SUT) TrySwap(from, to store.State) error {
+	return s.Process().Swap(context.Background(), from, to)
+}
+
+func (s *s3SUT) TryRead() error {
+	_, err := s.Process().Read(context.Background())
+	return err
+}
+
+func (s *s3SUT) Read() store.State {
+	state, err := s.Process().Read(context.Background())
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	return state
+}
+
+func (s *s3SUT) StoredState() string {
+	body, _ := s.server.Object(statePath)
+	return string(body)
+}
+
+func (s *s3SUT) StateWasWritten() bool {
+	_, ok := s.server.Object(statePath)
+	return ok
+}
+
+func (s *s3SUT) CheckObjectWasWritten() bool {
+	_, ok := s.server.Object(checkPath)
+	return ok
+}
+
+// WriteStateByHand writes the state as someone editing the bucket by hand
+// would: blindly.
+func (s *s3SUT) WriteStateByHand(body string) { s.server.Write(statePath, []byte(body)) }
+
+func (s *s3SUT) WriteLeaseByHand(body string) { s.server.Write(leasePath, []byte(body)) }
+
+func (s *s3SUT) GiveTheLeaseToSomeoneElse() {
+	s.WriteLeaseByHand(`{"holder":"someone else","renewals":99}`)
+}
+
+// LeaseHolder is the token of the process that holds the lease, empty
+// when it was given up.
+func (s *s3SUT) LeaseHolder() string {
+	body, ok := s.server.Object(leasePath)
+	Expect(ok).WithOffset(1).To(BeTrue())
+	var lease struct {
+		Holder string `json:"holder"`
+	}
+	Expect(json.Unmarshal(body, &lease)).WithOffset(1).To(Succeed())
+	return lease.Holder
+}
+
+func (s *s3SUT) IgnoreConditions() { s.server.IgnoreConditions() }
+
+func (s *s3SUT) RefuseNextConditionalWrites(n, status int) {
+	s.server.RefuseNextConditionalWrites(n, status)
+}
+
+func (s *s3SUT) FailEveryCall() { s.server.Fail() }
+
+func (s *s3SUT) AnswerAgain() { s.server.Recover() }
+
+// WaitForCalls waits until the service has had n more calls, answered or
+// not.
+func (s *s3SUT) WaitForCalls(n int64) {
+	from := s.server.Calls()
+	Eventually(s.server.Calls).WithOffset(1).Should(BeNumerically(">=", from+n))
+}
+
+func (s *s3SUT) TryWatch() error {
+	ctx, stop := context.WithCancel(context.Background())
+	DeferCleanup(stop)
+	_, err := s.Process().Watch(ctx)
+	return err
+}
+
+func (s *s3SUT) Watch() <-chan store.State {
+	ctx, stop := context.WithCancel(context.Background())
+	DeferCleanup(stop)
+	watch, err := s.Process().Watch(ctx)
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	return watch
+}
+
+// BecomeProposer waits until process holds the role.
+func (s *s3SUT) BecomeProposer(process *s3.Store) context.Context {
+	held, _ := s.BecomeProposerUntilResigned(process)
+	return held
+}
+
+// BecomeProposerUntilResigned waits until process holds the role, and
+// gives the function that resigns it.
+func (s *s3SUT) BecomeProposerUntilResigned(process *s3.Store) (context.Context, context.CancelFunc) {
+	ctx, resign := context.WithCancel(context.Background())
+	DeferCleanup(resign)
+	held, err := process.BecomeProposer(ctx)
+	Expect(err).WithOffset(2).NotTo(HaveOccurred())
+	return held, resign
+}
+
+// StartBecomingProposer waits for the role in the background; the channel
+// closes once process holds it.
+func (s *s3SUT) StartBecomingProposer(process *s3.Store) <-chan struct{} {
+	ctx, resign := context.WithCancel(context.Background())
+	DeferCleanup(resign)
+	holds := make(chan struct{})
+	go func() {
+		defer GinkgoRecover()
+		if _, err := process.BecomeProposer(ctx); err == nil {
+			close(holds)
+		}
+	}()
+	return holds
+}
+
+// AddressCalled is the address a store for where calls to read the state.
+func (s *s3SUT) AddressCalled(where s3.Bucket) string {
+	return s.firstCall(where).URL.String()
+}
+
+// AuthorizationCalled is the Authorization header of that call.
+func (s *s3SUT) AuthorizationCalled(where s3.Bucket) string {
+	return s.firstCall(where).Header.Get("Authorization")
+}
+
+// firstCall reads the state through a network that records each call and
+// answers that the object does not exist.
+func (s *s3SUT) firstCall(where s3.Bucket) *http.Request {
+	recorder := &recorder{}
+	process, err := s3.New(&http.Client{Transport: recorder}, where, statePath, fixedKeys, testTimes())
+	Expect(err).WithOffset(2).NotTo(HaveOccurred())
+	_, err = process.Read(context.Background())
+	Expect(err).WithOffset(2).NotTo(HaveOccurred())
+	return recorder.first()
+}
+
+// link is one process's network: it carries calls until it is cut.
+type link struct{ down atomic.Bool }
+
+func (l *link) RoundTrip(r *http.Request) (*http.Response, error) {
+	if l.down.Load() {
+		return nil, errUnreachable
+	}
+	return http.DefaultTransport.RoundTrip(r)
+}
+
+// cutOff answers 200 with a body that breaks off.
+type cutOff struct{}
+
+func (cutOff) RoundTrip(call *http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(io.MultiReader(strings.NewReader("{"), brokenReader{})), Request: call}, nil
+}
+
+type brokenReader struct{}
+
+func (brokenReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+
+// recorder keeps each call and answers 404, as S3 does for no object.
+type recorder struct {
+	lock  sync.Mutex
+	calls []*http.Request
+}
+
+func (r *recorder) RoundTrip(call *http.Request) (*http.Response, error) {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	r.calls = append(r.calls, call)
+	return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(bytes.NewReader(nil)), Request: call}, nil
+}
+
+func (r *recorder) first() *http.Request {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	return r.calls[0]
+}
