@@ -85,9 +85,9 @@ contrib=$(curl -fsSL "$upstream")
       print
       print "  # The core module, from this checkout until it is tagged."
       print "  - github.com/hotlinehq/otel-stateful-loadbalancer => ../../../"
-      print "  # The Kubernetes and Redis stores and their test module, the same."
+      print "  # The Kubernetes and S3 stores and their test module, the same."
       print "  - github.com/hotlinehq/otel-stateful-loadbalancer/store/kube => ../../../store/kube"
-      print "  - github.com/hotlinehq/otel-stateful-loadbalancer/store/redis => ../../../store/redis"
+      print "  - github.com/hotlinehq/otel-stateful-loadbalancer/store/s3 => ../../../store/s3"
       print "  - github.com/hotlinehq/otel-stateful-loadbalancer/store/storetest => ../../../store/storetest"
       next
     }

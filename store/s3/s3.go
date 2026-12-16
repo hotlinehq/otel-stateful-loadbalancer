@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -94,6 +95,11 @@ type Store struct {
 	// checked is set once the service has shown it honours conditional
 	// writes.
 	checked atomic.Bool
+
+	// written closes after each write of this process, so its own watches
+	// read at once rather than at their next tick.
+	lock    sync.Mutex
+	written chan struct{}
 }
 
 // New gives the store whose state is at path in bucket, calling through
@@ -110,7 +116,7 @@ func New(client *http.Client, bucket Bucket, path string, keys func(context.Cont
 	return &Store{
 		client: client, base: base, region: bucket.Region,
 		statePath: path, leasePath: name + ".proposer.json", checkPath: name + ".check.json",
-		keys: keys, times: times,
+		keys: keys, times: times, written: make(chan struct{}),
 	}, nil
 }
 
@@ -260,15 +266,13 @@ func (s *Store) read(ctx context.Context) (store.State, string, error) {
 	return state, read.etag, err
 }
 
-// The fields a state must have: an empty object would read as no ring.
-var neededFields = []string{"current", "receivers", "next", "next_receivers"}
-
 func parse(body []byte) (store.State, error) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(body, &fields); err != nil {
 		return store.State{}, fmt.Errorf("%w: %w", ErrUnreadable, err)
 	}
-	for _, name := range neededFields {
+	// An empty object would read as no ring.
+	for _, name := range []string{"current", "receivers", "next", "next_receivers"} {
 		if _, ok := fields[name]; !ok {
 			return store.State{}, fmt.Errorf("%w: the field %s is missing", ErrUnreadable, name)
 		}
@@ -286,7 +290,8 @@ func parse(body []byte) (store.State, error) {
 // only go up, so no two writes hold the same body, and an ETag never
 // comes back for another state.
 func (s *Store) Swap(ctx context.Context, from, to store.State) error {
-	if err := store.CheckStep(from, to); err != nil {
+	body, err := json.Marshal(to)
+	if err := errors.Join(store.CheckStep(from, to), err); err != nil {
 		return err
 	}
 	if err := s.checkConditions(ctx); err != nil {
@@ -299,14 +304,25 @@ func (s *Store) Swap(ctx context.Context, from, to store.State) error {
 	if stored.Current != from.Current || stored.Next != from.Next {
 		return fmt.Errorf("%w: stored %d/%d, read %d/%d", store.ErrConflict, stored.Current, stored.Next, from.Current, from.Next)
 	}
-	// A state always marshals: it holds only numbers and strings.
-	body, _ := json.Marshal(to)
 	condition, value := "If-Match", etag
 	if etag == "" {
 		condition, value = "If-None-Match", "*"
 	}
-	_, err = s.put(ctx, s.statePath, body, condition, value)
-	return err
+	if _, err = s.put(ctx, s.statePath, body, condition, value); err != nil {
+		return err
+	}
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	close(s.written)
+	s.written = make(chan struct{})
+	return nil
+}
+
+// nextWrite closes after the next write of this process.
+func (s *Store) nextWrite() <-chan struct{} {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	return s.written
 }
 
 // checkConditions makes sure, once per process, that the service refuses

@@ -3,7 +3,6 @@ package s3_test
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -200,6 +199,14 @@ var _ = Describe("The S3 store", func() {
 			Eventually(watch).Should(Receive(HaveField("Current", ring.Version(1))))
 			sut.WriteStateByHand(`{"current":2,"receivers":["r-1"],"next":0,"next_receivers":null,"shards":64}`)
 			Eventually(watch).Should(Receive(HaveField("Current", ring.Version(2))))
+		})
+
+		It("reads a write of its own process at once, without waiting for its next read", func() {
+			process := sut.ProcessReadingHourly()
+			watch := sut.WatchIn(process)
+			Eventually(watch).Should(Receive(HaveField("Current", ring.Version(1))))
+			sut.ProposeIn(process, "r-0", "r-1")
+			Eventually(watch).Should(Receive(HaveField("Next", ring.Version(2))))
 		})
 
 		It("keeps reading after reads fail, so the sender still gets the new ring", func() {
@@ -528,7 +535,7 @@ func (s *s3SUT) WriteStateByHand(body string) { s.server.Write(statePath, []byte
 func (s *s3SUT) WriteLeaseByHand(body string) { s.server.Write(leasePath, []byte(body)) }
 
 func (s *s3SUT) GiveTheLeaseToSomeoneElse() {
-	s.WriteLeaseByHand(`{"holder":"someone else","renewals":99}`)
+	s.WriteLeaseByHand("someone-else\n99\n")
 }
 
 // LeaseHolder is the token of the process that holds the lease, empty
@@ -536,11 +543,8 @@ func (s *s3SUT) GiveTheLeaseToSomeoneElse() {
 func (s *s3SUT) LeaseHolder() string {
 	body, ok := s.server.Object(leasePath)
 	Expect(ok).WithOffset(1).To(BeTrue())
-	var lease struct {
-		Holder string `json:"holder"`
-	}
-	Expect(json.Unmarshal(body, &lease)).WithOffset(1).To(Succeed())
-	return lease.Holder
+	holder, _, _ := strings.Cut(string(body), "\n")
+	return holder
 }
 
 func (s *s3SUT) IgnoreConditions() { s.server.IgnoreConditions() }
@@ -567,12 +571,33 @@ func (s *s3SUT) TryWatch() error {
 	return err
 }
 
-func (s *s3SUT) Watch() <-chan store.State {
+func (s *s3SUT) Watch() <-chan store.State { return s.WatchIn(s.Process()) }
+
+func (s *s3SUT) WatchIn(process *s3.Store) <-chan store.State {
 	ctx, stop := context.WithCancel(context.Background())
 	DeferCleanup(stop)
-	watch, err := s.Process().Watch(ctx)
+	watch, err := process.Watch(ctx)
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	return watch
+}
+
+// ProcessReadingHourly is a process whose watches read the state on their
+// own only once an hour.
+func (s *s3SUT) ProcessReadingHourly() *s3.Store {
+	times := testTimes()
+	times.ReadEvery = time.Hour
+	process, err := s3.New(&http.Client{Transport: &link{}}, s.bucket(), statePath, fixedKeys, times)
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	return process
+}
+
+// ProposeIn reads and proposes receivers through process.
+func (s *s3SUT) ProposeIn(process *s3.Store, receivers ...string) {
+	from, err := process.Read(context.Background())
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	to, err := store.Propose(from, receivers, 64)
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	Expect(process.Swap(context.Background(), from, to)).WithOffset(1).To(Succeed())
 }
 
 // BecomeProposer waits until process holds the role.

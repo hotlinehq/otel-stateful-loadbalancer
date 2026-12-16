@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -95,18 +96,16 @@ func (r *RoleKeys) Keys(ctx context.Context) (sigv4.Keys, error) {
 	return keys, nil
 }
 
-// The agent addresses the AWS SDK takes over plain HTTP: EKS's and ECS's
-// own, and this machine. Anything else could be anyone's, and would get
-// the pod's token.
-var agentHosts = []string{"169.254.170.2", "169.254.170.23", "fd00:ec2::23", "localhost"}
-
+// checkAgent takes an agent over HTTPS, or over plain HTTP at the
+// addresses the AWS SDK takes: EKS's and ECS's own, and this machine.
+// Anything else could be anyone's, and would get the pod's token.
 func checkAgent(address string) error {
 	parsed, err := url.Parse(address)
 	if err != nil {
 		return fmt.Errorf("%w: AWS_CONTAINER_CREDENTIALS_FULL_URI: %w", ErrRoleKeys, err)
 	}
 	host := parsed.Hostname()
-	if ip := net.ParseIP(host); parsed.Scheme == "https" || slices.Contains(agentHosts, host) || (ip != nil && ip.IsLoopback()) {
+	if ip := net.ParseIP(host); parsed.Scheme == "https" || slices.Contains([]string{"169.254.170.2", "169.254.170.23", "fd00:ec2::23", "localhost"}, host) || (ip != nil && ip.IsLoopback()) {
 		return nil
 	}
 	return fmt.Errorf("%w: AWS_CONTAINER_CREDENTIALS_FULL_URI %q is neither HTTPS nor the node's agent", ErrRoleKeys, address)
@@ -124,7 +123,7 @@ type stsAnswer struct {
 // fromServiceAccount trades the pod's token for keys. The call needs no
 // signature: the token is the proof.
 func fromServiceAccount(ctx context.Context, client *http.Client, address, tokenFile, role, session string) (sigv4.Keys, time.Time, error) {
-	token, err := os.ReadFile(tokenFile)
+	token, err := os.ReadFile(filepath.Clean(tokenFile))
 	if err != nil {
 		return sigv4.Keys{}, time.Time{}, err
 	}
@@ -151,7 +150,7 @@ func fromServiceAccount(ctx context.Context, client *http.Client, address, token
 // fromAgent asks the node's agent for keys, with the pod's token.
 func fromAgent(ctx context.Context, client *http.Client, address, tokenFile, token string) (sigv4.Keys, time.Time, error) {
 	if tokenFile != "" {
-		read, err := os.ReadFile(tokenFile)
+		read, err := os.ReadFile(filepath.Clean(tokenFile))
 		if err != nil {
 			return sigv4.Keys{}, time.Time{}, err
 		}

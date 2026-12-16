@@ -13,7 +13,8 @@ import (
 // If-None-Match on the ETag it last read: the service then answers 304,
 // with no body, while nothing changed. A sender that has not seen a commit
 // yet only gets 503 and retries, so this adds at most ReadEvery to the
-// pause of a ring change. The channel closes when ctx ends.
+// pause of a ring change. A write of this same process is read at once.
+// The channel closes when ctx ends.
 func (s *Store) Watch(ctx context.Context) (<-chan store.State, error) {
 	state, etag, err := s.read(ctx)
 	if err != nil {
@@ -32,6 +33,7 @@ func (s *Store) Watch(ctx context.Context) (<-chan store.State, error) {
 			case <-ctx.Done():
 				return
 			case <-every.C:
+			case <-s.nextWrite():
 			}
 			// A failed read, or a state it cannot read, is tried again at
 			// the next tick.

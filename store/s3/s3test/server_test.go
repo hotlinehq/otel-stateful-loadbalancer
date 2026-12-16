@@ -1,6 +1,7 @@
 package s3test_test
 
 import (
+	"context"
 	"net/http"
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store/s3/s3test"
@@ -45,7 +46,7 @@ func forFake() *fakeSUT {
 // StatusOf makes a call, with the headers of one signed with the fake's
 // key when signed is true, and gives the status it answers.
 func (s *fakeSUT) StatusOf(method, path string, signed bool) int {
-	request, err := http.NewRequest(method, s.server.URL()+path, http.NoBody)
+	request, err := http.NewRequestWithContext(context.Background(), method, s.server.URL()+path, http.NoBody)
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	if signed {
 		request.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential=test-key/20261216/us-east-1/s3/aws4_request")

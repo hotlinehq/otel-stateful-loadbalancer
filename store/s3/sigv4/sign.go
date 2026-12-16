@@ -31,7 +31,7 @@ type Keys struct {
 const (
 	dateHeader    = "X-Amz-Date"
 	bodyHeader    = "X-Amz-Content-Sha256"
-	tokenHeader   = "X-Amz-Security-Token"
+	sessionHeader = "X-Amz-Security-Token"
 	longTime      = "20060102T150405Z"
 	shortTime     = "20060102"
 	algorithm     = "AWS4-HMAC-SHA256"
@@ -48,7 +48,7 @@ func Sign(r *http.Request, body []byte, keys Keys, region, service string, at ti
 	r.Header.Set(dateHeader, at.Format(longTime))
 	r.Header.Set(bodyHeader, hash(body))
 	if keys.Token != "" {
-		r.Header.Set(tokenHeader, keys.Token)
+		r.Header.Set(sessionHeader, keys.Token)
 	}
 	r.URL.RawPath = escape(r.URL.Path, false)
 	names, headers := canonicalHeaders(r)

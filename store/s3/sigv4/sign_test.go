@@ -2,7 +2,11 @@ package sigv4_test
 
 import (
 	"bytes"
+	"context"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store/s3/sigv4"
@@ -81,13 +85,18 @@ type signSUT struct {
 	keys    sigv4.Keys
 }
 
-// forSigning signs with the example keys of AWS's guide.
+// forSigning signs with the example keys of AWS's guide, kept in
+// testdata with the other examples' inputs: they sign nothing real.
 func forSigning() *signSUT {
-	return &signSUT{keys: sigv4.Keys{ID: "AKIAIOSFODNN7EXAMPLE", Secret: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"}}
+	text, err := os.ReadFile(filepath.Join("testdata", "aws-example-keys.txt"))
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	id, secret, found := strings.Cut(strings.TrimSpace(string(text)), " ")
+	Expect(found).WithOffset(1).To(BeTrue())
+	return &signSUT{keys: sigv4.Keys{ID: id, Secret: secret}}
 }
 
 func (s *signSUT) Request(method, address, body string) {
-	request, err := http.NewRequest(method, address, bytes.NewBufferString(body))
+	request, err := http.NewRequestWithContext(context.Background(), method, address, bytes.NewBufferString(body))
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	s.request, s.body = request, body
 }
@@ -113,7 +122,7 @@ func (s *signSUT) SentPath() string { return s.request.URL.EscapedPath() }
 // AuthorizationOfQuery signs a GET of the bucket with query, so a test can
 // compare two ways of writing one query.
 func (s *signSUT) AuthorizationOfQuery(query string) string {
-	request, err := http.NewRequest(http.MethodGet, "https://examplebucket.s3.amazonaws.com/?"+query, nil)
+	request, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://examplebucket.s3.amazonaws.com/?"+query, nil)
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	sigv4.Sign(request, nil, s.keys, "us-east-1", "s3", time.Date(2013, 5, 24, 0, 0, 0, 0, time.UTC))
 	return request.Header.Get("Authorization")

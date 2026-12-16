@@ -3,10 +3,11 @@ include .github/scripts/collector.env
 
 # Every Go module here. The core has the standard library only; each
 # Collector component is a module of its own (docs/decisions/scaffold.md).
-MODULES = . exporter/statefulloadbalancingexporter extension/ringguardextension store/storetest store/kube store/redis
+MODULES = . exporter/statefulloadbalancingexporter extension/ringguardextension store/storetest store/kube store/s3
 # The store tests run in their own module, so the in-memory store they
 # test is counted there (store decision 14); the fake Kubernetes API server
-# in store/kube/kubetest is counted by the Kubernetes store's tests.
+# in store/kube/kubetest is counted by the Kubernetes store's tests, and the
+# fake S3 service in store/s3/s3test by the S3 store's.
 CORE = github.com/hotlinehq/otel-stateful-loadbalancer
 BUILDER = $(shell go env GOPATH)/bin/builder
 
@@ -19,7 +20,7 @@ test:
 	for m in $(MODULES); do \
 		cover=""; \
 		if [ $$m = store/storetest ]; then cover=-coverpkg=./...,$(CORE)/store; fi; \
-		if [ $$m = store/kube ] || [ $$m = exporter/statefulloadbalancingexporter ]; then cover=-coverpkg=./...; fi; \
+		if [ $$m = store/kube ] || [ $$m = store/s3 ] || [ $$m = exporter/statefulloadbalancingexporter ]; then cover=-coverpkg=./...; fi; \
 		(cd $$m && go test -race -count=1 -covermode=atomic -coverprofile=cover.part $$cover ./...) || exit 1; \
 		tail -n +2 $$m/cover.part >> cover.out; \
 	done

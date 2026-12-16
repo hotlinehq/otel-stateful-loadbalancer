@@ -26,6 +26,7 @@ import (
 	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter/internal/shardqueue"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/receiver"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
+	"github.com/hotlinehq/otel-stateful-loadbalancer/store/s3/s3test"
 	"github.com/klauspost/compress/zstd"
 	"github.com/pierrec/lz4/v4"
 	"go.opentelemetry.io/collector/component"
@@ -624,10 +625,13 @@ type exporterSUT struct {
 	signals    []string
 	routingKey []string
 	// tune changes the config before each start.
-	tune      func(*statefulloadbalancingexporter.Config)
-	factory   exporter.Factory
-	config    *statefulloadbalancingexporter.Config
-	storage   *memoryStorage
+	tune    func(*statefulloadbalancingexporter.Config)
+	factory exporter.Factory
+	config  *statefulloadbalancingexporter.Config
+	storage *memoryStorage
+	// inS3 is the fake S3 service that keeps the ring, when the exporter
+	// keeps it there.
+	inS3      *s3test.Server
 	running   map[string]component.Component
 	receivers []*fakeReceiver
 	// versionHeader and tokenHeader are the header names the receivers'
@@ -1473,18 +1477,20 @@ func (s *exporterSUT) Logged() []string {
 	return messages
 }
 
-// RingInUse is the version of the ring the in_memory store keeps on disk.
+// RingInUse is the version of the ring the in_memory store keeps on disk,
+// or the S3 store in its bucket.
 func (s *exporterSUT) RingInUse() ring.Version {
 	s.lock.Lock()
-	inRedis := s.config.Store.Redis
+	inS3 := s.inS3
 	s.lock.Unlock()
-	if inRedis != nil {
-		return ringInRedis(inRedis.Endpoint)
+	value := s.storage.ring()
+	if inS3 != nil {
+		value, _ = inS3.Object(s3FilePath)
 	}
 	var state struct {
 		Current ring.Version `json:"current"`
 	}
-	if value := s.storage.ring(); len(value) > 0 {
+	if len(value) > 0 {
 		Expect(json.Unmarshal(value, &state)).To(Succeed())
 	}
 	return state.Current

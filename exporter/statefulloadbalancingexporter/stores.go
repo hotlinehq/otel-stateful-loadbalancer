@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -14,7 +15,8 @@ import (
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store/kube"
-	goredis "github.com/redis/go-redis/v9"
+	"github.com/hotlinehq/otel-stateful-loadbalancer/store/s3"
+	"github.com/hotlinehq/otel-stateful-loadbalancer/store/s3/sigv4"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/extension/xextension/storage"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -156,17 +158,28 @@ func kubernetesStore(client kubernetes.Interface, id component.ID, namespace str
 	}), nil
 }
 
-// redisClient connects to the Redis server the config names. It dials on
-// first use, so a server that does not answer fails the store's first call.
-func redisClient(ctx context.Context, config *RedisStoreConfig) (*goredis.Client, error) {
-	tlsConfig, err := config.TLS.LoadTLSConfig(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("store.redis.tls: %w", err)
+// s3CallTimeout is the longest one call to the S3 service may take, so a
+// service that stops answering fails the call and it is tried again.
+const s3CallTimeout = 10 * time.Second
+
+// s3ReadEvery is how often a sender reads the ring from S3, which tells no
+// one of a change (store decision 29).
+const s3ReadEvery = time.Second
+
+// s3Store is the S3 store the config names, signing with its key and
+// secret or, without them, with the keys of the pod's AWS role, found in
+// the environment with getenv.
+func s3Store(config *S3StoreConfig, getenv func(string) string) (*s3.Store, error) {
+	client := &http.Client{Timeout: s3CallTimeout}
+	fixed := sigv4.Keys{ID: config.AccessKeyID, Secret: string(config.SecretAccessKey)}
+	keys := func(context.Context) (sigv4.Keys, error) { return fixed, nil }
+	if config.AccessKeyID == "" {
+		role, err := s3.NewRoleKeys(getenv, client)
+		if err != nil {
+			return nil, fmt.Errorf("store.s3: no access_key_id and secret_access_key: %w", err)
+		}
+		keys = role.Keys
 	}
-	return goredis.NewClient(&goredis.Options{
-		Addr:      config.Endpoint,
-		Username:  config.Username,
-		Password:  string(config.Password),
-		TLSConfig: tlsConfig,
-	}), nil
+	bucket := s3.Bucket{Endpoint: config.Endpoint, Region: config.Region, Name: config.Bucket, PathStyle: config.ForcePathStyle}
+	return s3.New(client, bucket, config.FilePath, keys, s3.Times{RoleDuration: roleDuration, RetryPeriod: roleRetryPeriod, ReadEvery: s3ReadEvery})
 }
