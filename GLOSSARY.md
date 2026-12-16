@@ -156,6 +156,18 @@ _Avoid_: revision, hash
 The S3 store's record of who holds the proposer role, next to the state as `<name>.proposer.json`: the holder's token and a count of its writes. The holder rewrites it every 2 seconds; another sender takes the role once the file has not changed for 15 seconds, timed on its own clock.
 _Avoid_: lock file, heartbeat
 
+**Chain**:
+The folder store's numbered files of one kind, `ring.1`, `ring.2`, ..., one per write. A file is made only under a free name, so two writers of the same number cannot both succeed; the newest is the highest name. The proposer role is a second chain, `proposer.N`.
+_Avoid_: log, journal, sequence
+
+**Boundary**:
+In the folder store, the number up to which a chain's files may be deleted, kept as the highest empty file named `ring.boundary.B`. It only goes up. A write at or under it is a conflict, and a read trusts only a file above it.
+_Avoid_: watermark, marker, fence (a fence is the guard's)
+
+**Stray**:
+A file made under a name that was already deleted, by a writer that paused while the chain moved on. The boundary check makes sure no stray is ever confirmed or read.
+_Avoid_: zombie, ghost
+
 **Signature**:
 A keyed hash over a call to S3, made with the access key's secret (AWS's Signature Version 4), so the service knows who calls and that nothing changed on the way. The exporter signs each call itself, with no AWS SDK.
 _Avoid_: SigV4 (spell it out), token

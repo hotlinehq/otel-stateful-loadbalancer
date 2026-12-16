@@ -2,7 +2,7 @@
 
 `FileChain.tla` asks one question about a ring store kept in a folder (local, or NFS 4.1): can old change files, and later the marks that guard their deletion, be deleted while writers and readers run, so that no writer confirms a write no one will read and no reader answers an old state?
 
-The store is not built. Its requirements are `stateful-lb-fs-store/requirements.md` in the project files (store decision 30). This model is kept apart from `../RingSwitch.tla`, which needs no change for this store, and is not part of `make tla-safety`.
+The store is built on the boundary chain below (`store/folder`, store decision 30). This first model, with delete marks and a time limit, is kept as the record of why clocks were dropped. Both models are kept apart from `../RingSwitch.tla`, which needs no change for this store, and is not part of `make tla-safety`.
 
 ## Words
 
@@ -54,7 +54,7 @@ Three earlier drafts failed and were changed:
 
 `BoundaryChain.tla` checks a second rule, after SlateDB's [RFC 0026](https://github.com/slatedb/slatedb/blob/main/rfcs/0026-garbage-collector-boundary.md), which found the same stray-file problem in its own numbered metadata files. It replaces the delete marks and the time limit:
 
-1. **The boundary** says "change files up to B may be deleted". Each boundary is an empty file named by its value, such as `boundary.6`, and the boundary is the highest such name, so one listing shows it. Cleanup always keeps the highest two, so the boundary never goes down. A file system has no "overwrite only if unchanged", so one boundary file replaced in place could go back (`boundary-break-overwrite.cfg`).
+1. **The boundary** says "change files up to B may be deleted". Each boundary is an empty file named by its value, such as `ring.boundary.6`, and the boundary is the highest such name, so one listing shows it. Cleanup always keeps the highest two, so the boundary never goes down. A file system has no "overwrite only if unchanged", so one boundary file replaced in place could go back (`boundary-break-overwrite.cfg`).
 2. **A cleaner** lists the folder and wants the boundary at newest minus `Keep`. If that is higher, it creates the boundary file of that value; a name already taken holds the same value. It deletes change files only up to a boundary it listed or created, and deletes boundary files below the second highest it knows of. A paused cleaner that makes an old, lower boundary file does no harm: that name is not the highest.
 3. **A writer**, after its link, lists the boundary: at or below it is a conflict.
 4. **Every read** lists the folder, walks forward from the highest change file listed while the next name exists, lists the boundary again, and trusts only a file above it.
@@ -67,14 +67,26 @@ Three choices keep the model small without hiding a mistake. A process that goes
 
 | Check | Config | Result |
 |---|---|---|
-| The rule, files 1 to 5 | `boundary-safety.cfg` | To run on GitHub's runner by hand |
-| The rule, files 1 to 4 | `boundary-safety-small.cfg` | Passes: 44,567,029 distinct states, 10 minutes on 4 cores |
+| The rule, files 1 to 5 | `boundary-safety.cfg` | To run on GitHub's runner by hand (an earlier, larger version of this model passed: 158,042,656 distinct states, 59 minutes) |
+| The rule, files 1 to 4 | `boundary-safety-small.cfg` | Passes: 21,002,562 distinct states, 7 minutes on 4 cores |
 | No check after the link | `boundary-break-noCheck.cfg` | A stray is confirmed |
 | Delete before the boundary is raised | `boundary-break-deleteFirst.cfg` | A read answers an old file |
 | One boundary file, replaced without a check | `boundary-break-overwrite.cfg` | The boundary goes down |
 | The boundary read from the lowest name | `boundary-break-lowestName.cfg` | The boundary goes down |
 
 `BoundaryNeverDown` is checked in every step: the boundary never goes down.
+
+## The trace check: the code never drifts from the model
+
+As for the ring (`../trace/README.md`), the real code is checked against the model. `store/folder/tracecheck` runs the real chain code (`store/folder/chain`) in a world with two writers, two cleaners and a reader, each in its own goroutine. Every file system call waits for a seeded scheduler, which picks who goes next and writes one line per call to a trace file. `BoundaryChainTrace.tla` then follows each trace: every line must be a step the model allows, with the same files and boundaries after it.
+
+The check must also refuse code that is wrong: a broken world hides the boundary files from writers, so a writer misses a conflict, and its traces must be refused.
+
+```
+docs/tla/filestore/trace-check.sh 200
+```
+
+Result: the model follows all 200 traces of the real chain, and refuses all 5 broken ones (3 minutes on 4 cores). `make tla-trace` runs it next to the ring's trace check.
 
 ## Run it
 
@@ -92,6 +104,6 @@ docs/tla/filestore/check.sh safety.cfg
 ## What it does not cover
 
 - The ring's own rules: they are `../RingSwitch.tla`'s, and this store meets its three assumptions (one-step compare-and-swap, fresh reads, no lost confirmed write).
-- The proposer lease, and crashes: a crash is a process that stops taking steps, which the checker already tries.
+- The proposer lease (a second chain of the same code, so the same rule holds for it; its timing is tested in Go), and crashes: a crash is a process that stops taking steps, which the checker already tries.
 - Clocks that tick at different speeds: one clock in the model.
 - One cleaner. A second one only adds marks and deletes that the rule allows, and resets the wait.

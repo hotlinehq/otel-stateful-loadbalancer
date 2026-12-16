@@ -5,6 +5,7 @@ import (
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store"
+	"github.com/hotlinehq/otel-stateful-loadbalancer/store/folder"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store/s3"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/component/componenttest"
@@ -253,7 +254,7 @@ var _ = Describe("The exporter's settings", func() {
 		}
 	})
 
-	It("needs to know where the ring is kept: in memory, in Kubernetes or in S3, only one", func() {
+	It("needs to know where the ring is kept: in memory, in Kubernetes, in S3 or in a folder, only one", func() {
 		config := sut.Valid()
 		config.Store.InMemory = nil
 		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrNoStore))
@@ -266,6 +267,23 @@ var _ = Describe("The exporter's settings", func() {
 		Expect(config.Validate()).To(Succeed())
 		config.Store.Kubernetes = &statefulloadbalancingexporter.KubernetesStoreConfig{}
 		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrNoStore))
+		config.Store.S3, config.Store.Kubernetes = nil, nil
+		config.Store.Folder = &statefulloadbalancingexporter.FolderStoreConfig{Path: GinkgoT().TempDir()}
+		Expect(config.Validate()).To(Succeed())
+		config.Store.S3 = &statefulloadbalancingexporter.S3StoreConfig{Bucket: "ring-store", Region: "eu-central-1", FilePath: "rings/latency.json"}
+		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrNoStore))
+	})
+
+	It("needs the path of a folder that exists, so a typo fails at start and not at the first write", func() {
+		config := sut.Valid()
+		config.Store.InMemory = nil
+		config.Store.Folder = &statefulloadbalancingexporter.FolderStoreConfig{}
+		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrFolderStore))
+		// The folder store says what it takes, so its own words reach the user.
+		config.Store.Folder = &statefulloadbalancingexporter.FolderStoreConfig{Path: "rings/team-a"}
+		Expect(config.Validate()).To(MatchError(folder.ErrPath))
+		config.Store.Folder = &statefulloadbalancingexporter.FolderStoreConfig{Path: GinkgoT().TempDir() + "/missing"}
+		Expect(config.Validate()).To(MatchError(folder.ErrPath))
 	})
 
 	It("needs the bucket, its region and a file path, so deployments sharing a bucket keep their own rings", func() {

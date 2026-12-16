@@ -198,6 +198,12 @@ var _ = Describe("The folder store", func() {
 			sut.WriteRoleByHand("someone alive")
 			Expect(sut.TryBecomeProposerUntilCancelled()).To(MatchError(context.Canceled))
 		})
+
+		It("takes no role once it is told to stop, even a free one, so a sender shutting down does not take and give up the role again and again", func() {
+			sut.WriteRoleByHand("")
+			Expect(sut.TryBecomeProposerUntilCancelled()).To(MatchError(context.Canceled))
+			Expect(sut.RoleFileCount()).To(Equal(1))
+		})
 	})
 
 	Context("being made", func() {

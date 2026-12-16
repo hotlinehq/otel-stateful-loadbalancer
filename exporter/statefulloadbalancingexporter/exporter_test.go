@@ -631,7 +631,10 @@ type exporterSUT struct {
 	storage *memoryStorage
 	// inS3 is the fake S3 service that keeps the ring, when the exporter
 	// keeps it there.
-	inS3      *s3test.Server
+	inS3 *s3test.Server
+	// inFolder is the folder that keeps the ring, when the exporter keeps
+	// it in one.
+	inFolder  string
 	running   map[string]component.Component
 	receivers []*fakeReceiver
 	// versionHeader and tokenHeader are the header names the receivers'
@@ -1478,11 +1481,14 @@ func (s *exporterSUT) Logged() []string {
 }
 
 // RingInUse is the version of the ring the in_memory store keeps on disk,
-// or the S3 store in its bucket.
+// the S3 store in its bucket, or the folder store in its folder.
 func (s *exporterSUT) RingInUse() ring.Version {
 	s.lock.Lock()
-	inS3 := s.inS3
+	inS3, inFolder := s.inS3, s.inFolder
 	s.lock.Unlock()
+	if inFolder != "" {
+		return folderRing(inFolder)
+	}
 	value := s.storage.ring()
 	if inS3 != nil {
 		value, _ = inS3.Object(s3FilePath)

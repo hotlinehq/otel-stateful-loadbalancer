@@ -9,6 +9,7 @@ import (
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/receiver"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store"
+	"github.com/hotlinehq/otel-stateful-loadbalancer/store/folder"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store/s3"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/config/configcompression"
@@ -54,11 +55,14 @@ var (
 	ErrFileReceivers = errors.New("receivers.file: path is required, and interval must be above zero")
 	// ErrNoStore refuses a config that does not say where the ring is
 	// kept, or says it twice.
-	ErrNoStore = errors.New("store: one of in_memory, kubernetes or s3 is required")
+	ErrNoStore = errors.New("store: one of in_memory, kubernetes, s3 or folder is required")
 	// ErrS3Store refuses an S3 store without a bucket, a region or a file
 	// path, or with a key and no secret, or a secret and no key. The S3
 	// store itself says what file path and endpoint it takes.
 	ErrS3Store = errors.New("store.s3: bucket, region and file_path are required, and access_key_id and secret_access_key go together")
+	// ErrFolderStore refuses a folder store without a path. The folder
+	// store itself says what path it takes.
+	ErrFolderStore = errors.New("store.folder: path is required")
 	// ErrNoQueueStorage refuses a config whose queue is not on disk: a
 	// restart would lose what is queued.
 	ErrNoQueueStorage = errors.New("queue.storage: the name of a storage extension, such as file_storage, is required")
@@ -268,8 +272,9 @@ func (r RoutingKeyConfig) valid() bool {
 	return true
 }
 
-// StoreConfig says where the ring is kept: one of InMemory, Kubernetes or
-// S3 (docs/decisions/exporter.md, decision 12; store decision 29).
+// StoreConfig says where the ring is kept: one of InMemory, Kubernetes, S3
+// or Folder (docs/decisions/exporter.md, decision 12; store decisions 29
+// and 30).
 type StoreConfig struct {
 	// InMemory keeps the ring in this sender, for one sender only. The
 	// whole state is kept on disk, in the queue's storage, so a restart
@@ -282,12 +287,16 @@ type StoreConfig struct {
 	// that speaks S3's API and honours conditional writes, for any number
 	// of senders.
 	S3 *S3StoreConfig `mapstructure:"s3"`
+	// Folder keeps the ring and the proposer role in a folder of a file
+	// system: a local disk for senders on one machine, or NFS 4.1 shared
+	// by senders on many.
+	Folder *FolderStoreConfig `mapstructure:"folder"`
 }
 
 // kinds counts the stores set.
 func (s StoreConfig) kinds() int {
 	n := 0
-	for _, set := range []bool{s.InMemory != nil, s.Kubernetes != nil, s.S3 != nil} {
+	for _, set := range []bool{s.InMemory != nil, s.Kubernetes != nil, s.S3 != nil, s.Folder != nil} {
 		if set {
 			n++
 		}
@@ -328,6 +337,25 @@ type S3StoreConfig struct {
 	// AWS role: its service account role or EKS Pod Identity.
 	AccessKeyID     string              `mapstructure:"access_key_id"`
 	SecretAccessKey configopaque.String `mapstructure:"secret_access_key"`
+}
+
+// FolderStoreConfig is the folder that keeps the ring (store decision 30).
+type FolderStoreConfig struct {
+	// Path is the folder's absolute path, such as /var/lib/rings/latency.
+	// It must exist when the Collector starts; deployments that share a
+	// file system each name their own folder.
+	Path string `mapstructure:"path"`
+}
+
+// problems are what is wrong with the settings, nil when nothing is.
+func (c *FolderStoreConfig) problems() error {
+	if c.Path == "" {
+		return ErrFolderStore
+	}
+	if err := folder.CheckPath(c.Path); err != nil {
+		return fmt.Errorf("store.folder: %w", err)
+	}
+	return nil
 }
 
 // problems are what is wrong with the settings, nil when nothing is.
@@ -396,6 +424,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Store.S3 != nil {
 		errs = append(errs, c.Store.S3.problems())
+	}
+	if c.Store.Folder != nil {
+		errs = append(errs, c.Store.Folder.problems())
 	}
 	if c.Queue.Storage == (configstorage.ID{}) {
 		errs = append(errs, ErrNoQueueStorage)

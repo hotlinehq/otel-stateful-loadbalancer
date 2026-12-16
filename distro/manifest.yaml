@@ -289,6 +289,7 @@ replaces:
   - github.com/hotlinehq/otel-stateful-loadbalancer => ../../../
   # The Kubernetes and S3 stores and their test module, the same.
   - github.com/hotlinehq/otel-stateful-loadbalancer/store/kube => ../../../store/kube
+  - github.com/hotlinehq/otel-stateful-loadbalancer/store/folder => ../../../store/folder
   - github.com/hotlinehq/otel-stateful-loadbalancer/store/s3 => ../../../store/s3
   - github.com/hotlinehq/otel-stateful-loadbalancer/store/storetest => ../../../store/storetest
   # Prepared by scripts/prepare-obi.sh from a tagged upstream source archive.

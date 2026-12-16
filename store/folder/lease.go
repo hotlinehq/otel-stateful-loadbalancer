@@ -78,10 +78,15 @@ func (s *Store) renew(ctx context.Context, deadline time.Time, n uint64, token [
 }
 
 // takeRole tries every RetryPeriod until it writes the role's chain with
-// token, and gives the number it wrote.
+// token, and gives the number it wrote. It tries nothing once ctx has
+// ended: a folder's calls do not look at ctx, so a free role would
+// otherwise be taken, then given up at once, again and again.
 func (s *Store) takeRole(ctx context.Context, token []byte) (uint64, error) {
 	var last lastSeen
 	for {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		n, taken, seen := s.tryRole(ctx, token, last)
 		if taken {
 			return n, nil
@@ -89,7 +94,6 @@ func (s *Store) takeRole(ctx context.Context, token []byte) (uint64, error) {
 		last = seen
 		select {
 		case <-ctx.Done():
-			return 0, ctx.Err()
 		case <-time.After(s.lease.RetryPeriod):
 		}
 	}

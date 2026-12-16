@@ -294,6 +294,10 @@ func (e *ringExporter) open(ctx, run context.Context, host component.Host) (ring
 		kept, err := s3Store(e.config.Store.S3, os.Getenv)
 		return kept, where, err
 	}
+	if e.config.Store.Folder != nil {
+		kept, err := folderStore(e.config.Store.Folder)
+		return kept, where, err
+	}
 	disk, err := e.openDisk(ctx, host, "ring")
 	if err != nil {
 		return nil, nil, err

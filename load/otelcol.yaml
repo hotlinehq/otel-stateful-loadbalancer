@@ -21,6 +21,7 @@ exporters:
 replaces:
   - github.com/hotlinehq/otel-stateful-loadbalancer => ../../../
   - github.com/hotlinehq/otel-stateful-loadbalancer/store/kube => ../../../store/kube
+  - github.com/hotlinehq/otel-stateful-loadbalancer/store/folder => ../../../store/folder
   - github.com/hotlinehq/otel-stateful-loadbalancer/store/s3 => ../../../store/s3
   - github.com/hotlinehq/otel-stateful-loadbalancer/store/storetest => ../../../store/storetest
 providers:
