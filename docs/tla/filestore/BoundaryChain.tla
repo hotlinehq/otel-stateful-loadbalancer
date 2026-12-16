@@ -10,25 +10,25 @@
 (* Deleting a file frees its name, so a writer that read n long ago could   *)
 (* make n+1 again after n+1 was deleted: a stray file.                      *)
 (*                                                                           *)
-(* The boundary says "change files up to B may be deleted". It is kept as  *)
-(* numbered boundary files 1, 2, 3, ..., each holding a value and made by  *)
-(* exclusive create; the boundary is the value in the highest-numbered     *)
-(* boundary file present (0 if none).                                       *)
-(*   - A cleaner reads the newest change file and the boundary, and wants  *)
-(*     the boundary at newest - Keep. If that is higher, it creates the     *)
-(*     next boundary file; if the name is taken, it starts again.           *)
-(*   - A cleaner deletes change files only up to a boundary it knows is    *)
-(*     durable: one it read, or one it created.                            *)
-(*   - A cleaner deletes old boundary files, keeping the newest two.       *)
-(*   - A writer, after its link, reads the boundary: if its new file is at *)
+(* The boundary says "change files up to B may be deleted". Each boundary  *)
+(* is an empty file named by its value, such as boundary.6; the boundary   *)
+(* is the highest such name (0 if none), so one listing shows it.          *)
+(*   - A cleaner lists the folder and wants the boundary at newest - Keep. *)
+(*     If that is higher, it creates the boundary file of that value.       *)
+(*   - It then deletes change files up to a boundary it knows is durable:  *)
+(*     one it listed, or one it created; lowest first.                     *)
+(*   - It deletes old boundary files, lowest first, keeping the highest    *)
+(*     two it knows of.                                                     *)
+(*   - A writer, after its link, lists the boundary: if its new file is at *)
 (*     or below it, the write is a conflict, never a success.              *)
-(*   - Every read starts from a listing of the folder (the highest change  *)
-(*     file), walks forward while the next name exists, and trusts only a  *)
-(*     file above the boundary.                                             *)
+(*   - Every read starts from a listing of the folder, walks forward from  *)
+(*     the highest change file listed while the next name exists, lists    *)
+(*     the boundary again, and trusts only a file above it.                *)
 (*                                                                           *)
-(* Each step is one call to the file system, done in one step by it. A     *)
-(* process that takes no step for a while is paused, for as long as the    *)
-(* checker likes: no clocks.                                                *)
+(* Each step is one call to the file system: a listing, a read, a create   *)
+(* or a delete of one name, done in one step by it. Only Confirm makes no  *)
+(* call: the writer answers success. A process that takes no step for a    *)
+(* while is paused, for as long as the checker likes: no clocks.           *)
 (*****************************************************************************)
 
 EXTENDS Naturals, FiniteSets, TLC
@@ -36,7 +36,6 @@ EXTENDS Naturals, FiniteSets, TLC
 \* Values given in the .cfg file:
 \*   Writers, Cleaners  the processes that swap, and that clean up.
 \*   MaxFile    the highest change file number in the model.
-\*   MaxBound   the highest boundary file number in the model.
 \*   Keep       how many change files behind the newest the boundary stays.
 \*   Break      "none", or one rule left out on purpose:
 \*                "noCheck"     a writer confirms right after its link;
@@ -44,53 +43,50 @@ EXTENDS Naturals, FiniteSets, TLC
 \*                              before it has created it;
 \*                "overwrite"   one boundary file, replaced without a check
 \*                              (Peter's first idea, on a file system);
-\*                "lowestName"  the boundary is read from the lowest-numbered
-\*                              boundary file, not the highest.
-CONSTANTS Writers, Cleaners, MaxFile, MaxBound, Keep, Break
+\*                "lowestName"  the boundary is read from the lowest
+\*                              boundary name, not the highest.
+CONSTANTS Writers, Cleaners, MaxFile, Keep, Break
 
 ASSUME Break \in {"none", "noCheck", "deleteFirst", "overwrite", "lowestName"}
 
 Reader == "reader"
 Readers == Writers \cup {Reader}
 Numbers == 1..MaxFile
-Bounds == 1..MaxBound
 NONE == 0                     \* files[n] = NONE: no file has the name n.
-GONE == MaxFile + 1           \* bfiles[k] = GONE: no boundary file k.
 
 VARIABLES
     files,      \* files[n]: NONE, or which creation of the name n this is
                 \* (1 = the first, the real one; more = a stray).
     created,    \* created[n]: how many times the name n was made.
-    bfiles,     \* bfiles[k]: the value in boundary file k, or GONE.
+    bounds,     \* the values of the boundary files present.
     newestConfirmed,  \* the highest number a writer confirmed (0 if none).
     strayConfirmed,   \* TRUE once a writer confirmed a stray.
     pc, lo, at, seen, made,  \* readers and writers: step, the newest
                 \* confirmed number when the read began, where the read is,
                 \* what it saw there, the creation a writer made.
-    cpc, ck, cv, cwant, cknown  \* cleaners: step, highest boundary file
-                \* read and its value, the boundary wanted, a boundary known
-                \* to be durable.
+    cpc, cwant, cknown, ctrim, clast  \* cleaners: step, the boundary
+                \* wanted, a boundary known to be durable, the boundary
+                \* files below ctrim may go, the last name it deleted.
 
-vars == <<files, created, bfiles, newestConfirmed, strayConfirmed, pc, lo, at, seen, made,
-          cpc, ck, cv, cwant, cknown>>
+vars == <<files, created, bounds, newestConfirmed, strayConfirmed,
+          pc, lo, at, seen, made, cpc, cwant, cknown, ctrim, clast>>
 
 Max(S) == CHOOSE x \in S : \A y \in S : y <= x
 Min(S) == CHOOSE x \in S : \A y \in S : x <= y
 Present == {n \in Numbers : files[n] # NONE}
 Newest == IF Present = {} THEN 0 ELSE Max(Present)
-BPresent == {k \in Bounds : bfiles[k] # GONE}
-\* The boundary file a reader uses: the highest-numbered one.
-BFile == IF BPresent = {} THEN 0
-         ELSE IF Break = "lowestName" THEN Min(BPresent) ELSE Max(BPresent)
-Boundary == IF BFile = 0 THEN 0 ELSE bfiles[BFile]
+Boundary == IF bounds = {} THEN 0
+            ELSE IF Break = "lowestName" THEN Min(bounds) ELSE Max(bounds)
+\* The second highest of a set of boundaries: the ones below it may go.
+SecondHighest(S) == IF Cardinality(S) < 2 THEN 0 ELSE Max(S \ {Max(S)})
+Wanted == IF Newest > Keep THEN Newest - Keep ELSE 0
 EverMade == {n \in Numbers : created[n] > 0}
 TopMade == IF EverMade = {} THEN 0 ELSE Max(EverMade)
-Seen(n) == IF n = 0 THEN 0 ELSE files[n]
 
 Init ==
     /\ files = [n \in Numbers |-> NONE]
     /\ created = [n \in Numbers |-> 0]
-    /\ bfiles = [k \in Bounds |-> GONE]
+    /\ bounds = {}
     /\ newestConfirmed = 0
     /\ strayConfirmed = FALSE
     /\ pc = [p \in Readers |-> "idle"]
@@ -99,17 +95,17 @@ Init ==
     /\ seen = [p \in Readers |-> 0]
     /\ made = [p \in Readers |-> 0]
     /\ cpc = [c \in Cleaners |-> "idle"]
-    /\ ck = [c \in Cleaners |-> 0]
-    /\ cv = [c \in Cleaners |-> 0]
     /\ cwant = [c \in Cleaners |-> 0]
     /\ cknown = [c \in Cleaners |-> 0]
+    /\ ctrim = [c \in Cleaners |-> 0]
+    /\ clast = [c \in Cleaners |-> 0]
 
 -----------------------------------------------------------------------------
 (* Reading, the same for the reader and for a writer before it swaps.     *)
 (* lo is the newest confirmed write when the reader began: a fresh read   *)
 (* must not answer anything older.                                         *)
 
-CleanersSame == UNCHANGED <<bfiles, cpc, ck, cv, cwant, cknown>>
+CleanersSame == UNCHANGED <<bounds, cpc, cwant, cknown, ctrim, clast>>
 confirmed == <<newestConfirmed, strayConfirmed>>
 
 \* A reader or writer that goes idle forgets what it read: Start reads it all
@@ -121,14 +117,17 @@ Forget(p) ==
     /\ seen' = [seen EXCEPT ![p] = 0]
     /\ made' = [made EXCEPT ![p] = 0]
 
+\* List the folder. The walk then reads from the highest change file
+\* listed: at is the one before it, and nothing is seen yet.
 Start(p) ==
     /\ pc[p] = "idle"
     /\ pc' = [pc EXCEPT ![p] = "walk"]
     /\ lo' = IF p = Reader THEN [lo EXCEPT ![p] = newestConfirmed] ELSE lo
-    /\ at' = [at EXCEPT ![p] = Newest]               \* from a listing
-    /\ seen' = [seen EXCEPT ![p] = Seen(Newest)]
+    /\ at' = [at EXCEPT ![p] = IF Newest > 0 THEN Newest - 1 ELSE 0]
+    /\ seen' = [seen EXCEPT ![p] = NONE]
     /\ UNCHANGED <<files, created, confirmed, made>> /\ CleanersSame
 
+\* Read the next name: go on if it is there, else stop.
 Walk(p) ==
     /\ pc[p] = "walk"
     /\ IF at[p] < MaxFile /\ files[at[p] + 1] # NONE
@@ -139,7 +138,8 @@ Walk(p) ==
             /\ UNCHANGED <<at, seen>>
     /\ UNCHANGED <<files, created, confirmed, lo, made>> /\ CleanersSame
 
-\* Trust the file reached if it is above the boundary; otherwise start again.
+\* List the boundary. Trust the file reached if it is above the boundary;
+\* otherwise start again.
 Trust(p) ==
     /\ pc[p] = "check"
     /\ IF \/ at[p] = 0 /\ Boundary = 0
@@ -172,7 +172,7 @@ Link(w) ==
             /\ UNCHANGED <<files, created>>
     /\ UNCHANGED confirmed /\ CleanersSame
 
-\* After the link: at or below the boundary is a conflict.
+\* After the link, list the boundary: at or below it is a conflict.
 Check(w) ==
     /\ pc[w] = "linked"
     /\ IF at[w] + 1 > Boundary
@@ -181,6 +181,7 @@ Check(w) ==
        ELSE Forget(w)
     /\ UNCHANGED <<files, created, confirmed>> /\ CleanersSame
 
+\* The writer answers success: no call to the file system.
 Confirm(w) ==
     /\ pc[w] = "confirm"
     /\ newestConfirmed' = Max({newestConfirmed, at[w] + 1})
@@ -196,73 +197,69 @@ ReadersSame == UNCHANGED <<pc, lo, at, seen, made, confirmed>>
 \* A cleaner that goes idle forgets what it read, as readers do.
 CleanerForgets(c) ==
     /\ cpc' = [cpc EXCEPT ![c] = "idle"]
-    /\ ck' = [ck EXCEPT ![c] = 0]
-    /\ cv' = [cv EXCEPT ![c] = 0]
     /\ cwant' = [cwant EXCEPT ![c] = 0]
     /\ cknown' = [cknown EXCEPT ![c] = 0]
+    /\ ctrim' = [ctrim EXCEPT ![c] = 0]
+    /\ clast' = [clast EXCEPT ![c] = 0]
 
-\* After Advance only the known boundary is used: forget the rest.
-Done(c) ==
-    /\ ck' = [ck EXCEPT ![c] = 0]
-    /\ cv' = [cv EXCEPT ![c] = 0]
-    /\ cwant' = [cwant EXCEPT ![c] = 0]
-
-\* List the folder: the newest change file and the highest boundary file.
+\* List the folder: the newest change file and the boundary files. The
+\* boundary files it may trim are those below the second highest, its own
+\* counted if it will make one.
 Look(c) ==
     /\ cpc[c] = "idle"
-    /\ ck' = [ck EXCEPT ![c] = BFile]
-    /\ cv' = [cv EXCEPT ![c] = Boundary]
-    /\ cwant' = [cwant EXCEPT ![c] = IF Newest > Keep THEN Newest - Keep ELSE 0]
-    /\ cpc' = [cpc EXCEPT ![c] = IF Break = "deleteFirst" THEN "delete" ELSE "advance"]
-    /\ cknown' = [cknown EXCEPT ![c] = IF Break = "deleteFirst"
-                                       THEN Max({Boundary, IF Newest > Keep THEN Newest - Keep ELSE 0})
-                                       ELSE Boundary]
-    /\ UNCHANGED <<files, created, bfiles>> /\ ReadersSame
+    /\ IF Break = "deleteFirst"
+       THEN /\ cpc' = [cpc EXCEPT ![c] = "delete"]
+            /\ UNCHANGED cwant
+            /\ cknown' = [cknown EXCEPT ![c] = Max({Boundary, Wanted})]
+       ELSE IF Wanted > Boundary
+       THEN /\ cpc' = [cpc EXCEPT ![c] = "advance"]
+            /\ cwant' = [cwant EXCEPT ![c] = Wanted]
+            /\ UNCHANGED cknown
+       ELSE /\ cpc' = [cpc EXCEPT ![c] = "delete"]
+            /\ UNCHANGED cwant
+            /\ cknown' = [cknown EXCEPT ![c] = Boundary]
+    /\ ctrim' = [ctrim EXCEPT ![c] =
+                   SecondHighest(IF Wanted > Boundary THEN bounds \cup {Wanted}
+                                 ELSE bounds)]
+    /\ UNCHANGED <<files, created, bounds, clast>> /\ ReadersSame
 
-\* Raise the boundary if wanted: create the next boundary file, only if the
-\* name is free. With "overwrite", one file replaced without a check.
+\* Create the boundary file of the wanted value. If the name is taken, a
+\* file of that value is there already: the same boundary. With
+\* "overwrite", one file replaced without a check.
 Advance(c) ==
     /\ cpc[c] = "advance"
-    /\ IF cwant[c] <= cv[c]
-       THEN /\ cpc' = [cpc EXCEPT ![c] = "delete"]
-            /\ Done(c)
-            /\ UNCHANGED <<bfiles, cknown>>
-       ELSE IF Break = "overwrite"
-       THEN /\ bfiles' = [bfiles EXCEPT ![1] = cwant[c]]
-            /\ cknown' = [cknown EXCEPT ![c] = cwant[c]]
-            /\ cpc' = [cpc EXCEPT ![c] = "delete"]
-            /\ Done(c)
-       ELSE IF ck[c] < MaxBound /\ bfiles[ck[c] + 1] = GONE
-       THEN /\ bfiles' = [bfiles EXCEPT ![ck[c] + 1] = cwant[c]]
-            /\ cknown' = [cknown EXCEPT ![c] = cwant[c]]
-            /\ cpc' = [cpc EXCEPT ![c] = "delete"]
-            /\ Done(c)
-       ELSE /\ CleanerForgets(c)                    \* taken: look again
-            /\ UNCHANGED bfiles
-    /\ UNCHANGED <<files, created>> /\ ReadersSame
+    /\ bounds' = IF Break = "overwrite" THEN {cwant[c]} ELSE bounds \cup {cwant[c]}
+    /\ cknown' = [cknown EXCEPT ![c] = cwant[c]]
+    /\ cwant' = [cwant EXCEPT ![c] = 0]
+    /\ cpc' = [cpc EXCEPT ![c] = "delete"]
+    /\ UNCHANGED <<files, created, ctrim, clast>> /\ ReadersSame
 
-\* Delete change files up to the boundary it knows is durable, lowest
-\* first, or finish. It may stop or pause after any one of them.
+\* Delete one change file up to the boundary it knows is durable, above the
+\* last one it deleted, or finish. The code deletes only names it listed,
+\* which this allows too.
 Delete(c) ==
     /\ cpc[c] = "delete"
-    /\ \/ /\ Present # {}
-          /\ Min(Present) <= cknown[c]
-          /\ files' = [files EXCEPT ![Min(Present)] = NONE]
-          /\ UNCHANGED cpc
+    /\ \/ \E n \in Present :
+            /\ clast[c] < n /\ n <= cknown[c]
+            /\ files' = [files EXCEPT ![n] = NONE]
+            /\ clast' = [clast EXCEPT ![c] = n]
+            /\ UNCHANGED cpc
        \/ /\ cpc' = [cpc EXCEPT ![c] = "trim"]
+          /\ clast' = [clast EXCEPT ![c] = 0]
           /\ UNCHANGED files
-    /\ UNCHANGED <<created, bfiles, ck, cv, cwant, cknown>> /\ ReadersSame
+    /\ UNCHANGED <<created, bounds, cwant, cknown, ctrim>> /\ ReadersSame
 
-\* Delete old boundary files, lowest first, keeping the newest two, or
+\* Delete one boundary file below ctrim, above the last one it deleted, or
 \* finish.
 Trim(c) ==
     /\ cpc[c] = "trim"
-    /\ \/ /\ BPresent # {}
-          /\ \E j \in BPresent : j >= Min(BPresent) + 2
-          /\ bfiles' = [bfiles EXCEPT ![Min(BPresent)] = GONE]
-          /\ UNCHANGED <<cpc, ck, cv, cwant, cknown>>
+    /\ \/ \E v \in bounds :
+            /\ clast[c] < v /\ v < ctrim[c]
+            /\ bounds' = bounds \ {v}
+            /\ clast' = [clast EXCEPT ![c] = v]
+            /\ UNCHANGED <<cpc, cwant, cknown, ctrim>>
        \/ /\ CleanerForgets(c)
-          /\ UNCHANGED bfiles
+          /\ UNCHANGED bounds
     /\ UNCHANGED <<files, created>> /\ ReadersSame
 
 -----------------------------------------------------------------------------
