@@ -22,7 +22,38 @@ type dir struct {
 	path string
 }
 
-func (d dir) List(context.Context) ([]string, error) {
+// Every call gives up once ctx ends, even while the file system has not
+// answered, as an NFS server that stopped makes a call wait for good. The
+// call itself goes on in the background; if it then makes a file, the
+// chain sees it as a process that paused, which the model allows.
+func await[T any](ctx context.Context, call func() (T, error)) (T, error) {
+	var none T
+	if err := ctx.Err(); err != nil {
+		return none, err
+	}
+	type answer struct {
+		value T
+		err   error
+	}
+	answered := make(chan answer, 1)
+	// uncaught: it only makes one file system call.
+	go func() {
+		value, err := call()
+		answered <- answer{value, err}
+	}()
+	select {
+	case a := <-answered:
+		return a.value, a.err
+	case <-ctx.Done():
+		return none, ctx.Err()
+	}
+}
+
+func (d dir) List(ctx context.Context) ([]string, error) {
+	return await(ctx, d.list)
+}
+
+func (d dir) list() ([]string, error) {
 	entries, err := os.ReadDir(d.path)
 	if err != nil {
 		return nil, err
@@ -36,7 +67,11 @@ func (d dir) List(context.Context) ([]string, error) {
 
 // Read opens the name inside the folder only: a name the chain gives never
 // leaves it, and the root makes sure of that.
-func (d dir) Read(_ context.Context, name string) ([]byte, error) {
+func (d dir) Read(ctx context.Context, name string) ([]byte, error) {
+	return await(ctx, func() ([]byte, error) { return d.read(name) })
+}
+
+func (d dir) read(name string) ([]byte, error) {
 	file, err := os.OpenInRoot(d.path, name)
 	if err != nil {
 		return nil, err
@@ -45,7 +80,11 @@ func (d dir) Read(_ context.Context, name string) ([]byte, error) {
 	return body, errors.Join(err, file.Close())
 }
 
-func (d dir) Create(_ context.Context, name string, body []byte) (bool, error) {
+func (d dir) Create(ctx context.Context, name string, body []byte) (bool, error) {
+	return await(ctx, func() (bool, error) { return d.create(name, body) })
+}
+
+func (d dir) create(name string, body []byte) (bool, error) {
 	temp, err := d.writeTemp(body)
 	defer func() { _ = os.Remove(temp) }()
 	if err != nil {
@@ -75,7 +114,12 @@ func (d dir) writeTemp(body []byte) (string, error) {
 	return temp.Name(), errors.Join(err, temp.Close())
 }
 
-func (d dir) Remove(_ context.Context, name string) error {
+func (d dir) Remove(ctx context.Context, name string) error {
+	_, err := await(ctx, func() (struct{}, error) { return struct{}{}, d.remove(name) })
+	return err
+}
+
+func (d dir) remove(name string) error {
 	err := os.Remove(filepath.Join(d.path, name))
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err

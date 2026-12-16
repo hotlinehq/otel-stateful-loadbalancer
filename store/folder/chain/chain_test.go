@@ -68,9 +68,9 @@ var _ = Describe("A chain of numbered files", func() {
 			Expect(sut.Names()).To(ContainElement("ring.2"))
 		})
 
-		It("never answers a file at or below the boundary", func() {
+		It("never answers a file at or below the boundary: with none above it, the files were removed by hand, and it says so rather than read again and again", func() {
 			sut.Remove("ring.3", "ring.4")
-			Expect(sut.TryReadFor(10)).To(MatchError(context.Canceled))
+			Expect(sut.TryRead()).To(MatchError(chain.ErrNothingAboveBoundary))
 		})
 
 		It("answers a file above the boundary", func() {
@@ -232,15 +232,6 @@ func (s *chainSUT) Read() entry {
 	return e
 }
 
-// TryReadFor gives up after this many calls to the folder.
-func (s *chainSUT) TryReadFor(calls int) error {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	s.folder.callsLeft, s.folder.cancel = calls, cancel
-	_, _, err := s.chain.Read(ctx)
-	return err
-}
-
 func (s *chainSUT) TryAppend(after uint64, body string) error {
 	_, err := s.chain.Append(context.Background(), after, []byte(body))
 	return err
@@ -276,17 +267,9 @@ type memoryFolder struct {
 	files     map[string][]byte
 	afterList func()
 	fail      string
-	callsLeft int
-	cancel    context.CancelFunc
 }
 
 func (f *memoryFolder) call(kind, name string) error {
-	if f.cancel != nil {
-		f.callsLeft--
-		if f.callsLeft <= 0 {
-			f.cancel()
-		}
-	}
 	if f.fail == kind || f.fail == kind+" "+name {
 		return errFolder
 	}

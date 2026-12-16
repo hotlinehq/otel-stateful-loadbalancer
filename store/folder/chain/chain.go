@@ -25,8 +25,15 @@ import (
 // was never written. The caller reads again and decides again.
 var ErrConflict = errors.New("the chain changed since it was read")
 
+// ErrNothingAboveBoundary refuses a read of a chain with a boundary and no
+// file above it. Cleanup always keeps the newest files above the boundary,
+// so files were removed by hand: no read could ever be trusted, and reading
+// again would only spin.
+var ErrNothingAboveBoundary = errors.New("the chain has no file above its boundary: its files were removed by hand")
+
 // Folder is what a chain needs from the folder its files live in. Each
-// method is one call to the file system, done in one step by it.
+// method is one call to the file system, done in one step by it. Every
+// call fails once ctx has ended, so a read that starts again ends too.
 type Folder interface {
 	// List returns the names of the files in the folder.
 	List(ctx context.Context) ([]string, error)
@@ -117,7 +124,7 @@ func (c *Chain) boundaryName(v uint64) string {
 // and no body when the chain has no file yet. It lists the folder, reads on
 // from the highest file listed while the next name exists, then lists again
 // for the boundary, and trusts the file only if it is above it. Otherwise
-// it starts again, until ctx ends.
+// it starts again, until a call fails as ctx ends.
 func (c *Chain) Read(ctx context.Context) (uint64, []byte, error) {
 	for {
 		l, err := c.list(ctx)
@@ -144,8 +151,8 @@ func (c *Chain) Read(ctx context.Context) (uint64, []byte, error) {
 		if at == 0 && l.boundary() == 0 || seen && at > l.boundary() {
 			return at, body, nil
 		}
-		if err := ctx.Err(); err != nil {
-			return 0, nil, err
+		if l.boundary() > 0 && l.newest <= l.boundary() {
+			return 0, nil, ErrNothingAboveBoundary
 		}
 	}
 }

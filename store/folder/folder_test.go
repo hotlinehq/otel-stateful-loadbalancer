@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -84,6 +85,16 @@ var _ = Describe("The folder store", func() {
 			Expect(sut.Read().Next).To(Equal(ring.Version(4)))
 		})
 
+		It("writes nothing once it is told to stop", func() {
+			Expect(sut.TrySwapUntilCancelled()).To(MatchError(context.Canceled))
+			Expect(sut.Read().Next).To(BeZero())
+		})
+
+		It("gives up a call the folder does not answer, as on an NFS server that stopped, once it is told to stop", func() {
+			sut.HangTheNextRingFile()
+			Expect(sut.TryReadFor(100 * time.Millisecond)).To(MatchError(context.DeadlineExceeded))
+		})
+
 		It("gives the error of a folder that is gone", func() {
 			process := sut.Process()
 			sut.RemoveTheFolder()
@@ -127,7 +138,7 @@ var _ = Describe("The folder store", func() {
 			watch := sut.Watch()
 			Eventually(watch).Should(Receive(HaveField("Current", ring.Version(1))))
 			restore := sut.HideTheFolder()
-			sut.WaitAWatchRead()
+			sut.NothingArrivesForAFewReads(watch)
 			restore()
 			sut.WriteStateByHand(`{"current":2,"receivers":["r-1"],"next":0,"next_receivers":null,"shards":64}`)
 			Eventually(watch).Should(Receive(HaveField("Current", ring.Version(2))))
@@ -137,7 +148,7 @@ var _ = Describe("The folder store", func() {
 			watch := sut.Watch()
 			Eventually(watch).Should(Receive(HaveField("Current", ring.Version(1))))
 			sut.WriteStateByHand(`current: 2`)
-			sut.WaitAWatchRead()
+			sut.NothingArrivesForAFewReads(watch)
 			sut.WriteStateByHand(`{"current":2,"receivers":["r-1"],"next":0,"next_receivers":null,"shards":64}`)
 			Eventually(watch).Should(Receive(HaveField("Current", ring.Version(2))))
 		})
@@ -192,6 +203,13 @@ var _ = Describe("The folder store", func() {
 			Consistently(waiting, 100*time.Millisecond).ShouldNot(BeClosed())
 			restore()
 			Eventually(waiting).Should(BeClosed())
+		})
+
+		It("never takes the role from a holder that keeps renewing, however long another process waits", func() {
+			holder := sut.BecomeProposer(sut.Process())
+			waiter := sut.StartBecomingProposer(sut.Process())
+			Consistently(waiter, 3*testLease().Duration).ShouldNot(BeClosed())
+			Expect(holder.Err()).NotTo(HaveOccurred())
 		})
 
 		It("stops trying when it is told to", func() {
@@ -321,6 +339,40 @@ func (s *folderSUT) StartAtRing(version ring.Version, receivers ...string) {
 		Expect(err).WithOffset(1).NotTo(HaveOccurred())
 		Expect(s.writer.Swap(context.Background(), proposed, committed)).WithOffset(1).To(Succeed())
 	}
+}
+
+// TrySwapUntilCancelled proposes from the ring in the folder with a
+// context that has already ended.
+func (s *folderSUT) TrySwapUntilCancelled() error {
+	from := s.Read()
+	to, err := store.Propose(from, []string{"r-9"}, 64)
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return s.Process().Swap(ctx, from, to)
+}
+
+// HangTheNextRingFile puts a named pipe at the next ring name: opening it
+// to read waits until someone opens it to write, as a call to a server
+// that stopped answering waits. The cleanup opens it, so the call ends.
+func (s *folderSUT) HangTheNextRingFile() {
+	name := "ring." + strconv.FormatUint(s.newest("ring")+1, 10)
+	Expect(syscall.Mkfifo(s.Path(name), 0o600)).WithOffset(1).To(Succeed())
+	DeferCleanup(func() {
+		root, err := os.OpenRoot(s.path)
+		Expect(err).NotTo(HaveOccurred())
+		writer, err := root.OpenFile(name, os.O_WRONLY, 0)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(errors.Join(writer.Close(), root.Close())).To(Succeed())
+	})
+}
+
+// TryReadFor reads the ring, giving up after timeout.
+func (s *folderSUT) TryReadFor(timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	_, err := s.Process().Read(ctx)
+	return err
 }
 
 func (s *folderSUT) TryRead() error {
@@ -475,9 +527,10 @@ func (s *folderSUT) HideTheFolder() (restore func()) {
 	return func() { Expect(os.Rename(hidden, s.path)).To(Succeed()) }
 }
 
-// WaitAWatchRead lets a few of the watch's reads go by.
-func (s *folderSUT) WaitAWatchRead() {
-	Consistently(func() bool { return true }, 5*testReadEvery, testReadEvery).Should(BeTrue())
+// NothingArrivesForAFewReads checks the watch sends nothing while a few
+// of its reads go by.
+func (s *folderSUT) NothingArrivesForAFewReads(watch <-chan store.State) {
+	Consistently(watch, 5*testReadEvery, testReadEvery).WithOffset(1).ShouldNot(Receive())
 }
 
 // ErrorsOfEveryCallIn reads, writes and watches in process, and gives what
