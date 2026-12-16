@@ -61,10 +61,12 @@ Three earlier drafts failed and were changed:
 
 Any number of cleaners and writers may pause for any time: no clocks. Model size: 2 writers, 2 cleaners, 1 reader, `Keep = 1`, up to 3 boundary files.
 
+Three choices keep the model small without hiding a mistake. A process that goes idle forgets what it read, since its next read starts over. A cleaner deletes files lowest first, as the code will, and may stop after any one. The model keeps only the newest confirmed number and whether a stray was ever confirmed, not every confirmed write. Each broken config still fails.
+
 | Check | Config | Result |
 |---|---|---|
 | The rule, files 1 to 5 | `boundary-safety.cfg` | To run on GitHub's runner by hand |
-| The rule, files 1 to 4 | `boundary-safety-small.cfg` | To run on GitHub's runner by hand |
+| The rule, files 1 to 4 | `boundary-safety-small.cfg` | Passes: 21,334,474 distinct states, 7 minutes on 4 cores |
 | No check after the link | `boundary-break-noCheck.cfg` | A stray is confirmed |
 | Delete before the boundary is raised | `boundary-break-deleteFirst.cfg` | A stray is confirmed |
 | One boundary file, replaced without a check | `boundary-break-overwrite.cfg` | The boundary goes down |
