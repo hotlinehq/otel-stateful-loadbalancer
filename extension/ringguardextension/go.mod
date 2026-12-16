@@ -16,7 +16,7 @@ require (
 	go.opentelemetry.io/collector/extension/extensionmiddleware v0.166.0
 	go.opentelemetry.io/collector/extension/extensiontest v0.166.0
 	go.opentelemetry.io/collector/pdata v1.72.0
-	google.golang.org/grpc v1.85.0
+	google.golang.org/grpc v1.86.0
 )
 
 require (
