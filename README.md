@@ -74,8 +74,18 @@ exporters:
       compression: gzip                    # the default; any kind the Collector offers
     receivers:                             # exactly one kind, see below
       kubernetes: {service: latency-receiver, port: 4318}
-    store:                                 # exactly one kind, see below
-      kubernetes: {}
+    store:                                 # exactly one kind, see below; the others stay commented out
+      kubernetes:                          # many senders: a ConfigMap and a Lease
+        namespace: telemetry               # optional; default: the sender's own
+      # in_memory: {}                      # one sender only: the ring on disk
+      # s3:                                # many senders: a JSON file in a bucket
+      #   bucket: ring-store               # required
+      #   file_path: rings/team-a/latency.json  # required; one per deployment
+      #   region: eu-central-1             # required; auto for Cloudflare R2
+      #   endpoint: https://minio.storage:9000  # optional; empty is AWS
+      #   force_path_style: true           # optional; MinIO needs it
+      #   access_key_id: ${env:S3_ACCESS_KEY_ID}  # optional; both or neither: neither is the pod's AWS role
+      #   secret_access_key: ${file:/var/run/secrets/s3/secret}  # optional; ${env:...} works too
     routing_key:
       default: [service.instance.id, domain, route]
       traces: [trace_id]                   # optional: a signal's own key
@@ -205,44 +215,19 @@ With `dns`, `dns_srv` and `file`, a receiver that leaves the list while it still
 
 ### Store
 
-`store` says where the ring is kept. Set exactly one kind.
+`store` says where the ring is kept. Set exactly one kind; [the complete config](#a-complete-config) shows each with all its settings.
 
 **`in_memory`**: one sender only. It keeps the ring on disk, in the queue's storage, so a restart knows the ring its queue was routed with.
 
-```yaml
-store:
-  in_memory: {}
-```
+**`kubernetes`**: any number of senders share the ring in a ConfigMap, and one of them at a time changes it, under a Lease. Both are named after the exporter: `stateful-loadbalancing` for `stateful_loadbalancing`, `stateful-loadbalancing-latency` for `stateful_loadbalancing/latency`. `namespace` is where they are; the sender's own by default. Outside a cluster, the sender reads the kubeconfig file `KUBECONFIG` names.
 
-**`kubernetes`**: any number of senders share the ring in a ConfigMap, and one of them at a time changes it, under a Lease. Both are named after the exporter: `stateful-loadbalancing` for `stateful_loadbalancing`, `stateful-loadbalancing-latency` for `stateful_loadbalancing/latency`.
-
-```yaml
-store:
-  kubernetes:
-    namespace: telemetry                   # default: the sender's own
-```
-
-Outside a cluster, the sender reads the kubeconfig file `KUBECONFIG` names.
-
-**`s3`**: any number of senders share the ring in one JSON file in a bucket of any service that speaks S3's API: AWS S3, MinIO, Cloudflare R2, OVHcloud and others. Each write is conditional: it goes through only if the file is still the copy the writer read (`If-Match` on its ETag, a tag the service gives each stored copy), so two proposers cannot both win. Before its first write, the store checks that the service refuses a write whose condition fails, and writes nothing to one that does not. The proposer role is a lease file next to it: `rings/team-a/latency.proposer.json` for the example below, and a check file, `latency.check.json`, so `file_path` must not end in `.proposer.json` or `.check.json`. Senders read the ring every second, so a ring change may take a second longer to reach them. Calls are signed by the exporter itself, with no AWS SDK.
-
-```yaml
-store:
-  s3:
-    bucket: ring-store                                    # required
-    file_path: rings/team-a/latency.json                  # required; one per deployment, ends in .json
-    region: eu-central-1                                  # required; auto for Cloudflare R2
-    endpoint: https://minio.storage:9000                  # optional; empty is AWS
-    force_path_style: true                                # optional; MinIO needs it
-    access_key_id: ${env:S3_ACCESS_KEY_ID}                # optional, with the secret
-    secret_access_key: ${file:/var/run/secrets/s3/secret} # optional; ${env:...} works too
-```
+**`s3`**: any number of senders share the ring in one JSON file in a bucket of any service that speaks S3's API: AWS S3, MinIO, Cloudflare R2, OVHcloud and others. Each write is conditional: it goes through only if the file is still the copy the writer read (`If-Match` on its ETag, a tag the service gives each stored copy), so two proposers cannot both win. Before its first write, the store checks that the service refuses a write whose condition fails, and writes nothing to one that does not. The proposer role is a lease file next to it: `rings/team-a/latency.proposer.json` for the example, and a check file, `latency.check.json`, so `file_path` must not end in `.proposer.json` or `.check.json`. Senders read the ring every second, so a ring change may take a second longer to reach them. Calls are signed by the exporter itself, with no AWS SDK.
 
 Without `access_key_id` and `secret_access_key`, the store uses the pod's AWS role: its Kubernetes service account role (`AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_ROLE_ARN`) or EKS Pod Identity (`AWS_CONTAINER_CREDENTIALS_FULL_URI`), with keys that end by themselves and are renewed before they do. A secret read with `${file:...}` is read once, at start. The key needs `s3:GetObject` and `s3:PutObject` on the three files, or their folder.
 
 The bucket must never lose a write it confirmed, or the ring could go back to an older version that senders already left. AWS S3 Standard keeps copies in several zones before it answers. Elsewhere, run the service so it does the same: not MinIO on one disk. Never restore an old copy of the file, never fail over to a bucket copied to another region, and keep lifecycle rules off the three files. `file_path` is required, so deployments that share a bucket each keep their own ring: give each its own.
 
-Treat the right to write those files as the right to route data, as with the ConfigMap below: give only the ring's own key that right. On AWS, a bucket policy can also refuse every write to them without a condition, so no other tool overwrites the ring by mistake. It is extra safety, and the store does not need it:
+Treat the right to write those files as the right to route data, as with the ConfigMap: give only the ring's own key that right. On AWS, a bucket policy can also refuse every write to them without a condition, so no other tool overwrites the ring by mistake. It is extra safety, and the store does not need it:
 
 ```json
 {
