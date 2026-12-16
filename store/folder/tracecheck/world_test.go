@@ -1,6 +1,7 @@
 package tracecheck_test
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,10 +20,8 @@ import (
 // Keep of 1. Each runs its own goroutine; every call it makes to the folder
 // waits until the scheduler lets it through, one at a time, so a seed picks
 // the whole order and a run repeats exactly.
-var (
-	writerNames  = []string{"w1", "w2"}
-	cleanerNames = []string{"c1", "c2"}
-)
+func writerNames() []string  { return []string{"w1", "w2"} }
+func cleanerNames() []string { return []string{"c1", "c2"} }
 
 const (
 	readerName = "reader"
@@ -103,16 +102,16 @@ func newWorld(seed uint64, broken bool) *world {
 }
 
 func processNames() []string {
-	return append(append([]string{readerName}, writerNames...), cleanerNames...)
+	return append(append([]string{readerName}, writerNames()...), cleanerNames()...)
 }
 
 // run starts every process and lets their calls through one at a time,
 // picked by the seed. It says whether every process finished in time.
 func (w *world) run() bool {
-	for _, who := range writerNames {
+	for _, who := range writerNames() {
 		go w.writer(who)
 	}
-	for _, who := range cleanerNames {
+	for _, who := range cleanerNames() {
 		go w.cleaner(who)
 	}
 	go w.reader()
@@ -176,7 +175,7 @@ func (w *world) lineOf(l line) line {
 		}
 	}
 	slices.Sort(l.Bounds)
-	slices.SortFunc(l.Files, func(a, b [2]uint64) int { return int(a[0]) - int(b[0]) })
+	slices.SortFunc(l.Files, func(a, b [2]uint64) int { return cmp.Compare(a[0], b[0]) })
 	return l
 }
 
@@ -269,7 +268,10 @@ func (w *world) reader() {
 func (w *world) ndjson() []byte {
 	var out []byte
 	for _, l := range w.trace {
-		b, _ := json.Marshal(l)
+		b, err := json.Marshal(l)
+		if err != nil {
+			panic(err) // a line is plain numbers and text: it always encodes
+		}
 		out = append(append(out, b...), '\n')
 	}
 	return out

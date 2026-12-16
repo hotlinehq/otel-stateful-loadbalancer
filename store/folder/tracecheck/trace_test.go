@@ -98,10 +98,10 @@ func (s *traceSUT) RunAll() {
 	for seed := uint64(1); seed <= s.seeds; seed++ {
 		w := newWorld(seed, false)
 		if !w.run() {
-			s.unfinished = append(s.unfinished, fmt.Sprint(seed))
+			s.unfinished = append(s.unfinished, strconv.FormatUint(seed, 10))
 		}
 		if w.strayConfirmed {
-			s.strays = append(s.strays, fmt.Sprint(seed))
+			s.strays = append(s.strays, strconv.FormatUint(seed, 10))
 		}
 		s.write(seed, w)
 	}
