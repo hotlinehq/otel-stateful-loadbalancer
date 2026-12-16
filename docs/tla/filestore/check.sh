@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # check.sh runs the model checker on one config of FileChain.tla and says
 # whether it gave the answer that config must give:
-#   - break-*.cfg leaves one rule out on purpose: the checker must find a
+#   - break-*.cfg and boundary-break-*.cfg leave one rule out on purpose: the checker must find a
 #     broken rule (an invariant violated);
 #   - every other config is the real rule: the checker must end with no
 #     error.
@@ -16,6 +16,11 @@ config=${1:?usage: check.sh <config>.cfg}
 cd "$(dirname "$0")"
 test -f "$config" || { echo "$config: no such config"; exit 1; }
 
+# boundary-*.cfg configs are for BoundaryChain.tla, the others for
+# FileChain.tla.
+spec=FileChain.tla
+case $config in boundary-*) spec=BoundaryChain.tla ;; esac
+
 # The model has no end state, so -deadlock turns that report off.
 flags=(-deadlock)
 if [ -n "${TLA_STATES_DIR:-}" ]; then
@@ -25,7 +30,7 @@ fi
 echo "$config: checking"
 java -XX:+UseParallelGC -XX:MaxRAMPercentage=75 -cp ../tla2tools.jar \
   tlc2.TLC "${flags[@]}" -noGenerateSpecTE -workers auto \
-  -config "$config" FileChain.tla 2>&1 | tee "$config.log"
+  -config "$config" "$spec" 2>&1 | tee "$config.log"
 status=${PIPESTATUS[0]}
 
 if grep -q 'No space left on device' "$config.log"; then
@@ -36,8 +41,8 @@ if grep -q 'OutOfMemoryError' "$config.log"; then
 fi
 
 case $config in
-  break-*.cfg)
-    grep -q 'Invariant .* is violated' "$config.log" ||
+  break-*.cfg | boundary-break-*.cfg)
+    grep -Eq 'Invariant .* is violated|Action property .* is violated|Temporal properties were violated' "$config.log" ||
       { echo "$config: did not find a broken rule"; exit 1; }
     echo "$config: finds a broken rule, as it must" ;;
   *)
