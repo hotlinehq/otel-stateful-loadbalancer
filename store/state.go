@@ -8,6 +8,7 @@
 package store
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -34,6 +35,8 @@ var (
 	// ErrNotAllFenced refuses a commit while a receiver of the ring in use
 	// has neither answered a fence call at the next version nor gone.
 	ErrNotAllFenced = errors.New("not every receiver of the ring in use has fenced")
+	// ErrNotAState refuses stored text that does not name a ring.
+	ErrNotAState = errors.New("the stored text is not a state")
 	// ErrNotAStep refuses a write that is neither a proposal nor a commit.
 	ErrNotAStep = errors.New("the new state is neither a proposal nor a commit of the old one")
 )
@@ -59,6 +62,34 @@ type State struct {
 	// NextShards is the shard count of ring Next; 0 when no change is
 	// pending.
 	NextShards int `json:"next_shards"`
+}
+
+// ParseState reads a state a store kept as JSON. It refuses text that
+// is not a JSON object with current and receivers, an empty object too:
+// reading a broken record as no ring yet could give a key two owners.
+// A field left out otherwise reads as zero: no change pending, or no
+// shard counts from an older build.
+func ParseState(text []byte) (State, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(text, &fields); err != nil {
+		return State{}, fmt.Errorf("%w: %w", ErrNotAState, err)
+	}
+	for _, name := range []string{"current", "receivers"} {
+		if _, ok := fields[name]; !ok {
+			return State{}, fmt.Errorf("%w: the field %s is missing", ErrNotAState, name)
+		}
+	}
+	var state State
+	if err := json.Unmarshal(text, &state); err != nil {
+		return State{}, fmt.Errorf("%w: %w", ErrNotAState, err)
+	}
+	return state, nil
+}
+
+// Equal says whether a and b hold the same rings, every field the same.
+func Equal(a, b State) bool {
+	return a.Current == b.Current && a.Next == b.Next && a.Shards == b.Shards && a.NextShards == b.NextShards &&
+		slices.Equal(a.Receivers, b.Receivers) && slices.Equal(a.NextReceivers, b.NextReceivers)
 }
 
 // Propose starts a change to a new list of receivers or a new shard

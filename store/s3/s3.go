@@ -303,18 +303,8 @@ func (s *Store) read(ctx context.Context) (store.State, string, error) {
 }
 
 func parse(body []byte) (store.State, error) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(body, &fields); err != nil {
-		return store.State{}, fmt.Errorf("%w: %w", ErrUnreadable, err)
-	}
-	// An empty object would read as no ring.
-	for _, name := range []string{"current", "receivers", "next", "next_receivers"} {
-		if _, ok := fields[name]; !ok {
-			return store.State{}, fmt.Errorf("%w: the field %s is missing", ErrUnreadable, name)
-		}
-	}
-	var state store.State
-	if err := json.Unmarshal(body, &state); err != nil {
+	state, err := store.ParseState(body)
+	if err != nil {
 		return store.State{}, fmt.Errorf("%w: %w", ErrUnreadable, err)
 	}
 	return state, nil

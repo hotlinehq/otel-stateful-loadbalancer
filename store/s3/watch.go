@@ -2,7 +2,6 @@ package s3
 
 import (
 	"context"
-	"slices"
 	"time"
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store"
@@ -48,7 +47,7 @@ func (s *Store) Watch(ctx context.Context) (<-chan store.State, error) {
 				}
 			}
 			etag = read.etag
-			if equal(next, last) {
+			if store.Equal(next, last) {
 				continue
 			}
 			last = next
@@ -61,9 +60,4 @@ func (s *Store) Watch(ctx context.Context) (<-chan store.State, error) {
 		}
 	}()
 	return watch, nil
-}
-
-func equal(a, b store.State) bool {
-	return a.Current == b.Current && a.Next == b.Next && a.Shards == b.Shards && a.NextShards == b.NextShards &&
-		slices.Equal(a.Receivers, b.Receivers) && slices.Equal(a.NextReceivers, b.NextReceivers)
 }
