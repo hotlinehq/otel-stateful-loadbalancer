@@ -62,7 +62,8 @@ VARIABLES
                 \* (1 = the first, the real one; more = a stray).
     created,    \* created[n]: how many times the name n was made.
     bfiles,     \* bfiles[k]: the value in boundary file k, or GONE.
-    confirmed,  \* <<n, creation>> of every write a writer confirmed.
+    newestConfirmed,  \* the highest number a writer confirmed (0 if none).
+    strayConfirmed,   \* TRUE once a writer confirmed a stray.
     pc, lo, at, seen, made,  \* readers and writers: step, the newest
                 \* confirmed number when the read began, where the read is,
                 \* what it saw there, the creation a writer made.
@@ -70,7 +71,7 @@ VARIABLES
                 \* read and its value, the boundary wanted, a boundary known
                 \* to be durable.
 
-vars == <<files, created, bfiles, confirmed, pc, lo, at, seen, made,
+vars == <<files, created, bfiles, newestConfirmed, strayConfirmed, pc, lo, at, seen, made,
           cpc, ck, cv, cwant, cknown>>
 
 Max(S) == CHOOSE x \in S : \A y \in S : y <= x
@@ -84,14 +85,14 @@ BFile == IF BPresent = {} THEN 0
 Boundary == IF BFile = 0 THEN 0 ELSE bfiles[BFile]
 EverMade == {n \in Numbers : created[n] > 0}
 TopMade == IF EverMade = {} THEN 0 ELSE Max(EverMade)
-NewestConfirmed == IF confirmed = {} THEN 0 ELSE Max({x[1] : x \in confirmed})
 Seen(n) == IF n = 0 THEN 0 ELSE files[n]
 
 Init ==
     /\ files = [n \in Numbers |-> NONE]
     /\ created = [n \in Numbers |-> 0]
     /\ bfiles = [k \in Bounds |-> GONE]
-    /\ confirmed = {}
+    /\ newestConfirmed = 0
+    /\ strayConfirmed = FALSE
     /\ pc = [p \in Readers |-> "idle"]
     /\ lo = [p \in Readers |-> 0]
     /\ at = [p \in Readers |-> 0]
@@ -109,11 +110,21 @@ Init ==
 (* must not answer anything older.                                         *)
 
 CleanersSame == UNCHANGED <<bfiles, cpc, ck, cv, cwant, cknown>>
+confirmed == <<newestConfirmed, strayConfirmed>>
+
+\* A reader or writer that goes idle forgets what it read: Start reads it all
+\* again, so keeping old values would only count the same state many times.
+Forget(p) ==
+    /\ pc' = [pc EXCEPT ![p] = "idle"]
+    /\ lo' = [lo EXCEPT ![p] = 0]
+    /\ at' = [at EXCEPT ![p] = 0]
+    /\ seen' = [seen EXCEPT ![p] = 0]
+    /\ made' = [made EXCEPT ![p] = 0]
 
 Start(p) ==
     /\ pc[p] = "idle"
     /\ pc' = [pc EXCEPT ![p] = "walk"]
-    /\ lo' = IF p = Reader THEN [lo EXCEPT ![p] = NewestConfirmed] ELSE lo
+    /\ lo' = IF p = Reader THEN [lo EXCEPT ![p] = newestConfirmed] ELSE lo
     /\ at' = [at EXCEPT ![p] = Newest]               \* from a listing
     /\ seen' = [seen EXCEPT ![p] = Seen(Newest)]
     /\ UNCHANGED <<files, created, confirmed, made>> /\ CleanersSame
@@ -133,14 +144,17 @@ Trust(p) ==
     /\ pc[p] = "check"
     /\ IF \/ at[p] = 0 /\ Boundary = 0
           \/ seen[p] # NONE /\ at[p] > Boundary
-       THEN pc' = [pc EXCEPT ![p] = IF p = Reader THEN "done" ELSE "read"]
-       ELSE pc' = [pc EXCEPT ![p] = "idle"]
-    /\ UNCHANGED <<files, created, confirmed, lo, at, seen, made>> /\ CleanersSame
+       THEN /\ pc' = [pc EXCEPT ![p] = IF p = Reader THEN "done" ELSE "read"]
+            \* A writer needs only where it is, not what it saw there.
+            /\ seen' = IF p = Reader THEN seen ELSE [seen EXCEPT ![p] = 0]
+            /\ UNCHANGED <<lo, at, made>>
+       ELSE Forget(p)
+    /\ UNCHANGED <<files, created, confirmed>> /\ CleanersSame
 
 ReadAgain ==
     /\ pc[Reader] = "done"
-    /\ pc' = [pc EXCEPT ![Reader] = "idle"]
-    /\ UNCHANGED <<files, created, confirmed, lo, at, seen, made>> /\ CleanersSame
+    /\ Forget(Reader)
+    /\ UNCHANGED <<files, created, confirmed>> /\ CleanersSame
 
 -----------------------------------------------------------------------------
 (* Writers, after a read they trusted. *)
@@ -153,26 +167,45 @@ Link(w) ==
             /\ created' = [created EXCEPT ![n] = @ + 1]
             /\ made' = [made EXCEPT ![w] = created[n] + 1]
             /\ pc' = [pc EXCEPT ![w] = IF Break = "noCheck" THEN "confirm" ELSE "linked"]
-       ELSE /\ pc' = [pc EXCEPT ![w] = "idle"]      \* taken: a conflict
-            /\ UNCHANGED <<files, created, made>>
-    /\ UNCHANGED <<confirmed, lo, at, seen>> /\ CleanersSame
+            /\ UNCHANGED <<lo, at, seen>>
+       ELSE /\ Forget(w)                            \* taken: a conflict
+            /\ UNCHANGED <<files, created>>
+    /\ UNCHANGED confirmed /\ CleanersSame
 
 \* After the link: at or below the boundary is a conflict.
 Check(w) ==
     /\ pc[w] = "linked"
-    /\ pc' = [pc EXCEPT ![w] = IF at[w] + 1 > Boundary THEN "confirm" ELSE "idle"]
-    /\ UNCHANGED <<files, created, confirmed, lo, at, seen, made>> /\ CleanersSame
+    /\ IF at[w] + 1 > Boundary
+       THEN /\ pc' = [pc EXCEPT ![w] = "confirm"]
+            /\ UNCHANGED <<lo, at, seen, made>>
+       ELSE Forget(w)
+    /\ UNCHANGED <<files, created, confirmed>> /\ CleanersSame
 
 Confirm(w) ==
     /\ pc[w] = "confirm"
-    /\ confirmed' = confirmed \cup {<<at[w] + 1, made[w]>>}
-    /\ pc' = [pc EXCEPT ![w] = "idle"]
-    /\ UNCHANGED <<files, created, lo, at, seen, made>> /\ CleanersSame
+    /\ newestConfirmed' = Max({newestConfirmed, at[w] + 1})
+    /\ strayConfirmed' = (strayConfirmed \/ made[w] # 1)
+    /\ Forget(w)
+    /\ UNCHANGED <<files, created>> /\ CleanersSame
 
 -----------------------------------------------------------------------------
 (* Cleaners. Each may pause between any two steps. *)
 
 ReadersSame == UNCHANGED <<pc, lo, at, seen, made, confirmed>>
+
+\* A cleaner that goes idle forgets what it read, as readers do.
+CleanerForgets(c) ==
+    /\ cpc' = [cpc EXCEPT ![c] = "idle"]
+    /\ ck' = [ck EXCEPT ![c] = 0]
+    /\ cv' = [cv EXCEPT ![c] = 0]
+    /\ cwant' = [cwant EXCEPT ![c] = 0]
+    /\ cknown' = [cknown EXCEPT ![c] = 0]
+
+\* After Advance only the known boundary is used: forget the rest.
+Done(c) ==
+    /\ ck' = [ck EXCEPT ![c] = 0]
+    /\ cv' = [cv EXCEPT ![c] = 0]
+    /\ cwant' = [cwant EXCEPT ![c] = 0]
 
 \* List the folder: the newest change file and the highest boundary file.
 Look(c) ==
@@ -192,41 +225,45 @@ Advance(c) ==
     /\ cpc[c] = "advance"
     /\ IF cwant[c] <= cv[c]
        THEN /\ cpc' = [cpc EXCEPT ![c] = "delete"]
+            /\ Done(c)
             /\ UNCHANGED <<bfiles, cknown>>
        ELSE IF Break = "overwrite"
        THEN /\ bfiles' = [bfiles EXCEPT ![1] = cwant[c]]
             /\ cknown' = [cknown EXCEPT ![c] = cwant[c]]
             /\ cpc' = [cpc EXCEPT ![c] = "delete"]
+            /\ Done(c)
        ELSE IF ck[c] < MaxBound /\ bfiles[ck[c] + 1] = GONE
        THEN /\ bfiles' = [bfiles EXCEPT ![ck[c] + 1] = cwant[c]]
             /\ cknown' = [cknown EXCEPT ![c] = cwant[c]]
             /\ cpc' = [cpc EXCEPT ![c] = "delete"]
-       ELSE /\ cpc' = [cpc EXCEPT ![c] = "idle"]    \* taken: look again
-            /\ UNCHANGED <<bfiles, cknown>>
-    /\ UNCHANGED <<files, created, ck, cv, cwant>> /\ ReadersSame
+            /\ Done(c)
+       ELSE /\ CleanerForgets(c)                    \* taken: look again
+            /\ UNCHANGED bfiles
+    /\ UNCHANGED <<files, created>> /\ ReadersSame
 
-\* Delete change files up to the boundary it knows is durable, any order,
-\* or finish.
+\* Delete change files up to the boundary it knows is durable, lowest
+\* first, or finish. It may stop or pause after any one of them.
 Delete(c) ==
     /\ cpc[c] = "delete"
-    /\ \/ \E n \in Present :
-            /\ n <= cknown[c]
-            /\ files' = [files EXCEPT ![n] = NONE]
-            /\ UNCHANGED cpc
+    /\ \/ /\ Present # {}
+          /\ Min(Present) <= cknown[c]
+          /\ files' = [files EXCEPT ![Min(Present)] = NONE]
+          /\ UNCHANGED cpc
        \/ /\ cpc' = [cpc EXCEPT ![c] = "trim"]
           /\ UNCHANGED files
     /\ UNCHANGED <<created, bfiles, ck, cv, cwant, cknown>> /\ ReadersSame
 
-\* Delete old boundary files, keeping the newest two, or finish.
+\* Delete old boundary files, lowest first, keeping the newest two, or
+\* finish.
 Trim(c) ==
     /\ cpc[c] = "trim"
-    /\ \/ \E k \in BPresent :
-            /\ \E j \in BPresent : j >= k + 2
-            /\ bfiles' = [bfiles EXCEPT ![k] = GONE]
-            /\ UNCHANGED cpc
-       \/ /\ cpc' = [cpc EXCEPT ![c] = "idle"]
+    /\ \/ /\ BPresent # {}
+          /\ \E j \in BPresent : j >= Min(BPresent) + 2
+          /\ bfiles' = [bfiles EXCEPT ![Min(BPresent)] = GONE]
+          /\ UNCHANGED <<cpc, ck, cv, cwant, cknown>>
+       \/ /\ CleanerForgets(c)
           /\ UNCHANGED bfiles
-    /\ UNCHANGED <<files, created, ck, cv, cwant, cknown>> /\ ReadersSame
+    /\ UNCHANGED <<files, created>> /\ ReadersSame
 
 -----------------------------------------------------------------------------
 
@@ -249,7 +286,7 @@ OneStrayEach == \A n \in Numbers : created[n] <= 2
 
 \* No writer confirms a stray: every confirmed write is the first file ever
 \* made under its name.
-NoStrayConfirmed == \A c \in confirmed : c[2] = 1
+NoStrayConfirmed == ~strayConfirmed
 
 \* A finished read is fresh and real: not older than the newest write
 \* confirmed when it began, and never a stray.
