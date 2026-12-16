@@ -50,6 +50,28 @@ Three earlier drafts failed and were changed:
 - **Wipe a mark a fixed time after it was made**: a reader that starts after the mark, while an old file of the block still exists, read it; the file is deleted, the mark wiped, and the reader, still in time, answers it. So the wait counts from the block's last delete.
 - **Start a read at a hint file holding a recent number**: a hint can be very old (or missing), and the read starts inside a block whose mark is gone. So every read starts from a listing.
 
+## The boundary chain: the same cleanup with no clocks
+
+`BoundaryChain.tla` checks a second rule, after SlateDB's [RFC 0026](https://github.com/slatedb/slatedb/blob/main/rfcs/0026-garbage-collector-boundary.md), which found the same stray-file problem in its own numbered metadata files. It replaces the delete marks and the time limit:
+
+1. **The boundary** says "change files up to B may be deleted". It is kept as numbered boundary files, each holding a value and made only if its name is free. The boundary is the value in the highest-numbered one. A file system has no "overwrite only if unchanged", so one boundary file replaced in place could go back (`boundary-break-overwrite.cfg`).
+2. **A cleaner** lists the folder, wants the boundary at newest minus `Keep`, and, if that is higher, creates the next boundary file; if the name is taken, it starts again. It deletes change files only up to a boundary it read or created, and deletes old boundary files, keeping the newest two. A paused cleaner that recreates an old, deleted boundary name does no harm: that name is not the highest.
+3. **A writer**, after its link, reads the boundary: at or below it is a conflict.
+4. **Every read** starts from a listing and trusts only a file above the boundary.
+
+Any number of cleaners and writers may pause for any time: no clocks. Model size: 2 writers, 2 cleaners, 1 reader, `Keep = 1`, up to 3 boundary files.
+
+| Check | Config | Result |
+|---|---|---|
+| The rule, files 1 to 5 | `boundary-safety.cfg` | To run on GitHub's runner by hand |
+| The rule, files 1 to 4 | `boundary-safety-small.cfg` | To run on GitHub's runner by hand |
+| No check after the link | `boundary-break-noCheck.cfg` | A stray is confirmed |
+| Delete before the boundary is raised | `boundary-break-deleteFirst.cfg` | A stray is confirmed |
+| One boundary file, replaced without a check | `boundary-break-overwrite.cfg` | The boundary goes down |
+| The boundary read from the lowest-numbered file | `boundary-break-lowestName.cfg` | A stray is confirmed |
+
+`BoundaryNeverDown` is checked in every step: the boundary never goes down.
+
 ## Run it
 
 By hand on GitHub: Actions, `tla`, Run workflow, pick the branch and `model: filestore`. Each config runs as its own job on GitHub's runner.
