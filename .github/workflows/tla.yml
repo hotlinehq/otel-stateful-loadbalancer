@@ -9,14 +9,25 @@
 # our load tests, wait their turn in GitHub's queue, for up to 24 hours. A
 # job there is not held to GitHub's 6 hours. The repository is public, so
 # this workflow must never get a pull_request trigger.
+#
+# model picks what to check: the spec (docs/tla/*.cfg, on our own machine),
+# or the file store's cleanup (docs/tla/filestore/*.cfg, small enough for
+# GitHub's own runner). Run it on a branch by picking the branch in the Run
+# workflow form: GitHub then uses this file as it is on that branch.
 name: tla
 on:
   workflow_dispatch:
+    inputs:
+      model:
+        description: which model to check
+        type: choice
+        options: [spec, filestore]
+        default: spec
 permissions:
   contents: read
 jobs:
-  # configs lists docs/tla/*.cfg, so a new config gets its own job with no
-  # change here.
+  # configs lists the model's .cfg files, so a new config gets its own job
+  # with no change here.
   configs:
     runs-on: ubuntu-24.04
     outputs:
@@ -24,9 +35,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - id: list
-        run: echo "list=$(cd docs/tla && ls *.cfg | jq -R -s -c 'split("\n") | map(select(. != ""))')" >> "$GITHUB_OUTPUT"
+        env:
+          FOLDER: ${{ inputs.model == 'filestore' && 'docs/tla/filestore' || 'docs/tla' }}
+        run: echo "list=$(cd "$FOLDER" && ls *.cfg | jq -R -s -c 'split("\n") | map(select(. != ""))')" >> "$GITHUB_OUTPUT"
   check:
     needs: configs
+    if: inputs.model != 'filestore'
     name: ${{ matrix.config }}
     runs-on: [self-hosted, linux, arm64, hotline-load]
     # The longest check, cas-safety.cfg, took about 3.5 hours on GitHub's 4
@@ -66,3 +80,38 @@ jobs:
       - name: delete the checker's states
         if: always()
         run: rm -rf "$TLA_STATES_DIR"
+
+  # The file store's cleanup model (docs/tla/filestore/README.md), on
+  # GitHub's own runner: 4 cores, and a 6 hour limit per job.
+  filestore:
+    needs: configs
+    if: inputs.model == 'filestore'
+    name: filestore ${{ matrix.config }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        config: ${{ fromJSON(needs.configs.outputs.list) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: keep the checker's states in the job's temp folder
+        run: |
+          echo "TLA_STATES_DIR=$RUNNER_TEMP/tla-states" >> "$GITHUB_ENV"
+          df -h "$RUNNER_TEMP"
+      - name: ${{ matrix.config }} gives the answer it must
+        run: make docs/tla/tla2tools.jar && docs/tla/filestore/check.sh ${{ matrix.config }}
+        # Stopping this step before the job's limit leaves time to save the
+        # log.
+        timeout-minutes: 340
+      - name: keep the log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: filestore-${{ matrix.config }}.log
+          path: docs/tla/filestore/${{ matrix.config }}.log
+          if-no-files-found: ignore
