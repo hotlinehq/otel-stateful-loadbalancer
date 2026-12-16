@@ -16,8 +16,8 @@
 (*   - A cleaner lists the folder and wants the boundary at newest - Keep. *)
 (*     If that is higher, it creates the boundary file of that value.       *)
 (*   - It then deletes change files up to a boundary it knows is durable:  *)
-(*     one it listed, or one it created; lowest first.                     *)
-(*   - It deletes old boundary files, lowest first, keeping the highest    *)
+(*     one it listed, or one it created, in any order.                     *)
+(*   - It deletes old boundary files, in any order, keeping the highest    *)
 (*     two it knows of.                                                     *)
 (*   - A writer, after its link, lists the boundary: if its new file is at *)
 (*     or below it, the write is a conflict, never a success.              *)
@@ -64,12 +64,12 @@ VARIABLES
     pc, lo, at, seen, made,  \* readers and writers: step, the newest
                 \* confirmed number when the read began, where the read is,
                 \* what it saw there, the creation a writer made.
-    cpc, cwant, cknown, ctrim, clast  \* cleaners: step, the boundary
+    cpc, cwant, cknown, ctrim  \* cleaners: step, the boundary
                 \* wanted, a boundary known to be durable, the boundary
-                \* files below ctrim may go, the last name it deleted.
+                \* files below ctrim may go.
 
 vars == <<files, created, bounds, newestConfirmed, strayConfirmed,
-          pc, lo, at, seen, made, cpc, cwant, cknown, ctrim, clast>>
+          pc, lo, at, seen, made, cpc, cwant, cknown, ctrim>>
 
 Max(S) == CHOOSE x \in S : \A y \in S : y <= x
 Min(S) == CHOOSE x \in S : \A y \in S : x <= y
@@ -98,14 +98,13 @@ Init ==
     /\ cwant = [c \in Cleaners |-> 0]
     /\ cknown = [c \in Cleaners |-> 0]
     /\ ctrim = [c \in Cleaners |-> 0]
-    /\ clast = [c \in Cleaners |-> 0]
 
 -----------------------------------------------------------------------------
 (* Reading, the same for the reader and for a writer before it swaps.     *)
 (* lo is the newest confirmed write when the reader began: a fresh read   *)
 (* must not answer anything older.                                         *)
 
-CleanersSame == UNCHANGED <<bounds, cpc, cwant, cknown, ctrim, clast>>
+CleanersSame == UNCHANGED <<bounds, cpc, cwant, cknown, ctrim>>
 confirmed == <<newestConfirmed, strayConfirmed>>
 
 \* A reader or writer that goes idle forgets what it read: Start reads it all
@@ -200,7 +199,6 @@ CleanerForgets(c) ==
     /\ cwant' = [cwant EXCEPT ![c] = 0]
     /\ cknown' = [cknown EXCEPT ![c] = 0]
     /\ ctrim' = [ctrim EXCEPT ![c] = 0]
-    /\ clast' = [clast EXCEPT ![c] = 0]
 
 \* List the folder: the newest change file and the boundary files. The
 \* boundary files it may trim are those below the second highest, its own
@@ -221,7 +219,7 @@ Look(c) ==
     /\ ctrim' = [ctrim EXCEPT ![c] =
                    SecondHighest(IF Wanted > Boundary THEN bounds \cup {Wanted}
                                  ELSE bounds)]
-    /\ UNCHANGED <<files, created, bounds, clast>> /\ ReadersSame
+    /\ UNCHANGED <<files, created, bounds>> /\ ReadersSame
 
 \* Create the boundary file of the wanted value. If the name is taken, a
 \* file of that value is there already: the same boundary. With
@@ -232,31 +230,27 @@ Advance(c) ==
     /\ cknown' = [cknown EXCEPT ![c] = cwant[c]]
     /\ cwant' = [cwant EXCEPT ![c] = 0]
     /\ cpc' = [cpc EXCEPT ![c] = "delete"]
-    /\ UNCHANGED <<files, created, ctrim, clast>> /\ ReadersSame
+    /\ UNCHANGED <<files, created, ctrim>> /\ ReadersSame
 
-\* Delete one change file up to the boundary it knows is durable, above the
-\* last one it deleted, or finish. The code deletes only names it listed,
+\* Delete one change file up to the boundary it knows is durable, in any
+\* order, or finish. The code deletes only names it listed, lowest first,
 \* which this allows too.
 Delete(c) ==
     /\ cpc[c] = "delete"
     /\ \/ \E n \in Present :
-            /\ clast[c] < n /\ n <= cknown[c]
+            /\ n <= cknown[c]
             /\ files' = [files EXCEPT ![n] = NONE]
-            /\ clast' = [clast EXCEPT ![c] = n]
             /\ UNCHANGED cpc
        \/ /\ cpc' = [cpc EXCEPT ![c] = "trim"]
-          /\ clast' = [clast EXCEPT ![c] = 0]
           /\ UNCHANGED files
     /\ UNCHANGED <<created, bounds, cwant, cknown, ctrim>> /\ ReadersSame
 
-\* Delete one boundary file below ctrim, above the last one it deleted, or
-\* finish.
+\* Delete one boundary file below ctrim, in any order, or finish.
 Trim(c) ==
     /\ cpc[c] = "trim"
     /\ \/ \E v \in bounds :
-            /\ clast[c] < v /\ v < ctrim[c]
+            /\ v < ctrim[c]
             /\ bounds' = bounds \ {v}
-            /\ clast' = [clast EXCEPT ![c] = v]
             /\ UNCHANGED <<cpc, cwant, cknown, ctrim>>
        \/ /\ CleanerForgets(c)
           /\ UNCHANGED bounds
