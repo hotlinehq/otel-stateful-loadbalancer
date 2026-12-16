@@ -6,7 +6,7 @@ OpenTelemetry Collector load balancing with one owner per routing key, safe acro
 
 Some receivers of telemetry keep state per key, such as latency percentiles per route and minute. They give right answers only when all data for one key reaches one instance, and never two at once. The Collector's `loadbalancing` exporter routes by key, but while the set of receivers changes, two receivers can get the same key. This project closes that gap. How and why: [docs/spec.md](docs/spec.md), checked with a model checker ([docs/tla/](docs/tla/README.md)).
 
-Status: the design is agreed; the code is being built step by step ([docs/work-plan.md](docs/work-plan.md)). Built: the receiver guard and its `ring_guard` extension, for HTTP and gRPC servers; the exporter for traces, metrics, logs and profiles over HTTP or gRPC, with `static`, `kubernetes`, `dns`, `dns_srv` or `file` service discovery and the `in_memory`, `kubernetes` or `redis` store; and the proposer, which changes the ring when the receivers change. Next: the image's own fault tests (step 6).
+Status: the design is agreed; the code is being built step by step ([docs/work-plan.md](docs/work-plan.md)). Built: the receiver guard and its `ring_guard` extension, for HTTP and gRPC servers; the exporter for traces, metrics, logs and profiles over HTTP or gRPC, with `static`, `kubernetes`, `dns`, `dns_srv` or `file` service discovery and the `in_memory`, `kubernetes` or `s3` store; and the proposer, which changes the ring when the receivers change. Next: the image's own fault tests (step 6).
 
 ## Contract with the receivers
 
@@ -224,20 +224,40 @@ store:
 
 Outside a cluster, the sender reads the kubeconfig file `KUBECONFIG` names.
 
-**`redis`**: any number of senders share the ring in one Redis server (or Valkey): a hash for the ring, a key that expires for the proposer role, and a channel that tells of changes, each named by `prefix` and the exporter's name as above, such as `{team-a:stateful-loadbalancing}:state`. Only one server for now; Redis Cluster comes next. The server needs `appendonly yes` and `appendfsync always`, so Redis writes each change to disk before anyone sees it, and a restart never puts the ring back on an older version that senders already left; the store checks both before every write and writes nothing otherwise. Do not put a replica that takes over on failure behind it (Sentinel): Redis can lose a write on takeover. `prefix` is required, so deployments that share one Redis each keep their own ring: give each its own.
+**`s3`**: any number of senders share the ring in one JSON file in a bucket of any service that speaks S3's API: AWS S3, MinIO, Cloudflare R2, OVHcloud and others. Each write is conditional: it goes through only if the file is still the copy the writer read (`If-Match` on its ETag, a tag the service gives each stored copy), so two proposers cannot both win. Before its first write, the store checks that the service refuses a write whose condition fails, and writes nothing to one that does not. The proposer role is a lease file next to it: `rings/team-a/latency.proposer.json` for the example below, and a check file, `latency.check.json`. Senders read the ring every second, so a ring change may take a second longer to reach them. Calls are signed by the exporter itself, with no AWS SDK.
 
 ```yaml
 store:
-  redis:
-    endpoint: redis:6379
-    prefix: team-a                         # required; one per deployment
-    username: ""                           # optional
-    password: ${env:REDIS_PASSWORD}        # optional
-    tls:
-      insecure: true                       # plain TCP; leave out for TLS
+  s3:
+    bucket: ring-store                                    # required
+    file_path: rings/team-a/latency.json                  # required; one per deployment, ends in .json
+    region: eu-central-1                                  # required; auto for Cloudflare R2
+    endpoint: https://minio.storage:9000                  # optional; empty is AWS
+    force_path_style: true                                # optional; MinIO needs it
+    access_key_id: ${env:S3_ACCESS_KEY_ID}                # optional, with the secret
+    secret_access_key: ${file:/var/run/secrets/s3/secret} # optional; ${env:...} works too
 ```
 
-Treat the right to write those keys as the right to route data, as with the ConfigMap below.
+Without `access_key_id` and `secret_access_key`, the store uses the pod's AWS role: its Kubernetes service account role (`AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_ROLE_ARN`) or EKS Pod Identity (`AWS_CONTAINER_CREDENTIALS_FULL_URI`), with keys that end by themselves and are renewed before they do. A secret read with `${file:...}` is read once, at start. The key needs `s3:GetObject` and `s3:PutObject` on the three files, or their folder.
+
+The bucket must never lose a write it confirmed, or the ring could go back to an older version that senders already left. AWS S3 Standard keeps copies in several zones before it answers. Elsewhere, run the service so it does the same: not MinIO on one disk. Never restore an old copy of the file, never fail over to a bucket copied to another region, and keep lifecycle rules off the three files. `file_path` is required, so deployments that share a bucket each keep their own ring: give each its own.
+
+Treat the right to write those files as the right to route data, as with the ConfigMap below: give only the ring's own key that right. On AWS, a bucket policy can also refuse every write to them without a condition, so no other tool overwrites the ring by mistake. It is extra safety, and the store does not need it:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Deny",
+    "Principal": "*",
+    "Action": "s3:PutObject",
+    "Resource": "arn:aws:s3:::ring-store/rings/team-a/latency*",
+    "Condition": {"Null": {"s3:if-match": "true", "s3:if-none-match": "true"}}
+  }]
+}
+```
+
+The store writes its check file once without a condition, so that file needs a `Deny` of its own left out: name `latency.json` and `latency.proposer.json` in `Resource` instead of the wildcard if you want the check to keep working.
 
 ### Routing key
 

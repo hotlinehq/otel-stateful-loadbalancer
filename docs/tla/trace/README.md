@@ -35,6 +35,6 @@ It needs Java and downloads `tla2tools.jar` and the TLA+ Community Modules (for 
 
 ## What it does not cover
 
-- The exporter's routing and disk queue, HTTP, the Redis and Kubernetes stores, and the proposer role. The stores' compare-and-swap is checked by `store/storetest`.
+- The exporter's routing and disk queue, HTTP, the S3 and Kubernetes stores, and the proposer role. The stores' compare-and-swap is checked by `store/storetest`.
 - One proposer only. A proposer round is one step of the scheduler: other steps never come in the middle of a round.
 - Only the orders the seeds happen to pick. The model check covers every order of the algorithm; this covers the code, on the orders it ran.
