@@ -8,3 +8,5 @@ cover.part
 /docs/tla/*.jar
 /docs/tla/*_TTrace_*
 /docs/tla/*.log
+/docs/tla/filestore/states/
+/docs/tla/filestore/*.log
