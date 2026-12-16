@@ -21,7 +21,7 @@ The one receiver a ring maps a shard, and so each of its routing keys, to.
 _Avoid_: leader, primary
 
 **Proposer**:
-The one process that starts and commits a ring change, chosen through the adapter. In Kubernetes: the sender that holds the proposer Lease.
+The one process that starts and commits a ring change, chosen through the adapter. In Kubernetes: the sender that holds the proposer Lease; in S3, the one that holds the lease file.
 _Avoid_: leader, coordinator, controller
 
 ## Routing
@@ -129,7 +129,7 @@ _Avoid_: authorizer, login
 ## Store
 
 **Store**:
-The one agreed place for the ring versions and their lists of receivers. Only the proposer writes it, senders read it, receivers never touch it. In Kubernetes: a ConfigMap and Leases. In Redis: a hash, a key that expires and a channel.
+The one agreed place for the ring versions and their lists of receivers. Only the proposer writes it, senders read it, receivers never touch it. In Kubernetes: a ConfigMap and Leases. In S3: a JSON file and a lease file next to it, in a bucket.
 _Avoid_: database, registry, config
 
 **Service discovery**:
@@ -141,12 +141,24 @@ The store kept inside one sender, `store.in_memory`, for a single sender only. I
 _Avoid_: none, local store
 
 **Adapter**:
-The piece that talks to one kind of store (in memory, Kubernetes, Redis). Each part that uses a store declares the few store calls it needs; every adapter keeps the promises tested in `store/storetest`.
+The piece that talks to one kind of store (in memory, Kubernetes, S3). Each part that uses a store declares the few store calls it needs; every adapter keeps the promises tested in `store/storetest`.
 _Avoid_: backend, driver, provider, plugin
 
-**Append-only file**:
-Redis's log of every write, kept on disk, turned on with `appendonly yes`. The Redis store writes only when Redis also has `appendfsync always`: each write is then on disk before any reply or message, so a restart keeps every ring a sender has seen.
-_Avoid_: AOF (spell it out), persistence
+**Conditional write**:
+S3's way to make a compare-and-swap: a write with `If-Match: <ETag>` goes through only if the file is still that copy, and one with `If-None-Match: *` only if there is no file yet; otherwise the service answers 412 and writes nothing. The S3 store checks that a service honours both before its first write.
+_Avoid_: optimistic write, precondition (S3's word for the header, not the idea)
+
+**ETag**:
+The tag an S3 service gives each stored copy of a file; it changes whenever the content changes. The S3 store reads it with the state and writes with it, and never shows it to the core: the versions stay what a swap compares.
+_Avoid_: revision, hash
+
+**Lease file**:
+The S3 store's record of who holds the proposer role, next to the state as `<name>.proposer.json`: the holder's token and a count of its writes. The holder rewrites it every 2 seconds; another sender takes the role once the file has not changed for 15 seconds, timed on its own clock.
+_Avoid_: lock file, heartbeat
+
+**Signature**:
+A keyed hash over a call to S3, made with the access key's secret (AWS's Signature Version 4), so the service knows who calls and that nothing changed on the way. The exporter signs each call itself, with no AWS SDK.
+_Avoid_: SigV4 (spell it out), token
 
 **Compare-and-swap**:
 A write that happens only if the store still holds what the writer read; otherwise it fails and the writer reads again. Here "what it read" is the pair of versions, Current and Next.

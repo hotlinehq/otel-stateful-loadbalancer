@@ -16,7 +16,7 @@ Decisions already made, so a new session does not dig through old threads and pu
 ## Decisions by topic
 
 - Scaffold: modules, guardrails taken from Hotline, the outside build check, the image (Peter, 2026-12-09): [docs/decisions/scaffold.md](docs/decisions/scaffold.md).
-- Store: where the change rules live, compare-and-swap by versions, fences, the ring's parity with upstream; the proposer probes every receiver every 2 seconds and fences only during a change (decision 28): [docs/decisions/store.md](docs/decisions/store.md).
+- Store: where the change rules live, compare-and-swap by versions, fences, the ring's parity with upstream; the proposer probes every receiver every 2 seconds and fences only during a change (decision 28); S3 replaced Redis (decision 29): [docs/decisions/store.md](docs/decisions/store.md).
 - Protocol: an `http` or `grpc` block, exactly one, holding the Collector's client settings (exporter decision 35, replacing decision 10's `protocol` key).
 - Exporter: one component for every signal, its settings (`protocol`, `receivers`, `store`, `routing_key` map with `default` and per-signal lists, disk queue; profiles routed per profile) and how it builds keys: [docs/decisions/exporter.md](docs/decisions/exporter.md).
 - End-to-end tests: godog feature files in their own `e2e/` module; every other test is Ginkgo (scaffold decision 10, Peter, 2026-12-13).
@@ -27,6 +27,6 @@ Decisions already made, so a new session does not dig through old threads and pu
 ## Status
 
 - Built: the scaffold; step 1 (ring, store rules, in-memory store); step 2 (receiver guard, `ring_guard`); step 3 (the exporter: one component; traces, metrics, logs, profiles; HTTP and gRPC, `ring_guard` on both; a routing key per signal); steps 4 and 5 (`store/storetest`, the Kubernetes store and receivers, the proposer, wired into the exporter).
-- Built too: `dns` receivers (exporter decision 30); `dns_srv` and `file` receivers (decision 31); the `redis` store for one Redis server (store decision 23); shard queues and the oldest record age gauge (decisions 32, 33).
-- The ring store must never lose a confirmed write: no Redis Cluster, Sentinel or failover Redis, and no repair of a store that went back (store decision 27).
+- Built too: `dns` receivers (exporter decision 30); `dns_srv` and `file` receivers (decision 31); the `s3` store for any service that speaks S3's API, with no AWS SDK (store decision 29, replacing the `redis` store of decision 23); shard queues and the oldest record age gauge (decisions 32, 33).
+- The ring store must never lose a confirmed write: no repair of a store that went back (store decision 27). Requirements talk for S3: `stateful-lb-s3-store/requirements.md` in the project files.
 - Next: step 6 (distro and fault tests). Open: cap the version a request may raise the floor to (code review of the scaffold).

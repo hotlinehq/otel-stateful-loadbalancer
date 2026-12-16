@@ -91,7 +91,7 @@ All keys pause from the first fence to the switch: a few seconds when all pods a
 
 One assumption: the adapter never reports a receiver as gone while it can still accept requests. In Kubernetes: "gone" means the pod object is deleted, not "not ready". With DNS, DNS SRV or file service discovery, "gone" means the last good lookup or read no longer lists it (Peter, 2026-12-10): this trusts DNS to drop only receivers that have stopped, and a receiver that left DNS while still running, as a Kubernetes pod shutting down or not ready, can break the assumption ([decisions/exporter.md](decisions/exporter.md), decisions 30 and 31).
 
-A second assumption: the store never loses a write it confirmed. A store that goes back lets the next change reuse a version with other receivers. So Kubernetes and one Redis server that writes to disk before it answers are allowed; Redis Cluster, Sentinel and Redis with failover are not (store decision 27, and [tla/fencing.md](tla/fencing.md)).
+A second assumption: the store never loses a write it confirmed. A store that goes back lets the next change reuse a version with other receivers. So Kubernetes and an S3 bucket that keeps copies in several zones before it answers are allowed; a store that can confirm a write and lose it, such as Redis with failover or a bucket that fails over to a copy, is not (store decisions 27 and 29, and [tla/fencing.md](tla/fencing.md)).
 
 ## Changes in senders
 

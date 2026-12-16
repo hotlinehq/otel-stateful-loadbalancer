@@ -2,12 +2,14 @@ package statefulloadbalancingexporter
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/receiver"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store"
+	"github.com/hotlinehq/otel-stateful-loadbalancer/store/s3"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/config/configcompression"
 	"go.opentelemetry.io/collector/config/configgrpc"
@@ -15,7 +17,6 @@ import (
 	"go.opentelemetry.io/collector/config/configopaque"
 	"go.opentelemetry.io/collector/config/configoptional"
 	"go.opentelemetry.io/collector/config/configstorage"
-	"go.opentelemetry.io/collector/config/configtls"
 	"go.opentelemetry.io/collector/confmap"
 )
 
@@ -53,10 +54,11 @@ var (
 	ErrFileReceivers = errors.New("receivers.file: path is required, and interval must be above zero")
 	// ErrNoStore refuses a config that does not say where the ring is
 	// kept, or says it twice.
-	ErrNoStore = errors.New("store: one of in_memory, kubernetes or redis is required")
-	// ErrRedisStore refuses a Redis store without the server's address or
-	// a prefix, or with a brace in the prefix.
-	ErrRedisStore = errors.New("store.redis: endpoint and prefix are required, and prefix may not hold { or }")
+	ErrNoStore = errors.New("store: one of in_memory, kubernetes or s3 is required")
+	// ErrS3Store refuses an S3 store without a bucket, a region or a file
+	// path, or with a key and no secret, or a secret and no key. The S3
+	// store itself says what file path and endpoint it takes.
+	ErrS3Store = errors.New("store.s3: bucket, region and file_path are required, and access_key_id and secret_access_key go together")
 	// ErrNoQueueStorage refuses a config whose queue is not on disk: a
 	// restart would lose what is queued.
 	ErrNoQueueStorage = errors.New("queue.storage: the name of a storage extension, such as file_storage, is required")
@@ -267,7 +269,7 @@ func (r RoutingKeyConfig) valid() bool {
 }
 
 // StoreConfig says where the ring is kept: one of InMemory, Kubernetes or
-// Redis (docs/decisions/exporter.md, decision 12; store decision 23).
+// S3 (docs/decisions/exporter.md, decision 12; store decision 29).
 type StoreConfig struct {
 	// InMemory keeps the ring in this sender, for one sender only. The
 	// whole state is kept on disk, in the queue's storage, so a restart
@@ -276,16 +278,16 @@ type StoreConfig struct {
 	// Kubernetes keeps the ring in a ConfigMap and the proposer role in a
 	// Lease, both named after the exporter, for any number of senders.
 	Kubernetes *KubernetesStoreConfig `mapstructure:"kubernetes"`
-	// Redis keeps the ring, the proposer role and the change messages in
-	// one Redis server, named after the exporter, for any number of
-	// senders. The server needs appendonly yes.
-	Redis *RedisStoreConfig `mapstructure:"redis"`
+	// S3 keeps the ring and the proposer role in a bucket of any service
+	// that speaks S3's API and honours conditional writes, for any number
+	// of senders.
+	S3 *S3StoreConfig `mapstructure:"s3"`
 }
 
 // kinds counts the stores set.
 func (s StoreConfig) kinds() int {
 	n := 0
-	for _, set := range []bool{s.InMemory != nil, s.Kubernetes != nil, s.Redis != nil} {
+	for _, set := range []bool{s.InMemory != nil, s.Kubernetes != nil, s.S3 != nil} {
 		if set {
 			n++
 		}
@@ -302,26 +304,46 @@ type KubernetesStoreConfig struct {
 	Namespace string `mapstructure:"namespace"`
 }
 
-// RedisStoreConfig is the one Redis server that keeps the ring, named as
-// in contrib's Redis receiver.
-type RedisStoreConfig struct {
-	// Endpoint is the server's host and port, such as redis:6379.
+// S3StoreConfig is the bucket and the file that keep the ring (store
+// decision 29), with the names AWS and Mimir use.
+type S3StoreConfig struct {
+	// Bucket is the bucket's name.
+	Bucket string `mapstructure:"bucket"`
+	// FilePath is where in the bucket the state is, and its name, such as
+	// rings/team-a/latency.json. Required, so deployments that share a
+	// bucket each name their own ring. The proposer lease sits next to it,
+	// as rings/team-a/latency.proposer.json.
+	FilePath string `mapstructure:"file_path"`
+	// Region is the region the signature names, such as eu-central-1;
+	// auto for Cloudflare R2.
+	Region string `mapstructure:"region"`
+	// Endpoint is the service's address, such as http://minio:9000; empty
+	// is AWS in Region.
 	Endpoint string `mapstructure:"endpoint"`
-	// Prefix starts every key, before the exporter's name, so deployments
-	// that share one Redis keep their own rings: {team-a:stateful-loadbalancing}:state.
-	// Required (Peter, 2026-12-11); no braces, which would change which
-	// Redis Cluster server holds the keys.
-	Prefix string `mapstructure:"prefix"`
-	// Username and Password sign in, when the server asks for them.
-	Username string              `mapstructure:"username"`
-	Password configopaque.String `mapstructure:"password"`
-	// TLS is the Collector's client TLS settings; insecure: true talks
-	// plain TCP.
-	TLS configtls.ClientConfig `mapstructure:"tls"`
+	// ForcePathStyle puts the bucket in the path, not the host name, as
+	// MinIO and some other services need.
+	ForcePathStyle bool `mapstructure:"force_path_style"`
+	// AccessKeyID and SecretAccessKey sign the calls, given with
+	// ${env:NAME} or ${file:/path}. Without them, the store uses the pod's
+	// AWS role: its service account role or EKS Pod Identity.
+	AccessKeyID     string              `mapstructure:"access_key_id"`
+	SecretAccessKey configopaque.String `mapstructure:"secret_access_key"`
 }
 
-func (r *RedisStoreConfig) valid() bool {
-	return r.Endpoint != "" && r.Prefix != "" && !strings.ContainsAny(r.Prefix, "{}")
+// problems are what is wrong with the settings, nil when nothing is.
+func (c *S3StoreConfig) problems() error {
+	var errs []error
+	if c.Bucket == "" || c.Region == "" || c.FilePath == "" || (c.AccessKeyID == "") != (c.SecretAccessKey == "") {
+		errs = append(errs, ErrS3Store)
+	}
+	var path error
+	if c.FilePath != "" {
+		path = s3.CheckPath(c.FilePath)
+	}
+	if err := errors.Join(path, s3.CheckEndpoint(c.Endpoint)); err != nil {
+		errs = append(errs, fmt.Errorf("store.s3: %w", err))
+	}
+	return errors.Join(errs...)
 }
 
 // QueueConfig is the shard queues' settings.
@@ -372,8 +394,8 @@ func (c *Config) Validate() error {
 	if c.Store.kinds() != 1 {
 		errs = append(errs, ErrNoStore)
 	}
-	if c.Store.Redis != nil && !c.Store.Redis.valid() {
-		errs = append(errs, ErrRedisStore)
+	if c.Store.S3 != nil {
+		errs = append(errs, c.Store.S3.problems())
 	}
 	if c.Queue.Storage == (configstorage.ID{}) {
 		errs = append(errs, ErrNoQueueStorage)

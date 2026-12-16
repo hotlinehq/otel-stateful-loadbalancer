@@ -1,4 +1,4 @@
-package redis_test
+package s3test_test
 
 import (
 	"testing"
@@ -7,7 +7,7 @@ import (
 	. "github.com/onsi/gomega"
 )
 
-func TestRedis(t *testing.T) {
+func TestS3test(t *testing.T) {
 	RegisterFailHandler(Fail)
-	RunSpecs(t, "Redis Suite")
+	RunSpecs(t, "Fake S3 Suite")
 }

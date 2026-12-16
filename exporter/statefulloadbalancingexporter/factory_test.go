@@ -5,6 +5,7 @@ import (
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store"
+	"github.com/hotlinehq/otel-stateful-loadbalancer/store/s3"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/config/configcompression"
@@ -252,7 +253,7 @@ var _ = Describe("The exporter's settings", func() {
 		}
 	})
 
-	It("needs to know where the ring is kept: in memory, in Kubernetes or in Redis, only one", func() {
+	It("needs to know where the ring is kept: in memory, in Kubernetes or in S3, only one", func() {
 		config := sut.Valid()
 		config.Store.InMemory = nil
 		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrNoStore))
@@ -261,24 +262,36 @@ var _ = Describe("The exporter's settings", func() {
 		config.Store.InMemory = &statefulloadbalancingexporter.InMemoryConfig{}
 		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrNoStore))
 		config.Store.InMemory, config.Store.Kubernetes = nil, nil
-		config.Store.Redis = &statefulloadbalancingexporter.RedisStoreConfig{Endpoint: "redis:6379", Prefix: "team-a"}
+		config.Store.S3 = &statefulloadbalancingexporter.S3StoreConfig{Bucket: "ring-store", Region: "eu-central-1", FilePath: "rings/latency.json"}
 		Expect(config.Validate()).To(Succeed())
 		config.Store.Kubernetes = &statefulloadbalancingexporter.KubernetesStoreConfig{}
 		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrNoStore))
 	})
 
-	It("needs the Redis server's address, and a prefix so deployments sharing one Redis keep their own rings", func() {
+	It("needs the bucket, its region and a file path, so deployments sharing a bucket keep their own rings", func() {
 		config := sut.Valid()
 		config.Store.InMemory = nil
-		for _, broken := range []statefulloadbalancingexporter.RedisStoreConfig{
-			{Prefix: "team-a"},
-			{Endpoint: "redis:6379"},
-			// Braces would change which Redis Cluster server holds the keys.
-			{Endpoint: "redis:6379", Prefix: "team-{a}"},
+		for _, broken := range []statefulloadbalancingexporter.S3StoreConfig{
+			{Region: "eu-central-1", FilePath: "rings/latency.json"},
+			{Bucket: "ring-store", FilePath: "rings/latency.json"},
+			{Bucket: "ring-store", Region: "eu-central-1"},
+			// A key with no secret, or a secret with no key, signs nothing.
+			{Bucket: "ring-store", Region: "eu-central-1", FilePath: "rings/latency.json", AccessKeyID: "key"},
+			{Bucket: "ring-store", Region: "eu-central-1", FilePath: "rings/latency.json", SecretAccessKey: "secret"},
 		} {
-			config.Store.Redis = &broken
-			Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrRedisStore))
+			config.Store.S3 = &broken
+			Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrS3Store))
 		}
+		// The S3 store says what it takes, so its own words reach the user.
+		config.Store.S3 = &statefulloadbalancingexporter.S3StoreConfig{Bucket: "ring-store", Region: "eu-central-1", FilePath: "/rings/latency.json"}
+		Expect(config.Validate()).To(MatchError(s3.ErrPath))
+		config.Store.S3 = &statefulloadbalancingexporter.S3StoreConfig{Bucket: "ring-store", Region: "eu-central-1", FilePath: "rings/latency.json", Endpoint: "minio:9000"}
+		Expect(config.Validate()).To(MatchError(s3.ErrEndpoint))
+		config.Store.S3 = &statefulloadbalancingexporter.S3StoreConfig{
+			Bucket: "ring-store", Region: "auto", FilePath: "rings/latency.json", Endpoint: "https://storage.example.com",
+			ForcePathStyle: true, AccessKeyID: "key", SecretAccessKey: "secret",
+		}
+		Expect(config.Validate()).To(Succeed())
 	})
 
 	It("needs a queue on disk, so a restart loses nothing", func() {

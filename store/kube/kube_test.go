@@ -107,6 +107,12 @@ var _ = Describe("The Kubernetes store", Ordered, func() {
 			sut.WriteConfigMap(map[string]string{"state": "not a state"})
 			Expect(sut.TryRead()).To(MatchError(kube.ErrUnreadable))
 		})
+
+		It("refuses a state that names no ring, as an empty object, rather than read it as no ring yet", func() {
+			sut := server.forNamespace()
+			sut.WriteConfigMap(map[string]string{"state": "{}"})
+			Expect(sut.TryRead()).To(MatchError(kube.ErrUnreadable))
+		})
 	})
 })
 

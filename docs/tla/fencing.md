@@ -13,7 +13,7 @@ The system has three main parts: senders, the load balancer and receivers. The l
 - **Receiver**: a pod of the stateful service. It owns some keys.
 - **Key**: the routing key of a call, such as a trace ID. All calls with the same key must reach the same receiver.
 - **Ring**: the list of receivers that decides which receiver owns each key. Every ring has a **version** number that only goes up.
-- **Ring store**: the one shared record of the ring in use (Kubernetes, Redis). Every load balancer pod reads it.
+- **Ring store**: the one shared record of the ring in use (Kubernetes, S3). Every load balancer pod reads it.
 - **Service discovery**: tells the load balancer which receivers exist and which are gone (Kubernetes, DNS, a file).
 - **Proposer**: the one load balancer pod that writes ring changes to the ring store.
 - **Floor**: the lowest version a receiver still accepts. A call with an older version gets a 503, and the pod tries again later.
@@ -171,8 +171,8 @@ Some stores can confirm a write and then lose it: Redis when a copy takes over f
 
 We studied repairing this on its own: the proposer notices a receiver's floor above the store and writes a fresh ring above it ([repair/README.md](repair/README.md)). It needs five extra rules, a floor file on every receiver, and every removed receiver stopped at once, and it still fails if the proposer restarts during a repair. So the ring store must never lose a confirmed write instead (store decision 27):
 
-- **Allowed:** Kubernetes (etcd); one Redis server that writes to disk before it answers; later a database that confirms only once its standby has the write, such as Postgres with a synchronous standby.
-- **Refused:** Redis Cluster, Sentinel and hosted Redis with failover.
+- **Allowed:** Kubernetes (etcd); an S3 bucket that keeps copies in several zones before it answers (store decision 29); later a database that confirms only once its standby has the write, such as Postgres with a synchronous standby.
+- **Refused:** Redis Cluster, Sentinel and hosted Redis with failover; a bucket that fails over to a copy in another region, or is restored from an old copy.
 
 ## When each part crashes
 

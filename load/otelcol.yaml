@@ -21,7 +21,7 @@ exporters:
 replaces:
   - github.com/hotlinehq/otel-stateful-loadbalancer => ../../../
   - github.com/hotlinehq/otel-stateful-loadbalancer/store/kube => ../../../store/kube
-  - github.com/hotlinehq/otel-stateful-loadbalancer/store/redis => ../../../store/redis
+  - github.com/hotlinehq/otel-stateful-loadbalancer/store/s3 => ../../../store/s3
   - github.com/hotlinehq/otel-stateful-loadbalancer/store/storetest => ../../../store/storetest
 providers:
   - gomod: go.opentelemetry.io/collector/confmap/provider/envprovider v1.72.0

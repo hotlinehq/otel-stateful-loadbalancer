@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"time"
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store"
@@ -84,8 +83,8 @@ func (s *Store) read(ctx context.Context) (store.State, *corev1.ConfigMap, error
 }
 
 func parse(configMap *corev1.ConfigMap) (store.State, error) {
-	var saved store.State
-	if err := json.Unmarshal([]byte(configMap.Data[stateKey]), &saved); err != nil {
+	saved, err := store.ParseState([]byte(configMap.Data[stateKey]))
+	if err != nil {
 		return store.State{}, fmt.Errorf("%w: %w", ErrUnreadable, err)
 	}
 	return saved, nil
@@ -184,7 +183,7 @@ func (s *Store) Watch(ctx context.Context) (<-chan store.State, error) {
 				retry = time.After(readRetry)
 				continue
 			}
-			if equal(state, last) {
+			if store.Equal(state, last) {
 				continue
 			}
 			last = state
@@ -192,11 +191,6 @@ func (s *Store) Watch(ctx context.Context) (<-chan store.State, error) {
 		}
 	}()
 	return watch, nil
-}
-
-func equal(a, b store.State) bool {
-	return a.Current == b.Current && a.Next == b.Next && a.Shards == b.Shards && a.NextShards == b.NextShards &&
-		slices.Equal(a.Receivers, b.Receivers) && slices.Equal(a.NextReceivers, b.NextReceivers)
 }
 
 // BecomeProposer waits until this process holds the Lease. The context it

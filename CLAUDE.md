@@ -17,7 +17,7 @@ An OpenTelemetry Collector load balancer that keeps one owner per routing key, s
 ## Modules
 
 - The core module (`ring`, `store`, `receiver`) uses only Go's standard library, so a stateful service can import it alone. `.github/scripts/check-core-imports.sh` enforces it.
-- Each adapter is a plain Go module (`store/kube`, later `store/redis`) plus a thin Collector extension around it; the exporter finds its store extension by name. Each Collector component is its own module, in a folder named like its package, as in contrib (`exporter/statefulloadbalancingexporter`).
+- Each adapter is a plain Go module (`store/kube`, `store/s3`) plus a thin Collector extension around it; the exporter finds its store extension by name. Each Collector component is its own module, in a folder named like its package, as in contrib (`exporter/statefulloadbalancingexporter`).
 - Every module's `go` line and every Collector module version match the one pinned release in `.github/scripts/collector.env`. Change it only with `.github/scripts/update-collector.sh`.
 - New package arrows in the core go on the list in `.go-arch-lint.yml` only after Peter agrees.
 

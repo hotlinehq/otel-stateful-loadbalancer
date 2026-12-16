@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"sync"
 	"time"
@@ -15,8 +16,6 @@ import (
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store/kube"
-	redisstore "github.com/hotlinehq/otel-stateful-loadbalancer/store/redis"
-	goredis "github.com/redis/go-redis/v9"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/consumer/consumererror"
 	"go.opentelemetry.io/collector/exporter"
@@ -64,8 +63,6 @@ type ringExporter struct {
 	transport transport
 	// disk is the in_memory store's storage, closed at shutdown.
 	disk storage.Client
-	// redis is the Redis store's client, closed at shutdown.
-	redis *goredis.Client
 	// stop ends the ring watch and the proposer; running waits for them.
 	stop    context.CancelFunc
 	running sync.WaitGroup
@@ -293,15 +290,9 @@ func (e *ringExporter) open(ctx, run context.Context, host component.Host) (ring
 		kept, err := kubernetesStore(client, e.settings.ID, namespace)
 		return kept, where, err
 	}
-	if e.config.Store.Redis != nil {
-		client, err := redisClient(ctx, e.config.Store.Redis)
-		if err != nil {
-			return nil, nil, err
-		}
-		e.redis = client
-		return redisstore.New(client, e.config.Store.Redis.Prefix+":"+storeName(e.settings.ID), redisstore.RoleTimes{
-			Duration: roleDuration, RetryPeriod: roleRetryPeriod,
-		}), where, nil
+	if e.config.Store.S3 != nil {
+		kept, err := s3Store(e.config.Store.S3, os.Getenv)
+		return kept, where, err
 	}
 	disk, err := e.openDisk(ctx, host, "ring")
 	if err != nil {
@@ -330,18 +321,13 @@ func (e *ringExporter) openDisk(ctx context.Context, host component.Host, name s
 	return storageExtension.GetClient(ctx, component.KindExporter, e.settings.ID, name)
 }
 
-// closeStore closes the in_memory store's storage or the Redis client,
-// whichever is open.
+// closeStore closes the in_memory store's storage, if it is open.
 func (e *ringExporter) closeStore(ctx context.Context) error {
-	var err error
-	if e.disk != nil {
-		err = e.disk.Close(ctx)
-		e.disk = nil
+	if e.disk == nil {
+		return nil
 	}
-	if e.redis != nil {
-		err = e.redis.Close()
-		e.redis = nil
-	}
+	err := e.disk.Close(ctx)
+	e.disk = nil
 	return err
 }
 
@@ -511,7 +497,7 @@ func (e *ringExporter) propose(run context.Context, s ringStore, fenced fencing)
 }
 
 // shutdown, the last time, stops following the ring and proposing, closes
-// the client and the store's storage or Redis client, and lets the factory
+// the client and the in_memory store's storage, and lets the factory
 // forget this exporter.
 func (e *ringExporter) shutdown(ctx context.Context) error {
 	e.lock.Lock()

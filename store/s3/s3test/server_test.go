@@ -1,0 +1,62 @@
+package s3test_test
+
+import (
+	"context"
+	"net/http"
+
+	"github.com/hotlinehq/otel-stateful-loadbalancer/store/s3/s3test"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+)
+
+// What the fake refuses, as S3 would: the store's own tests cover what it
+// answers.
+var _ = Describe("The fake S3 service", func() {
+	var sut *fakeSUT
+	BeforeEach(func() { sut = forFake() })
+
+	It("refuses a call that is not signed with its key", func() {
+		Expect(sut.StatusOf(http.MethodGet, "/ring-store/state.json", false)).To(Equal(http.StatusForbidden))
+	})
+
+	It("answers that a bucket other than its own does not exist, and refuses a call of the bucket itself", func() {
+		Expect(sut.StatusOf(http.MethodGet, "/other/state.json", true)).To(Equal(http.StatusNotFound))
+		Expect(sut.StatusOf(http.MethodGet, "/ring-store/", true)).To(Equal(http.StatusBadRequest))
+	})
+
+	It("refuses a call the store never makes", func() {
+		Expect(sut.StatusOf(http.MethodDelete, "/ring-store/state.json", true)).To(Equal(http.StatusMethodNotAllowed))
+	})
+
+	It("counts every call, refused or not", func() {
+		sut.StatusOf(http.MethodDelete, "/ring-store/state.json", true)
+		Expect(sut.Calls()).To(BeEquivalentTo(1))
+	})
+})
+
+type fakeSUT struct{ server *s3test.Server }
+
+func forFake() *fakeSUT {
+	server := s3test.Start("ring-store", "test-key", "")
+	DeferCleanup(server.Close)
+	return &fakeSUT{server: server}
+}
+
+// StatusOf makes a call, with the headers of one signed with the fake's
+// key when signed is true, and gives the status it answers.
+func (s *fakeSUT) StatusOf(method, path string, signed bool) int {
+	request, err := http.NewRequestWithContext(context.Background(), method, s.server.URL()+path, http.NoBody)
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	if signed {
+		request.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential=test-key/20261216/us-east-1/s3/aws4_request")
+		// The hash of an empty body.
+		request.Header.Set("X-Amz-Content-Sha256", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+	}
+	answer, err := http.DefaultClient.Do(request)
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	Expect(answer.Body.Close()).WithOffset(1).To(Succeed())
+	return answer.StatusCode
+}
+
+func (s *fakeSUT) Calls() int64 { return s.server.Calls() }
