@@ -232,29 +232,23 @@ Advance(c) ==
     /\ cpc' = [cpc EXCEPT ![c] = "delete"]
     /\ UNCHANGED <<files, created, ctrim>> /\ ReadersSame
 
-\* Delete one change file up to the boundary it knows is durable, in any
-\* order, or finish. The code deletes only names it listed, lowest first,
-\* which this allows too.
+\* Delete one change file up to the boundary it knows is durable, or one
+\* boundary file below ctrim, in any order; or finish. The code deletes only
+\* names it listed, the change files first, lowest first, which this allows
+\* too.
 Delete(c) ==
     /\ cpc[c] = "delete"
     /\ \/ \E n \in Present :
             /\ n <= cknown[c]
             /\ files' = [files EXCEPT ![n] = NONE]
-            /\ UNCHANGED cpc
-       \/ /\ cpc' = [cpc EXCEPT ![c] = "trim"]
-          /\ UNCHANGED files
-    /\ UNCHANGED <<created, bounds, cwant, cknown, ctrim>> /\ ReadersSame
-
-\* Delete one boundary file below ctrim, in any order, or finish.
-Trim(c) ==
-    /\ cpc[c] = "trim"
-    /\ \/ \E v \in bounds :
+            /\ UNCHANGED <<bounds, cpc, cwant, cknown, ctrim>>
+       \/ \E v \in bounds :
             /\ v < ctrim[c]
             /\ bounds' = bounds \ {v}
-            /\ UNCHANGED <<cpc, cwant, cknown, ctrim>>
+            /\ UNCHANGED <<files, cpc, cwant, cknown, ctrim>>
        \/ /\ CleanerForgets(c)
-          /\ UNCHANGED bounds
-    /\ UNCHANGED <<files, created>> /\ ReadersSame
+          /\ UNCHANGED <<files, bounds>>
+    /\ UNCHANGED created /\ ReadersSame
 
 -----------------------------------------------------------------------------
 
@@ -262,7 +256,7 @@ Next ==
     \/ \E p \in Readers : Start(p) \/ Walk(p) \/ Trust(p)
     \/ ReadAgain
     \/ \E w \in Writers : Link(w) \/ Check(w) \/ Confirm(w)
-    \/ \E c \in Cleaners : Look(c) \/ Advance(c) \/ Delete(c) \/ Trim(c)
+    \/ \E c \in Cleaners : Look(c) \/ Advance(c) \/ Delete(c)
 
 Spec == Init /\ [][Next]_vars
 
