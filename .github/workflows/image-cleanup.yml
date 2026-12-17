@@ -27,7 +27,7 @@ jobs:
       # versions, and deletes a build's parts only together with it.
       - uses: dataaxiom/ghcr-cleanup-action@ac45a8c04b1eb4b27974ca79a0a74f344c93664b   # v1.3.0
         with:
-          package: otelcol-contrib-stateful-loadbalancer
+          package: otelcol-stateful-loadbalancer
           exclude-tags: 'edge,latest,*.*,v*'
           delete-tags: 'sha-*'
           keep-n-tagged: 5

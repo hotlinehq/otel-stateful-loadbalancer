@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# update-collector.sh writes distro/manifest.yaml, the Collector builder's
-# list for our image, and distro/config.yaml, the image's default config.
-# The list is contrib's own list at the pinned release, from
-# open-telemetry/opentelemetry-collector-releases, with our components
-# added. Neither file is edited by hand; CI runs this script and
-# fails when either differs (docs/decisions/scaffold.md).
+# update-collector.sh writes the versions in distro/manifest.yaml, the
+# Collector builder's list for our image. The list of components is kept by
+# hand; each contrib component's version is the one contrib's own list
+# gives it at the pinned release, from
+# open-telemetry/opentelemetry-collector-releases. CI runs this script and
+# fails when a version differs (docs/decisions/scaffold.md, decision 5).
 #
-#   usage: .github/scripts/update-collector.sh            write the manifest again
+#   usage: .github/scripts/update-collector.sh            write the versions again
 #          .github/scripts/update-collector.sh 0.167.0 1.73.0
 #                                                 move to another release:
 #                                                 collector.env, the
@@ -59,63 +59,26 @@ fi
 upstream="https://raw.githubusercontent.com/open-telemetry/opentelemetry-collector-releases/v$COLLECTOR_VERSION/distributions/otelcol-contrib/manifest.yaml"
 contrib=$(curl -fsSL "$upstream")
 
-# awk rewrites three places of contrib's list:
-# - dist: our name and module, and the output folder distro/_build/contrib;
-# - exporters: our exporter, taken from this checkout;
-# - replaces: contrib's OBI component is built from a source folder that
-#   its own .github/scripts/prepare-obi.sh makes. The image build checks out the
-#   releases repository at the same tag in _upstream/ and runs that script
-#   there, so the path points at it.
-{
-  echo "# Made by .github/scripts/update-collector.sh from contrib's list at v$COLLECTOR_VERSION:"
-  echo "# $upstream"
-  echo "# Do not edit by hand."
-  echo "$contrib" | awk '
-    /^dist:/ { in_dist = 1; print; next }
-    in_dist && /^  module:/ { print "  module: github.com/hotlinehq/otel-stateful-loadbalancer/distro/contrib"; next }
-    in_dist && /^  name:/ { print "  name: otelcol-contrib-stateful-loadbalancer"; next }
-    in_dist && /^  description:/ { print "  description: OpenTelemetry Collector Contrib with the stateful load balancer"; next }
-    in_dist && /^  output_path:/ { print "  output_path: ./_build/contrib"; next }
-    /^[a-z]/ { in_dist = 0 }
-    /^extensions:/ {
-      print
-      print "  # This repository, from this checkout."
-      print "  - gomod: github.com/hotlinehq/otel-stateful-loadbalancer/extension/ringguardextension v0.0.0"
-      print "    path: ../extension/ringguardextension"
-      next
-    }
-    /^replaces:/ {
-      print
-      print "  # The core module, from this checkout until it is tagged."
-      print "  - github.com/hotlinehq/otel-stateful-loadbalancer => ../../../"
-      print "  # The Kubernetes, S3 and folder stores and their test module, the same."
-      print "  - github.com/hotlinehq/otel-stateful-loadbalancer/store/kube => ../../../store/kube"
-      print "  - github.com/hotlinehq/otel-stateful-loadbalancer/store/folder => ../../../store/folder"
-      print "  - github.com/hotlinehq/otel-stateful-loadbalancer/store/s3 => ../../../store/s3"
-      print "  - github.com/hotlinehq/otel-stateful-loadbalancer/store/storetest => ../../../store/storetest"
-      next
-    }
-    /^exporters:/ {
-      print
-      print "  # This repository, from this checkout."
-      print "  - gomod: github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter v0.0.0"
-      print "    path: ../exporter/statefulloadbalancingexporter"
-      next
-    }
-    /^  - go\.opentelemetry\.io\/obi => / { print "  - go.opentelemetry.io/obi => ../../../_upstream/internal/obi-src"; next }
-    { print }
-  '
-} > distro/manifest.yaml
-
-# The image starts with contrib's own default config, so it behaves as
-# stock contrib until someone configures the new exporter.
-{
-  echo "# contrib's default config at v$COLLECTOR_VERSION, copied by .github/scripts/update-collector.sh."
-  echo "# Do not edit by hand."
-  curl -fsSL "https://raw.githubusercontent.com/open-telemetry/opentelemetry-collector-releases/v$COLLECTOR_VERSION/distributions/otelcol-contrib/config.yaml"
-} > distro/config.yaml
-
-for want in 'name: otelcol-contrib-stateful-loadbalancer' 'statefulloadbalancingexporter v0.0.0' 'ringguardextension v0.0.0' 'otel-stateful-loadbalancer => ../../../' '_upstream/internal/obi-src'; do
-  grep -q "$want" distro/manifest.yaml || { echo "contrib's list changed shape: '$want' is missing from distro/manifest.yaml" >&2; exit 1; }
-done
-echo "distro/manifest.yaml: contrib v$COLLECTOR_VERSION and this repository's exporter and extension"
+# Every component of ours not from this repository takes the version
+# contrib's own list gives it at the pinned release, so the image builds
+# what contrib tested together. Most are the release's number; a few, such
+# as k8sattributesprocessor, have their own. A component contrib's list
+# does not hold stops the script.
+versions=$(echo "$contrib" | awk '$1 == "-" && $2 == "gomod:" { print $3, $4 }')
+tmp=$(mktemp)
+trap 'rm -f "$tmp"' EXIT
+awk -v release="$COLLECTOR_VERSION" -v versions="$versions" '
+  BEGIN {
+    n = split(versions, lines, "\n")
+    for (i = 1; i <= n; i++) { split(lines[i], f, " "); version[f[1]] = f[2] }
+  }
+  /^  version:/ { print "  version: " release; next }
+  $1 == "-" && $2 == "gomod:" && $3 !~ /^github\.com\/hotlinehq\// {
+    if (!($3 in version)) { print "not in contrib'"'"'s list at v" release ": " $3 > "/dev/stderr"; failed = 1 }
+    else { sub(/ v[^ ]+$/, " " version[$3]) }
+  }
+  { print }
+  END { exit failed }
+' distro/manifest.yaml > "$tmp"
+mv "$tmp" distro/manifest.yaml
+echo "distro/manifest.yaml: contrib's versions at v$COLLECTOR_VERSION"

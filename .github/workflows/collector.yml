@@ -3,10 +3,10 @@
 # - ocb-check builds the smallest outside Collector with the Collector
 #   builder, as someone else would, without this repository's go.work, and
 #   checks that the exporter is in it and starts as far as it should;
-# - manifest checks that distro/manifest.yaml and distro/config.yaml are
-#   still what .github/scripts/update-collector.sh makes from contrib's own
-#   files at the pinned release.
-# The full contrib build runs only on main, in image.yml: it takes long.
+# - manifest checks that every contrib component in distro/manifest.yaml has
+#   the version contrib's own list gives it at the pinned release, as
+#   .github/scripts/update-collector.sh writes them.
+# The image's own build runs only on main, in image.yml.
 name: collector
 on:
   push:
@@ -45,5 +45,5 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: the image's list and config match contrib's
+      - name: the image's components have contrib's versions
         run: make manifest-check
