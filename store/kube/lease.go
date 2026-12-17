@@ -18,7 +18,7 @@ func (s *Store) BecomeProposer(ctx context.Context) (context.Context, error) {
 	if s.identity == "" {
 		return nil, ErrNoIdentity
 	}
-	revision, err := s.takeLease(ctx)
+	revision, renewed, err := s.takeLease(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -32,13 +32,14 @@ func (s *Store) BecomeProposer(ctx context.Context) (context.Context, error) {
 		defer func() {
 			release, done := context.WithTimeout(context.WithoutCancel(ctx), s.times.RetryPeriod)
 			defer done()
-			_, _ = s.objects.Put(release, RoleObject, nil, revision)
+			_, _ = s.role.Put(release, nil, revision)
 		}()
 		renew := time.NewTicker(s.times.RetryPeriod)
 		defer renew.Stop()
-		// renewed is when the last renewal that went through was sent: the
-		// Lease cannot have been written later than that.
-		renewed := time.Now()
+		// renewed is when the last write that went through, the take or a
+		// renewal, was sent: the Lease cannot have been written earlier
+		// than that, so no other process can have started timing it
+		// earlier either.
 		for {
 			select {
 			case <-ctx.Done():
@@ -65,25 +66,27 @@ func (s *Store) BecomeProposer(ctx context.Context) (context.Context, error) {
 func (s *Store) renew(ctx context.Context, deadline time.Time, revision string) (string, error) {
 	renewal, done := context.WithDeadline(ctx, deadline)
 	defer done()
-	return s.objects.Put(renewal, RoleObject, []byte(s.identity), revision)
+	return s.role.Put(renewal, []byte(s.identity), revision)
 }
 
 // takeLease tries every RetryPeriod until it writes the Lease with this
 // process's name: when there is none, when it was given up, or when it
 // has not changed for the Lease's Duration, timed on this process's own
 // clock. Each write has a condition, so of two processes that try at
-// once only one wins. It gives the revision it wrote.
-func (s *Store) takeLease(ctx context.Context) (string, error) {
+// once only one wins. It gives the revision it wrote and when that write
+// was sent.
+func (s *Store) takeLease(ctx context.Context) (string, time.Time, error) {
 	var last lastSeen
 	for {
+		sent := time.Now()
 		revision, taken, seen := s.tryLease(ctx, last)
 		if taken {
-			return revision, nil
+			return revision, sent, nil
 		}
 		last = seen
 		select {
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return "", time.Time{}, ctx.Err()
 		case <-time.After(s.times.RetryPeriod):
 		}
 	}
@@ -99,17 +102,17 @@ type lastSeen struct {
 // tryLease reads the Lease once and writes it with this process's name if
 // it may. It gives what it saw, for the next try.
 func (s *Store) tryLease(ctx context.Context, last lastSeen) (revision string, taken bool, seen lastSeen) {
-	read, err := s.objects.Get(ctx, RoleObject)
+	holder, read, err := s.role.Get(ctx)
 	if err != nil {
 		return "", false, last
 	}
 	switch {
-	case read.Revision == "", len(read.Body) == 0:
-	case read.Revision != last.revision:
-		return "", false, lastSeen{revision: read.Revision, at: time.Now()}
+	case read == "", len(holder) == 0:
+	case read != last.revision:
+		return "", false, lastSeen{revision: read, at: time.Now()}
 	case time.Since(last.at) < s.times.Duration:
 		return "", false, last
 	}
-	revision, err = s.objects.Put(ctx, RoleObject, []byte(s.identity), read.Revision)
+	revision, err = s.role.Put(ctx, []byte(s.identity), read)
 	return revision, err == nil, last
 }

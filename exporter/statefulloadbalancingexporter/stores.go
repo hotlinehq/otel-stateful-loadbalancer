@@ -152,7 +152,8 @@ func kubernetesStore(client kubernetes.Interface, id component.ID, namespace str
 	// A host name that cannot be read leaves the name empty, and the store
 	// refuses a bid without one: this sender then never proposes.
 	identity, _ := os.Hostname()
-	return kube.New(kube.NewCluster(client, namespace, name), identity, kube.LeaseTimes{Duration: roleDuration, RetryPeriod: roleRetryPeriod})
+	return kube.New(kube.NewConfigMap(client, namespace, name), kube.NewLease(client, namespace, name, int32(roleDuration/time.Second)), identity,
+		kube.LeaseTimes{Duration: roleDuration, RetryPeriod: roleRetryPeriod})
 }
 
 // s3CallTimeout is the longest one call to the S3 service may take, so a

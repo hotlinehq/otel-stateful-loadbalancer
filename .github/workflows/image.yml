@@ -23,9 +23,11 @@ env:
   IMAGE: ghcr.io/hotlinehq/otelcol-stateful-loadbalancer
   # Only main and release tags publish anything.
   PUBLISH: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
-# One push at a time, so two main pushes cannot swap the edge tag.
+# One main push at a time, so two cannot swap the edge tag. A release tag
+# runs in a group of its own: a waiting run is dropped when a newer one
+# joins its group, and a merge must never drop a release.
 concurrency:
-  group: image
+  group: image-${{ github.ref }}
   cancel-in-progress: false
 jobs:
   collector:
@@ -127,7 +129,7 @@ jobs:
             type=edge,branch=main
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=sha,prefix=sha-,format=short
+            type=sha,prefix=sha-,format=short,enable=${{ github.ref_type != 'tag' }}
           labels: |
             org.opencontainers.image.description=OpenTelemetry Collector ${{ env.COLLECTOR_VERSION }} with the stateful load balancer
       # Both platforms, with the SBOM and provenance, saved as one OCI file,
@@ -232,7 +234,11 @@ jobs:
           contrib=$(grep '^COLLECTOR_VERSION=' .github/scripts/collector.env | cut -d= -f2)
           notes="Image: \`${IMAGE}@${DIGEST}\`, signed with cosign. OpenTelemetry Collector ${contrib} with the stateful load balancer and the components a load-balancing tier uses, for linux/amd64 and linux/arm64. The SBOMs (the list of libraries inside, CycloneDX) are attached."
           if [ "$REF_TYPE" = tag ]; then
-            gh release create "$REF_NAME" --repo "$REPO" --verify-tag --title "$REF_NAME" \
+            # A version with a pre-release part, such as v0.2.0-rc.1, is a
+            # pre-release, never the latest release.
+            prerelease=
+            case "$REF_NAME" in *-*) prerelease=--prerelease ;; esac
+            gh release create "$REF_NAME" --repo "$REPO" --verify-tag --title "$REF_NAME" $prerelease \
               --notes "$notes" --generate-notes sboms/*.cdx.json
           else
             # edge is replaced in place, with its tag moved to this commit.

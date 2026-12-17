@@ -7,24 +7,20 @@ A release is a version number such as `v0.1.0`, tagged on main, which makes the 
 1. On a branch, make every module require the others at the new version, and open a pull request:
 
    ```
-   .github/scripts/set-module-versions.sh v0.2.0
+   .github/scripts/release-modules.sh versions v0.2.0
    ```
 
    Inside this checkout the `replace` lines still point every module at its folder, so builds and tests here never fetch a tag. The README's builder example names the version too.
-2. Once it is merged, tag the merge commit on main for every module, the core first, and push the tags together:
+2. Once it is merged, tag the merge commit on main for every module and push the tags together:
 
    ```
    git fetch origin main
    git checkout origin/main
-   v=v0.2.0
-   for m in "" exporter/statefulloadbalancingexporter/ extension/ringguardextension/ store/folder/ store/kube/ store/s3/ store/storetest/; do
-     git tag -a "${m}${v}" -m "${m}${v}"
-   done
-   git push origin "$v" $(for m in exporter/statefulloadbalancingexporter extension/ringguardextension store/folder store/kube store/s3 store/storetest; do echo "$m/$v"; done)
+   .github/scripts/release-modules.sh tag v0.2.0
    ```
 
-   Go finds a module in a folder by a tag that starts with the folder's path. The `load` and `e2e` modules are test tools and get no tag.
-3. The tag `v0.2.0` runs the `image` workflow: it builds the program with that version, pushes the image as `0.2.0`, `0.2`, `latest` and `sha-<commit>`, signs it, and makes the GitHub Release `v0.2.0` with GitHub's generated notes, the image's digest and the two SBOM files. A tag with a pre-release part, such as `v0.3.0-rc.1`, gets only its own image tag.
+   The script finds the modules itself: every folder with a `go.mod`, except the test tools under `load` and `e2e`. Go finds a module in a folder by a tag that starts with the folder's path.
+3. The tag `v0.2.0` runs the `image` workflow: it builds the program with that version, pushes the image as `0.2.0`, `0.2` and `latest`, signs it, and makes the GitHub Release `v0.2.0` with GitHub's generated notes, the image's digest and the two SBOM files. A tag with a pre-release part, such as `v0.3.0-rc.1`, gets only its own image tag, and its GitHub Release is marked as a pre-release.
 
 ## Main
 

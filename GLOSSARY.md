@@ -21,7 +21,7 @@ The one receiver a ring maps a shard, and so each of its routing keys, to.
 _Avoid_: leader, primary
 
 **Proposer**:
-The one process that starts and commits a ring change, chosen through the adapter. In Kubernetes: the sender named in the proposer Lease; in S3 and a folder, the one that holds the lease file.
+The one process that starts and commits a ring change, chosen through the adapter. In Kubernetes: the sender named in the proposer Lease; in S3, the one named in the lease file; in a folder, the one that wrote the newest file of the `proposer` chain.
 _Avoid_: leader, coordinator, controller
 
 ## Routing
@@ -143,6 +143,10 @@ _Avoid_: none, local store
 **Adapter**:
 The piece that talks to one kind of store (in memory, Kubernetes, S3). Each part that uses a store declares the few store calls it needs; every adapter keeps the promises tested in `store/storetest`.
 _Avoid_: backend, driver, provider, plugin
+
+**Objects**:
+The two or three calls an adapter's rules make of its service, read a copy with its tag and write only over that copy, so a fake in memory can stand in for the service in tests: `s3.Objects` (the real one is `s3.Service`, the fake `s3test.Objects`), and in Kubernetes one `kube.Object` per object (the real ones are `kube.ConfigMap` and `kube.Lease`, the fake `kubetest.Object`). A folder's is `chain.Folder`.
+_Avoid_: client, backend, bucket (a bucket is S3's place, `s3.Bucket`)
 
 **Conditional write**:
 S3's way to make a compare-and-swap: a write with `If-Match: <ETag>` goes through only if the file is still that copy, and one with `If-None-Match: *` only if there is no file yet; otherwise the service answers 412 and writes nothing. The S3 store checks that a service honours both before its first write.

@@ -2,9 +2,9 @@
 // 15; exporter decision 12): the state in one ConfigMap, written with
 // compare-and-swap on the versions and the ConfigMap's resourceVersion,
 // and the proposer role in one Lease, both named after the exporter. The
-// store's rules reach the cluster only through Objects, three calls, so a
-// test can put a fake in its place; Cluster is the real one. Pods are the
-// receivers a service selects.
+// store's rules reach each object only through Object, two calls, so a
+// test can put a fake in its place; ConfigMap and Lease are the real ones.
+// Pods are the receivers a service selects.
 package kube
 
 import (
@@ -29,37 +29,26 @@ var (
 	ErrNoIdentity = errors.New("the Kubernetes store needs a name for this process to bid for the proposer role")
 )
 
-// Name names one of the store's two objects.
-type Name int
-
-const (
-	// StateObject is the state, in a ConfigMap.
-	StateObject Name = iota
-	// RoleObject is the proposer role, in a Lease: who holds it.
-	RoleObject
-)
-
-// Objects is what the store needs of the cluster: its two objects, each
-// read and written with its revision, and word of each change of the
-// state. Cluster is the real one.
-type Objects interface {
-	// Get reads the object. No object is an Object with an empty
-	// Revision, and no error.
-	Get(ctx context.Context, which Name) (Object, error)
-	// Put writes body to the object only if its revision is still
-	// revision, or, with revision empty, only if there is none. It gives
-	// the new revision, which is new at every write, even of the same
-	// body; a condition that failed is store.ErrConflict.
-	Put(ctx context.Context, which Name, body []byte, revision string) (string, error)
-	// Changes sends after the state changes, at least once for any number
-	// of changes since it last sent, until ctx ends.
-	Changes(ctx context.Context) <-chan struct{}
+// Object is what the store needs of one object in the cluster: read and
+// written with its revision. ConfigMap and Lease are the real ones.
+type Object interface {
+	// Get reads the object's body and the revision of that copy. No
+	// object is an empty revision, and no error.
+	Get(ctx context.Context) (body []byte, revision string, err error)
+	// Put writes body only if the object's revision is still revision,
+	// or, with revision empty, only if there is none. It gives the new
+	// revision, which is new at every write, even of the same body; a
+	// condition that failed is store.ErrConflict.
+	Put(ctx context.Context, body []byte, revision string) (string, error)
 }
 
-// Object is one object as read: its body and the revision of that copy.
-type Object struct {
-	Body     []byte
-	Revision string
+// WatchedObject is an Object that also tells of its changes: the state,
+// which every sender follows.
+type WatchedObject interface {
+	Object
+	// Changes sends after the object changes, at least once for any
+	// number of changes since it last sent, until ctx ends.
+	Changes(ctx context.Context) <-chan struct{}
 }
 
 // LeaseTimes are how the proposer role is held in the Lease: how long it
@@ -78,19 +67,20 @@ const readRetry = time.Second
 // Store is one process's view of the state in a namespace's ConfigMap,
 // and its bid for the proposer role in the Lease of the same name.
 type Store struct {
-	objects Objects
+	state WatchedObject
+	role  Object
 	// identity names this process in the Lease: the sender's pod name.
 	identity string
 	times    LeaseTimes
 }
 
-// New gives the store over objects, as the process identity, holding the
-// proposer role with times.
-func New(objects Objects, identity string, times LeaseTimes) (*Store, error) {
+// New gives the store of the state in state and the proposer role in
+// role, as the process identity, holding the role with times.
+func New(state WatchedObject, role Object, identity string, times LeaseTimes) (*Store, error) {
 	if times.RetryPeriod <= 0 || times.RetryPeriod >= times.Duration {
 		return nil, fmt.Errorf("%w: retry period %s, duration %s", ErrTimes, times.RetryPeriod, times.Duration)
 	}
-	return &Store{objects: objects, identity: identity, times: times}, nil
+	return &Store{state: state, role: role, identity: identity, times: times}, nil
 }
 
 // Read returns the state as stored now; no ConfigMap yet is the empty
@@ -103,15 +93,15 @@ func (s *Store) Read(ctx context.Context) (store.State, error) {
 // read also gives the revision of the copy it read, empty when there is
 // none yet.
 func (s *Store) read(ctx context.Context) (store.State, string, error) {
-	read, err := s.objects.Get(ctx, StateObject)
-	if err != nil || read.Revision == "" {
+	body, revision, err := s.state.Get(ctx)
+	if err != nil || revision == "" {
 		return store.State{}, "", err
 	}
-	saved, err := store.ParseState(read.Body)
+	saved, err := store.ParseState(body)
 	if err != nil {
 		return store.State{}, "", fmt.Errorf("%w: %w", ErrUnreadable, err)
 	}
-	return saved, read.Revision, nil
+	return saved, revision, nil
 }
 
 // Swap writes to only if the stored Current and Next are still from's,
@@ -129,14 +119,14 @@ func (s *Store) Swap(ctx context.Context, from, to store.State) error {
 	if now.Current != from.Current || now.Next != from.Next {
 		return store.ErrConflict
 	}
-	_, err = s.objects.Put(ctx, StateObject, body, revision)
+	_, err = s.state.Put(ctx, body, revision)
 	return err
 }
 
 // Watch sends the state now, then the newest state after each change.
 // The channel closes when ctx ends.
 func (s *Store) Watch(ctx context.Context) (<-chan store.State, error) {
-	changes := s.objects.Changes(ctx)
+	changes := s.state.Changes(ctx)
 	state, err := s.Read(ctx)
 	if err != nil {
 		return nil, err

@@ -116,7 +116,7 @@ var _ = Describe("The Kubernetes store", Ordered, func() {
 	Context("being made", func() {
 		It("refuses times where the holder could not renew the Lease before it ends", func() {
 			for _, times := range []kube.LeaseTimes{{Duration: time.Second}, {Duration: time.Second, RetryPeriod: time.Second}} {
-				_, err := kube.New(kubetest.NewObjects(), "first", times)
+				_, err := kube.New(kubetest.NewObject(), kubetest.NewObject(), "first", times)
 				Expect(err).To(MatchError(kube.ErrTimes), "%+v", times)
 			}
 		})
@@ -129,6 +129,29 @@ var _ = Describe("The Kubernetes store", Ordered, func() {
 			Expect(sut.LeaseHolder()).To(Equal("first"))
 			resign()
 			Eventually(sut.LeaseHolder).Should(BeEmpty())
+		})
+
+		It("learns it lost the role when someone deletes the Lease", func() {
+			sut := server.forNamespace()
+			held := sut.BecomeProposer(sut.Process("first"))
+			sut.DeleteLease()
+			Eventually(held.Done()).Should(BeClosed())
+		})
+
+		It("writes how long the Lease lasts, so kubectl shows when it runs out", func() {
+			sut := server.forNamespace()
+			sut.BecomeProposerUntilResigned(sut.Process("first"))
+			Expect(sut.LeaseDurationSeconds()).To(Equal(int32(1)))
+		})
+	})
+
+	Context("when the ConfigMap has labels another tool put there", func() {
+		It("keeps them when it writes a new state", func() {
+			sut := server.forNamespace()
+			sut.StartAtRing(1, "r-0")
+			sut.LabelConfigMap("app.kubernetes.io/managed-by", "Helm")
+			sut.StartAtRing(2, "r-1")
+			Expect(sut.ConfigMapLabels()).To(HaveKeyWithValue("app.kubernetes.io/managed-by", "Helm"))
 		})
 	})
 
@@ -148,7 +171,7 @@ var _ = Describe("The Kubernetes store", Ordered, func() {
 })
 
 // The Kubernetes store's own rules, over its two objects kept in memory
-// (kubetest.Objects), with no API server: each process reaches them over
+// (kubetest.Object), with no API server: each process reaches them over
 // a link of its own that a test can cut.
 var _ = Describe("The Kubernetes store, over objects in memory", func() {
 	storetest.ItKeepsTheStorePromises(func() storetest.Subject {
@@ -245,17 +268,20 @@ func (s *kubeSUT) Process(identity string) *kube.Store {
 
 // storeOver is the store named latency in namespace, through client.
 func storeOver(client kubernetes.Interface, namespace, identity string) *kube.Store {
-	process, err := kube.New(kube.NewCluster(client, namespace, "latency"), identity, leaseTimes())
+	process, err := kube.New(kube.NewConfigMap(client, namespace, "latency"), kube.NewLease(client, namespace, "latency", 1), identity, leaseTimes())
 	Expect(err).WithOffset(2).NotTo(HaveOccurred())
 	return process
 }
 
 // testRetryPeriod is short, so a test of a lost Lease waits a few
 // renewals of 20 milliseconds and a Lease of 300, not of 2 and 15 seconds.
-const testRetryPeriod = 20 * time.Millisecond
+const (
+	testRetryPeriod   = 20 * time.Millisecond
+	testLeaseDuration = 300 * time.Millisecond
+)
 
 func leaseTimes() kube.LeaseTimes {
-	return kube.LeaseTimes{Duration: 300 * time.Millisecond, RetryPeriod: testRetryPeriod}
+	return kube.LeaseTimes{Duration: testLeaseDuration, RetryPeriod: testRetryPeriod}
 }
 
 // BecomeProposerUntilResigned waits until process holds the role, and
@@ -266,6 +292,23 @@ func (s *kubeSUT) BecomeProposerUntilResigned(process *kube.Store) context.Cance
 	_, err := process.BecomeProposer(ctx)
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	return resign
+}
+
+// BecomeProposer waits until process holds the role, and gives the
+// context that ends when it loses it.
+func (s *kubeSUT) BecomeProposer(process *kube.Store) context.Context {
+	ctx, resign := context.WithCancel(context.Background())
+	DeferCleanup(resign)
+	held, err := process.BecomeProposer(ctx)
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	return held
+}
+
+// DeleteLease deletes the store's Lease, as someone cleaning up by hand
+// would.
+func (s *kubeSUT) DeleteLease() {
+	err := s.client.CoordinationV1().Leases(s.namespace).Delete(context.Background(), "latency", metav1.DeleteOptions{})
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 }
 
 // LeaseHolder is the holder the Lease names, as kubectl shows it.
@@ -383,7 +426,7 @@ func (s *kubeSUT) ProcessWhoseWritesFail() *kube.Store {
 }
 
 // ProcessOvertakenAtItsNextUpdate is a process whose next update of the
-// ConfigMap comes just after another process rewrote it, with the same
+// ConfigMap comes just after another process rewrote it, keeping its
 // data: the update is made from an old copy. Without it, the API server
 // refuses such an update only when two processes happen to race.
 func (s *kubeSUT) ProcessOvertakenAtItsNextUpdate() *kube.Store {
@@ -400,12 +443,37 @@ func (s *kubeSUT) ProcessOvertakenAtItsNextUpdate() *kube.Store {
 	return storeOver(kubernetes.NewForConfigOrDie(config), s.namespace, "overtaken")
 }
 
-// rewriteConfigMap writes the ConfigMap again with the data it holds, as
-// another process would: only its resourceVersion changes.
+// rewriteConfigMap writes the ConfigMap again with the data it holds and
+// one more label, as another tool would: its resourceVersion changes.
 func (s *kubeSUT) rewriteConfigMap() {
+	s.LabelConfigMap("rewritten", "yes")
+}
+
+// LabelConfigMap puts a label on the store's ConfigMap, as Helm or an
+// operator would.
+func (s *kubeSUT) LabelConfigMap(name, value string) {
+	configMaps := s.client.CoreV1().ConfigMaps(s.namespace)
+	configMap, err := configMaps.Get(context.Background(), "latency", metav1.GetOptions{})
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	configMap.Labels = map[string]string{name: value}
+	_, err = configMaps.Update(context.Background(), configMap, metav1.UpdateOptions{})
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+}
+
+// ConfigMapLabels are the labels on the store's ConfigMap.
+func (s *kubeSUT) ConfigMapLabels() map[string]string {
 	configMap, err := s.client.CoreV1().ConfigMaps(s.namespace).Get(context.Background(), "latency", metav1.GetOptions{})
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
-	s.ReplaceConfigMap(configMap.Data)
+	return configMap.Labels
+}
+
+// LeaseDurationSeconds is how long the Lease says it lasts, as kubectl
+// shows it.
+func (s *kubeSUT) LeaseDurationSeconds() int32 {
+	lease, err := s.client.CoordinationV1().Leases(s.namespace).Get(context.Background(), "latency", metav1.GetOptions{})
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	Expect(lease.Spec.LeaseDurationSeconds).WithOffset(1).NotTo(BeNil())
+	return *lease.Spec.LeaseDurationSeconds
 }
 
 // ReplaceConfigMap writes the store's ConfigMap with data in one update,
@@ -420,22 +488,23 @@ func (s *kubeSUT) ReplaceConfigMap(data map[string]string) {
 }
 
 type memorySUT struct {
-	objects *kubetest.Objects
-	links   map[*kube.Store]*link
+	state *kubetest.Object
+	role  *kubetest.Object
+	links map[*kube.Store]*atomic.Bool
 }
 
 // forObjectsInMemory keeps the store's objects in memory, with no API
 // server.
 func forObjectsInMemory() *memorySUT {
-	return &memorySUT{objects: kubetest.NewObjects(), links: map[*kube.Store]*link{}}
+	return &memorySUT{state: kubetest.NewObject(), role: kubetest.NewObject(), links: map[*kube.Store]*atomic.Bool{}}
 }
 
 // Process is one sender's view of the store, over a link of its own.
 func (s *memorySUT) Process(identity string) *kube.Store {
-	network := &link{objects: s.objects}
-	process, err := kube.New(network, identity, leaseTimes())
+	down := &atomic.Bool{}
+	process, err := kube.New(&link{object: s.state, down: down}, &link{object: s.role, down: down}, identity, leaseTimes())
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
-	s.links[process] = network
+	s.links[process] = down
 	return process
 }
 
@@ -445,25 +514,25 @@ func (s *memorySUT) StartAtRing(version ring.Version, receivers ...string) {
 
 // Cut stops process reaching the objects, as a sender that dies or loses
 // its network: it lets go of nothing.
-func (s *memorySUT) Cut(process *kube.Store) { s.links[process].down.Store(true) }
+func (s *memorySUT) Cut(process *kube.Store) { s.links[process].Store(true) }
 
 // Reconnect lets process reach the objects again.
-func (s *memorySUT) Reconnect(process *kube.Store) { s.links[process].down.Store(false) }
+func (s *memorySUT) Reconnect(process *kube.Store) { s.links[process].Store(false) }
 
 // GiveTheLeaseTo writes holder into the Lease, as another process taking
 // it would.
 func (s *memorySUT) GiveTheLeaseTo(holder string) {
-	lease, err := s.objects.Get(context.Background(), kube.RoleObject)
+	_, revision, err := s.role.Get(context.Background())
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
-	_, err = s.objects.Put(context.Background(), kube.RoleObject, []byte(holder), lease.Revision)
+	_, err = s.role.Put(context.Background(), []byte(holder), revision)
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 }
 
 // LeaseHolder is the holder the Lease names, empty when it was given up.
 func (s *memorySUT) LeaseHolder() string {
-	lease, err := s.objects.Get(context.Background(), kube.RoleObject)
+	holder, _, err := s.role.Get(context.Background())
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
-	return string(lease.Body)
+	return string(holder)
 }
 
 // BecomeProposer waits until process holds the role.
@@ -497,27 +566,27 @@ func (s *memorySUT) StartBecomingProposer(process *kube.Store) <-chan struct{} {
 	return holds
 }
 
-// link is one process's way to the objects: it passes every call on until
-// it is cut.
+// link is one process's way to one object: it passes every call on until
+// down, shared by the process's links, cuts it.
 type link struct {
-	objects *kubetest.Objects
-	down    atomic.Bool
+	object *kubetest.Object
+	down   *atomic.Bool
 }
 
 var errCut = errors.New("the link to the objects is cut")
 
-func (l *link) Get(ctx context.Context, which kube.Name) (kube.Object, error) {
+func (l *link) Get(ctx context.Context) (body []byte, revision string, err error) {
 	if l.down.Load() {
-		return kube.Object{}, errCut
+		return nil, "", errCut
 	}
-	return l.objects.Get(ctx, which)
+	return l.object.Get(ctx)
 }
 
-func (l *link) Put(ctx context.Context, which kube.Name, body []byte, revision string) (string, error) {
+func (l *link) Put(ctx context.Context, body []byte, revision string) (string, error) {
 	if l.down.Load() {
 		return "", errCut
 	}
-	return l.objects.Put(ctx, which, body, revision)
+	return l.object.Put(ctx, body, revision)
 }
 
-func (l *link) Changes(ctx context.Context) <-chan struct{} { return l.objects.Changes(ctx) }
+func (l *link) Changes(ctx context.Context) <-chan struct{} { return l.object.Changes(ctx) }

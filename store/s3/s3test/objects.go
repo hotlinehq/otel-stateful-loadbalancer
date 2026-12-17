@@ -11,11 +11,11 @@ import (
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store/s3"
 )
 
-// Bucket is a fake bucket in memory: the S3 store's two calls, s3.Objects,
+// Objects is a fake bucket in memory: the S3 store's two calls, s3.Objects,
 // with no network in between. Like S3, it gives each stored copy an ETag
 // that changes with its content. Server serves one over HTTP, for a store
 // in another process.
-type Bucket struct {
+type Objects struct {
 	lock    sync.Mutex
 	objects map[string]s3.Object
 	// ignoreConditions writes as a service that does not know the
@@ -23,12 +23,12 @@ type Bucket struct {
 	ignoreConditions bool
 }
 
-// NewBucket gives an empty bucket.
-func NewBucket() *Bucket { return &Bucket{objects: map[string]s3.Object{}} }
+// NewObjects gives an empty bucket.
+func NewObjects() *Objects { return &Objects{objects: map[string]s3.Object{}} }
 
 // Get reads the object at key; when its ETag is still unless, it gives
 // that ETag alone, with no body.
-func (b *Bucket) Get(_ context.Context, key, unless string) (s3.Object, error) {
+func (b *Objects) Get(_ context.Context, key, unless string) (s3.Object, error) {
 	b.lock.Lock()
 	defer b.lock.Unlock()
 	object, ok := b.objects[key]
@@ -43,7 +43,7 @@ func (b *Bucket) Get(_ context.Context, key, unless string) (s3.Object, error) {
 
 // Put writes body at key only if the object's ETag is still etag, or,
 // with etag empty, only if there is none.
-func (b *Bucket) Put(_ context.Context, key string, body []byte, etag string) (string, error) {
+func (b *Objects) Put(_ context.Context, key string, body []byte, etag string) (string, error) {
 	b.lock.Lock()
 	defer b.lock.Unlock()
 	object, exists := b.objects[key]
@@ -54,7 +54,7 @@ func (b *Bucket) Put(_ context.Context, key string, body []byte, etag string) (s
 }
 
 // Object is the object at key and whether it exists.
-func (b *Bucket) Object(key string) ([]byte, bool) {
+func (b *Objects) Object(key string) ([]byte, bool) {
 	b.lock.Lock()
 	defer b.lock.Unlock()
 	object, ok := b.objects[key]
@@ -63,13 +63,13 @@ func (b *Bucket) Object(key string) ([]byte, bool) {
 
 // Write writes the object at key as someone editing the bucket by hand
 // would: blindly, with no condition.
-func (b *Bucket) Write(key string, body []byte) {
+func (b *Objects) Write(key string, body []byte) {
 	b.lock.Lock()
 	defer b.lock.Unlock()
 	b.write(key, body)
 }
 
-func (b *Bucket) write(key string, body []byte) string {
+func (b *Objects) write(key string, body []byte) string {
 	object := s3.Object{Body: body, ETag: etagOf(body)}
 	b.objects[key] = object
 	return object.ETag
@@ -77,7 +77,7 @@ func (b *Bucket) write(key string, body []byte) string {
 
 // IgnoreConditions makes every write blind, as a service that does not
 // know If-Match and If-None-Match is.
-func (b *Bucket) IgnoreConditions() {
+func (b *Objects) IgnoreConditions() {
 	b.lock.Lock()
 	defer b.lock.Unlock()
 	b.ignoreConditions = true

@@ -120,7 +120,8 @@ func forKubernetes(work string) (*ringSUT, error) {
 	}
 	var reader *kube.Store
 	if err == nil {
-		reader, err = kube.New(kube.NewCluster(client, namespace, storeName), "e2e-reader", kube.LeaseTimes{Duration: readerLease, RetryPeriod: time.Second})
+		reader, err = kube.New(kube.NewConfigMap(client, namespace, storeName), kube.NewLease(client, namespace, storeName, int32(readerLease/time.Second)), "e2e-reader",
+			kube.LeaseTimes{Duration: readerLease, RetryPeriod: time.Second})
 	}
 	kubeconfig := filepath.Join(work, "kubeconfig")
 	if err == nil {

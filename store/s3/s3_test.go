@@ -416,7 +416,7 @@ type s3SUT struct {
 	server *s3test.Server
 	// inMemory, when set, is the bucket every process uses directly, in
 	// place of the server.
-	inMemory *s3test.Bucket
+	inMemory *s3test.Objects
 	// writer is the process StartAtRing wrote with: it has checked the
 	// service's conditional writes already.
 	writer *s3.Store
@@ -451,7 +451,7 @@ func fixedKeys(context.Context) (sigv4.Keys, error) {
 // forS3InMemory has every process use one bucket in memory, with no
 // service and no network.
 func forS3InMemory() *s3SUT {
-	return &s3SUT{inMemory: s3test.NewBucket(), links: map[*s3.Store]*link{}}
+	return &s3SUT{inMemory: s3test.NewObjects(), links: map[*s3.Store]*link{}}
 }
 
 // Process is one sender's view of the store, over a network of its own.

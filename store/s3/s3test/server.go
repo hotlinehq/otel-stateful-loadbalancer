@@ -1,6 +1,6 @@
 // Package s3test is a fake S3 service for tests (docs/decisions/scaffold.md,
-// decision 9; store decision 29): Bucket, the store's two calls in memory,
-// and Server, which serves a Bucket over HTTP. The server answers, over
+// decision 9; store decision 29): Objects, the store's two calls in memory,
+// and Server, which serves an Objects over HTTP. The server answers, over
 // plain HTTP and with
 // path-style addresses (/bucket/key), only the calls the S3 store makes:
 // GET of an object, with If-None-Match, and PUT of an object, with
@@ -35,7 +35,7 @@ type Server struct {
 	keyID  string
 	token  string
 
-	objects *Bucket
+	objects *Objects
 
 	lock sync.Mutex
 	// refusals is how many of the next conditional writes answer refusal
@@ -54,7 +54,7 @@ type Server struct {
 // calls signed with keyID and, when token is not empty, that session
 // token. Close stops it.
 func Start(bucket, keyID, token string) *Server {
-	s := &Server{bucket: bucket, keyID: keyID, token: token, objects: NewBucket()}
+	s := &Server{bucket: bucket, keyID: keyID, token: token, objects: NewObjects()}
 	s.server = httptest.NewServer(http.HandlerFunc(s.serve))
 	return s
 }
