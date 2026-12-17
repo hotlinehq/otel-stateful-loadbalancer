@@ -42,6 +42,12 @@ var _ = Describe("Signing a request", func() {
 		Expect(sut.Header("X-Amz-Content-Sha256")).To(Equal("44ce7dd67c959e0d3524ffac1771dfbba87d2b6b4b4e99e42034a8b803f8b072"))
 	})
 
+	It("keeps exactly letters, digits and - . _ ~ as they are, and escapes the characters just outside each range", func() {
+		sut.Request(http.MethodGet, "https://examplebucket.s3.amazonaws.com/%40AZ%5B%60az%7B%2F09%3A-._~", "")
+		sut.Sign()
+		Expect(sut.SentPath()).To(Equal("/%40AZ%5B%60az%7B/09%3A-._~"))
+	})
+
 	It("signs AWS's example of listing objects, with its query sorted", func() {
 		sut.Request(http.MethodGet, "https://examplebucket.s3.amazonaws.com/?prefix=J&max-keys=2", "")
 		sut.Sign()
