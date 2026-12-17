@@ -10,8 +10,11 @@ MODULES = . exporter/statefulloadbalancingexporter extension/ringguardextension 
 # fake S3 service in store/s3/s3test by the S3 store's.
 CORE = github.com/hotlinehq/otel-stateful-loadbalancer
 BUILDER = $(shell go env GOPATH)/bin/builder
+# govulncheck, Go's own vulnerability scanner, pinned by version and
+# built with our pinned Go, as it reads code that needs that Go.
+GOVULNCHECK = GOTOOLCHAIN=go$(GO_LINE) go run golang.org/x/vuln/cmd/govulncheck@v1.11.0
 
-.PHONY: test cover lint ocb-check contrib image upstream builder manifest-check tla-break tla-safety tla-check tla-trace load load-build load-collector load-k6 load-runner load-test load-compare
+.PHONY: test cover lint vulncheck vulncheck-collector ocb-check collector image builder manifest-check tla-break tla-safety tla-check tla-trace load load-build load-collector load-k6 load-runner load-test load-compare
 
 # test runs every module's tests with the race detector, on every pull
 # request (Peter, 2026-12-09, Q2), and gathers coverage in cover.out.
@@ -46,6 +49,19 @@ lint:
 	go run github.com/fe3dback/go-arch-lint@v1.19.3 check --project-path .
 	for m in $(MODULES); do (cd $$m && go vet ./... && golangci-lint run ./...) || exit 1; done
 
+# vulncheck checks every module's code against Go's list of known
+# vulnerabilities, on every pull request (Peter, 2026-12-17). It fails when
+# our code can reach a vulnerable function; a vulnerable library whose bad
+# function is never called is only listed.
+vulncheck:
+	for m in $(MODULES); do (cd $$m && $(GOVULNCHECK) ./...) || exit 1; done
+
+# vulncheck-collector checks the image's Collector for GOARCH, built by
+# `make collector`, the same way. It reads the finished program, so it sees
+# the libraries of every component in it, not only ours.
+vulncheck-collector:
+	$(GOVULNCHECK) -mode binary dist/linux_$$(go env GOARCH)/otelcol-stateful-loadbalancer
+
 builder:
 	go install go.opentelemetry.io/collector/cmd/builder@v$(COLLECTOR_VERSION)
 
@@ -60,30 +76,24 @@ ocb-check: builder
 	grep -q 'name: ring_guard' distro/_build/ocb-check/components.txt
 	echo "the outside build has the stateful_loadbalancing exporter and the ring_guard extension"
 
-# upstream checks out contrib's releases repository at the pinned tag in
-# _upstream and prepares the OBI source folder that contrib's list needs.
-upstream:
-	test -d _upstream || git clone --quiet --depth 1 --branch v$(COLLECTOR_VERSION) \
-		https://github.com/open-telemetry/opentelemetry-collector-releases _upstream
-	test -d _upstream/internal/obi-src || (cd _upstream && bash scripts/prepare-obi.sh otelcol-contrib)
-
-# contrib builds our image's Collector for GOARCH (default: this machine)
+# collector builds our image's Collector for GOARCH (default: this machine)
 # into dist/linux_<arch>.
-contrib: builder upstream
+collector: builder
 	mkdir -p distro/_build dist/linux_$$(go env GOARCH)
 	cd distro && GOWORK=off CGO_ENABLED=0 GOOS=linux $(BUILDER) --config manifest.yaml
-	cp distro/_build/contrib/otelcol-contrib-stateful-loadbalancer dist/linux_$$(go env GOARCH)/
+	cp distro/_build/collector/otelcol-stateful-loadbalancer dist/linux_$$(go env GOARCH)/
 
 # image builds the image from the programs in dist/linux_amd64 and
-# dist/linux_arm64 (GOARCH=amd64 make contrib, GOARCH=arm64 make contrib).
+# dist/linux_arm64 (GOARCH=amd64 make collector, GOARCH=arm64 make collector).
 # The image compiles nothing itself.
 image:
-	docker buildx build -f distro/Dockerfile --platform linux/amd64,linux/arm64 -t otelcol-contrib-stateful-loadbalancer .
+	docker buildx build -f distro/Dockerfile --platform linux/amd64,linux/arm64 -t otelcol-stateful-loadbalancer .
 
-# manifest-check fails when distro/manifest.yaml is not what the script makes.
+# manifest-check fails when the versions in distro/manifest.yaml are not
+# contrib's own at the pinned release.
 manifest-check:
 	bash .github/scripts/update-collector.sh
-	git diff --exit-code distro/manifest.yaml distro/config.yaml
+	git diff --exit-code distro/manifest.yaml
 
 # tla-break runs the model checks that break one rule on purpose; each must
 # find two writers (docs/tla/README.md). Most take seconds; blindWrite and

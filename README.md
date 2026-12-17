@@ -266,7 +266,7 @@ Never force-delete a receiver pod (`kubectl delete pod --force --grace-period=0`
 
 ## The image
 
-`ghcr.io/hotlinehq/otelcol-contrib-stateful-loadbalancer:edge`, for amd64 and arm64: the stock OpenTelemetry Collector Contrib, same components and default config, plus this exporter and the `ring_guard` extension. Built from every change to main, signed with cosign, with an SBOM and build provenance. Each build's run page also keeps the SBOM as a CycloneDX file per platform, under Artifacts.
+`ghcr.io/hotlinehq/otelcol-stateful-loadbalancer:edge`, for amd64 and arm64: an OpenTelemetry Collector with this exporter, the `ring_guard` extension and the components a load-balancing tier uses (the list and why: [docs/decisions/scaffold.md](docs/decisions/scaffold.md), decision 5). Its default config only shows that it starts (`otlp` in, `debug` out); pass your own with `--config`. Built from every change to main, checked with govulncheck, signed with cosign, with an SBOM and build provenance. Each build's run page also keeps the SBOM as a CycloneDX file per platform, under Artifacts.
 
 ## Working on it
 
@@ -275,7 +275,8 @@ make test        # every module, with the race detector
 make cover       # every function 100% covered
 make lint        # golangci-lint and the repository's own checks
 make ocb-check   # build an outside Collector with the builder
-make contrib     # build the image's Collector for this machine
+make collector   # build the image's Collector for this machine
+make vulncheck   # Go's vulnerability scanner over every module
 make tla-break   # the model checks that must find a broken rule
 make tla-safety  # the model checks of the real algorithm (hours)
 make tla-check CONFIG=break-blindWrite.cfg   # one model check

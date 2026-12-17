@@ -1,4 +1,4 @@
 *
-!dist/linux_amd64/otelcol-contrib-stateful-loadbalancer
-!dist/linux_arm64/otelcol-contrib-stateful-loadbalancer
+!dist/linux_amd64/otelcol-stateful-loadbalancer
+!dist/linux_arm64/otelcol-stateful-loadbalancer
 !distro/config.yaml
