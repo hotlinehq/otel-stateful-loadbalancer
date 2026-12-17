@@ -94,7 +94,7 @@ var _ = Describe("The proposer lease", func() {
 		Expect(leaseTimes().Check()).To(Succeed())
 	})
 
-	It("reports a lease it cannot reach, once while the failure stays the same", func() {
+	It("reports a lease it cannot reach once while it stays unreachable, though each failure reads differently", func() {
 		process := sut.Process("first")
 		sut.Cut(process)
 		sut.StartBecomingProposer(process)
@@ -102,13 +102,23 @@ var _ = Describe("The proposer lease", func() {
 		Expect(sut.Reports(process)()).To(HaveExactElements(MatchError(errCut)))
 	})
 
-	It("reports a write that fails, and a new failure after another one", func() {
+	It("reports a write that fails", func() {
 		process := sut.Process("first")
-		sut.Cut(process)
-		sut.StartBecomingProposer(process)
-		Eventually(sut.Reports(process)).Should(HaveLen(1))
 		sut.FailWrites(process)
-		Eventually(sut.Reports(process)).Should(HaveExactElements(MatchError(errCut), MatchError(errWriteFailed)))
+		sut.StartBecomingProposer(process)
+		Eventually(sut.Reports(process)).Should(HaveExactElements(MatchError(errWriteFailed)))
+	})
+
+	It("reports a failure again when it comes back after a try that went through", func() {
+		sut.BecomeProposer(sut.Process("first"))
+		waiting := sut.Process("second")
+		sut.Cut(waiting)
+		sut.StartBecomingProposer(waiting)
+		Eventually(sut.Reports(waiting)).Should(HaveLen(1))
+		sut.Reconnect(waiting)
+		sut.WaitForReads(waiting, 2)
+		sut.Cut(waiting)
+		Eventually(sut.Reports(waiting)).Should(HaveLen(2))
 	})
 
 	It("does not report a write lost to another process, which is how taking the role works", func() {
@@ -157,6 +167,13 @@ func (s *leaseSUT) become(ctx context.Context, process string, times store.Lease
 // Reports are the failures process was told of, oldest first.
 func (s *leaseSUT) Reports(process string) func() []error {
 	return s.links[process].reported
+}
+
+// WaitForReads waits until process has read the lease n more times.
+func (s *leaseSUT) WaitForReads(process string, n int32) {
+	link := s.links[process]
+	from := link.reads.Load()
+	Eventually(link.reads.Load).WithOffset(1).Should(BeNumerically(">=", from+n))
 }
 
 // Reads counts the reads of the lease process made.
@@ -332,7 +349,9 @@ func (l *leaseLink) reported() []error {
 func (l *leaseLink) Get(ctx context.Context) (holder []byte, tag string, err error) {
 	l.reads.Add(1)
 	if l.down.Load() {
-		return nil, "", errCut
+		// Each failure reads differently, as a service's answer that names
+		// its request does.
+		return nil, "", fmt.Errorf("%w: call %d", errCut, l.reads.Load())
 	}
 	return l.record.Get(ctx)
 }

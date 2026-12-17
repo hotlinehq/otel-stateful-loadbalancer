@@ -57,11 +57,11 @@ func (t LeaseTimes) Check() error {
 // BecomeProposer waits until this process holds the role in lease, named
 // holder. The context it returns ends when the role is lost: another
 // process wrote the lease, or a renewal failed or came too late. Ending
-// ctx gives the role up at once. While it waits, report is told of a read
-// or write of the lease that fails, such as one refused for a missing
-// permission, once until the failure changes (review Q2, Peter,
-// 2026-12-17); a write lost to another process is how taking the role
-// works, and is not told.
+// ctx gives the role up at once. While it waits, report, which must not
+// be nil, is told when reads or writes of the lease start to fail, such
+// as for a missing permission: once for each run of failures, until a
+// try goes through (review Q2, Peter, 2026-12-17). A write lost to
+// another process is how taking the role works, and is not told.
 func BecomeProposer(ctx context.Context, lease Lease, holder []byte, times LeaseTimes, report func(error)) (context.Context, error) {
 	if err := times.Check(); err != nil {
 		return nil, err
@@ -122,8 +122,9 @@ func renewLease(ctx context.Context, lease Lease, holder []byte, tag string, dea
 // otherwise take a free role, then give it up at once, again and again.
 func takeLease(ctx context.Context, lease Lease, holder []byte, times LeaseTimes, report func(error)) (string, time.Time, error) {
 	var last lastSeen
-	// reported is the failure last told, so the same one is told once.
-	reported := ""
+	// failing is whether the last try failed, so a run of failures is told
+	// once, however each reads: a service's answer may name its request.
+	failing := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return "", time.Time{}, err
@@ -133,9 +134,14 @@ func takeLease(ctx context.Context, lease Lease, holder []byte, times LeaseTimes
 		if taken {
 			return tag, sent, nil
 		}
-		if err != nil && !errors.Is(err, ErrConflict) && err.Error() != reported {
+		switch {
+		// A try that went through, even to lose to another process, ends
+		// a run of failures.
+		case err == nil, errors.Is(err, ErrConflict):
+			failing = false
+		case !failing:
 			report(err)
-			reported = err.Error()
+			failing = true
 		}
 		last = seen
 		select {
