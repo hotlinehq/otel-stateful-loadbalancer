@@ -63,8 +63,9 @@ func (m *Memory) Swap(_ context.Context, from, to State) error {
 	return nil
 }
 
-// BecomeProposer waits for the role; it is given up when ctx ends.
-func (m *Memory) BecomeProposer(ctx context.Context) (context.Context, error) {
+// BecomeProposer waits for the role; it is given up when ctx ends. Its
+// waits never fail, so report is never told of anything.
+func (m *Memory) BecomeProposer(ctx context.Context, _ func(error)) (context.Context, error) {
 	select {
 	case m.proposer <- struct{}{}:
 	case <-ctx.Done():

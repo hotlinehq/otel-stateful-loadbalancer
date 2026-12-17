@@ -57,6 +57,11 @@ var _ = Describe("The fake Kubernetes API server", func() {
 		Expect(sut.Send(http.MethodDelete, "/api/v1/namespaces/ring/configmaps/latency", "")).To(Equal("NotFound"))
 	})
 
+	It("keeps the version of an update that changes nothing, as the real server does", func() {
+		created := sut.CreateConfigMap("latency")
+		Expect(sut.UpdateConfigMap("latency")).To(Equal(created))
+	})
+
 	It("replays the changes after a version to a watch that starts from it", func() {
 		from := sut.CreateConfigMap("latency")
 		sut.CreateConfigMap("other")
@@ -96,6 +101,14 @@ func (s *serverSUT) CreateConfigMap(name string) string {
 	var created corev1.ConfigMap
 	Expect(json.Unmarshal(s.do(http.MethodPost, "/api/v1/namespaces/ring/configmaps", configMap(name)), &created)).WithOffset(1).To(Succeed())
 	return created.ResourceVersion
+}
+
+// UpdateConfigMap writes one in namespace ring again, unchanged, and
+// gives the version it then has.
+func (s *serverSUT) UpdateConfigMap(name string) string {
+	var updated corev1.ConfigMap
+	Expect(json.Unmarshal(s.do(http.MethodPut, "/api/v1/namespaces/ring/configmaps/"+name, configMap(name)), &updated)).WithOffset(1).To(Succeed())
+	return updated.ResourceVersion
 }
 
 // FirstWatchedFrom starts a watch from version and gives its first event

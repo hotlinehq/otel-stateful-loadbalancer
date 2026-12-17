@@ -36,17 +36,17 @@ func (s *Store) Watch(ctx context.Context) (<-chan store.State, error) {
 			}
 			// A failed read, or a state it cannot read, is tried again at
 			// the next tick.
-			read, err := s.get(ctx, s.statePath, etag)
-			if err != nil || read.etag == etag {
+			read, err := s.objects.Get(ctx, s.statePath, etag)
+			if err != nil || read.ETag == etag {
 				continue
 			}
 			next := store.State{}
-			if read.etag != "" {
-				if next, err = parse(read.body); err != nil {
+			if read.ETag != "" {
+				if next, err = parse(read.Body); err != nil {
 					continue
 				}
 			}
-			etag = read.etag
+			etag = read.ETag
 			if store.Equal(next, last) {
 				continue
 			}

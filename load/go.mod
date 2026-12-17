@@ -5,7 +5,7 @@ go 1.27.5
 replace github.com/hotlinehq/otel-stateful-loadbalancer => ../
 
 require (
-	github.com/hotlinehq/otel-stateful-loadbalancer v0.0.0-20261211205643-ecee3e282262
+	github.com/hotlinehq/otel-stateful-loadbalancer v0.1.0
 	github.com/onsi/ginkgo/v2 v2.37.0
 	github.com/onsi/gomega v1.45.0
 	go.opentelemetry.io/collector/pdata v1.72.0

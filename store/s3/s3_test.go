@@ -34,6 +34,14 @@ var _ = Describe("The S3 store", func() {
 		return storetest.Subject{Store: sut.Process(), SecondProcess: sut.Process()}
 	})
 
+	Context("over a bucket in memory, with no network", func() {
+		storetest.ItKeepsTheStorePromises(func() storetest.Subject {
+			sut := forS3InMemory()
+			sut.StartAtRing(8, "r-0", "r-1", "r-2")
+			return storetest.Subject{Store: sut.Process(), SecondProcess: sut.Process()}
+		})
+	})
+
 	Context("with no ring written yet", func() {
 		var sut *s3SUT
 		BeforeEach(func() { sut = forS3() })
@@ -300,6 +308,11 @@ var _ = Describe("The S3 store", func() {
 			Expect(held.Done()).To(BeClosed())
 		})
 
+		It("does not hold the role when the service answers a lease write with no ETag, as the next renewal would have no condition to rest on", func() {
+			holds := sut.StartBecomingProposer(sut.ProcessWithoutETagsOnWrites())
+			Consistently(holds).WithTimeout(10 * testLease().RetryPeriod).ShouldNot(BeClosed())
+		})
+
 		It("has given the lease up by the time it tells the holder the role ended", func() {
 			held, resign := sut.BecomeProposerUntilResigned(sut.Process())
 			resign()
@@ -406,6 +419,9 @@ var (
 
 type s3SUT struct {
 	server *s3test.Server
+	// inMemory, when set, is the bucket every process uses directly, in
+	// place of the server.
+	inMemory *s3test.Objects
 	// writer is the process StartAtRing wrote with: it has checked the
 	// service's conditional writes already.
 	writer *s3.Store
@@ -437,8 +453,19 @@ func fixedKeys(context.Context) (sigv4.Keys, error) {
 	return sigv4.Keys{ID: keyID, Secret: "test-secret"}, nil
 }
 
+// forS3InMemory has every process use one bucket in memory, with no
+// service and no network.
+func forS3InMemory() *s3SUT {
+	return &s3SUT{inMemory: s3test.NewObjects(), links: map[*s3.Store]*link{}}
+}
+
 // Process is one sender's view of the store, over a network of its own.
 func (s *s3SUT) Process() *s3.Store {
+	if s.inMemory != nil {
+		process, err := s3.New(s.inMemory, statePath, testLease(), testReadEvery)
+		Expect(err).WithOffset(1).NotTo(HaveOccurred())
+		return process
+	}
 	return s.processOver(&link{}, s.bucket())
 }
 
@@ -452,7 +479,7 @@ func (s *s3SUT) UnreachableProcess() *s3.Store {
 // ProcessWithoutKeys is a process that cannot get keys to sign with.
 func (s *s3SUT) ProcessWithoutKeys() *s3.Store {
 	noKeys := func(context.Context) (sigv4.Keys, error) { return sigv4.Keys{}, errNoKeys }
-	process, err := s3.New(&http.Client{Transport: &link{}}, s.bucket(), statePath, noKeys, testLease(), testReadEvery)
+	process, err := newStore(&http.Client{Transport: &link{}}, s.bucket(), statePath, noKeys, testLease(), testReadEvery)
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	return process
 }
@@ -460,7 +487,7 @@ func (s *s3SUT) ProcessWithoutKeys() *s3.Store {
 // ProcessWithAnswersCutOff is a process whose every answer breaks off
 // in its body.
 func (s *s3SUT) ProcessWithAnswersCutOff() *s3.Store {
-	process, err := s3.New(&http.Client{Transport: cutOff{}}, s.bucket(), statePath, fixedKeys, testLease(), testReadEvery)
+	process, err := newStore(&http.Client{Transport: cutOff{}}, s.bucket(), statePath, fixedKeys, testLease(), testReadEvery)
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	return process
 }
@@ -470,7 +497,7 @@ func (s *s3SUT) ProcessWithAnswersCutOff() *s3.Store {
 func (s *s3SUT) Kill(process *s3.Store) { s.links[process].down.Store(true) }
 
 func (s *s3SUT) TryMakeWithTimes(lease s3.LeaseTimes, readEvery time.Duration) error {
-	_, err := s3.New(http.DefaultClient, s.bucket(), statePath, fixedKeys, lease, readEvery)
+	_, err := newStore(http.DefaultClient, s.bucket(), statePath, fixedKeys, lease, readEvery)
 	return err
 }
 
@@ -500,8 +527,14 @@ func (s *s3SUT) ProcessWithoutETags() *s3.Store {
 	return s.processOver(&link{dropETags: true}, s.bucket())
 }
 
+// ProcessWithoutETagsOnWrites is a process whose service answers its
+// writes with no ETag, though its reads with one.
+func (s *s3SUT) ProcessWithoutETagsOnWrites() *s3.Store {
+	return s.processOver(&link{dropWriteETags: true}, s.bucket())
+}
+
 func (s *s3SUT) processOver(network *link, where s3.Bucket) *s3.Store {
-	process, err := s3.New(&http.Client{Transport: network}, where, statePath, fixedKeys, testLease(), testReadEvery)
+	process, err := newStore(&http.Client{Transport: network}, where, statePath, fixedKeys, testLease(), testReadEvery)
 	Expect(err).WithOffset(2).NotTo(HaveOccurred())
 	s.links[process] = network
 	return process
@@ -512,14 +545,14 @@ func (s *s3SUT) processOver(network *link, where s3.Bucket) *s3.Store {
 func (s *s3SUT) Stall(process *s3.Store) { s.links[process].stalled.Store(true) }
 
 func (s *s3SUT) TryMakeAt(path string) error {
-	_, err := s3.New(http.DefaultClient, s.bucket(), path, fixedKeys, testLease(), testReadEvery)
+	_, err := newStore(http.DefaultClient, s.bucket(), path, fixedKeys, testLease(), testReadEvery)
 	return err
 }
 
 func (s *s3SUT) TryMakeWithEndpoint(endpoint string) error {
 	where := s.bucket()
 	where.Endpoint = endpoint
-	_, err := s3.New(http.DefaultClient, where, statePath, fixedKeys, testLease(), testReadEvery)
+	_, err := newStore(http.DefaultClient, where, statePath, fixedKeys, testLease(), testReadEvery)
 	return err
 }
 
@@ -653,7 +686,7 @@ func (s *s3SUT) WatchIn(process *s3.Store) <-chan store.State {
 // ProcessReadingHourly is a process whose watches read the state on their
 // own only once an hour.
 func (s *s3SUT) ProcessReadingHourly() *s3.Store {
-	process, err := s3.New(&http.Client{Transport: &link{}}, s.bucket(), statePath, fixedKeys, testLease(), time.Hour)
+	process, err := newStore(&http.Client{Transport: &link{}}, s.bucket(), statePath, fixedKeys, testLease(), time.Hour)
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	return process
 }
@@ -678,7 +711,7 @@ func (s *s3SUT) BecomeProposer(process *s3.Store) context.Context {
 func (s *s3SUT) BecomeProposerUntilResigned(process *s3.Store) (context.Context, context.CancelFunc) {
 	ctx, resign := context.WithCancel(context.Background())
 	DeferCleanup(resign)
-	held, err := process.BecomeProposer(ctx)
+	held, err := process.BecomeProposer(ctx, func(error) {})
 	Expect(err).WithOffset(2).NotTo(HaveOccurred())
 	return held, resign
 }
@@ -691,7 +724,7 @@ func (s *s3SUT) StartBecomingProposer(process *s3.Store) <-chan struct{} {
 	holds := make(chan struct{})
 	go func() {
 		defer GinkgoRecover()
-		if _, err := process.BecomeProposer(ctx); err == nil {
+		if _, err := process.BecomeProposer(ctx, func(error) {}); err == nil {
 			close(holds)
 		}
 	}()
@@ -712,7 +745,7 @@ func (s *s3SUT) AuthorizationCalled(where s3.Bucket) string {
 // answers that the object does not exist.
 func (s *s3SUT) firstCall(where s3.Bucket) *http.Request {
 	recorder := &recorder{}
-	process, err := s3.New(&http.Client{Transport: recorder}, where, statePath, fixedKeys, testLease(), testReadEvery)
+	process, err := newStore(&http.Client{Transport: recorder}, where, statePath, fixedKeys, testLease(), testReadEvery)
 	Expect(err).WithOffset(2).NotTo(HaveOccurred())
 	_, err = process.Read(context.Background())
 	Expect(err).WithOffset(2).NotTo(HaveOccurred())
@@ -728,6 +761,7 @@ type link struct {
 	refuseUnconditional bool
 	failIfMatch         bool
 	dropETags           bool
+	dropWriteETags      bool
 }
 
 func (l *link) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -744,7 +778,7 @@ func (l *link) RoundTrip(r *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	if l.dropETags {
+	if l.dropETags || l.dropWriteETags && r.Method == http.MethodPut {
 		answer.Header.Del("ETag")
 	}
 	if l.stalled.Load() {
@@ -783,4 +817,16 @@ func (r *recorder) first() *http.Request {
 	r.lock.Lock()
 	defer r.lock.Unlock()
 	return r.calls[0]
+}
+
+// newStore is the store at path in where, over a real Service calling
+// through client.
+func newStore(client *http.Client, where s3.Bucket, path string, keys func(context.Context) (sigv4.Keys, error),
+	lease s3.LeaseTimes, readEvery time.Duration,
+) (*s3.Store, error) {
+	service, err := s3.NewService(client, where, keys)
+	if err != nil {
+		return nil, err
+	}
+	return s3.New(service, path, lease, readEvery)
 }

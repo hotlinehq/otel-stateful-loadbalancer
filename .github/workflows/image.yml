@@ -1,22 +1,33 @@
-# On every push to main: builds our Collector, the components a load-balancing
-# tier uses with this repository's exporter (distro/manifest.yaml), for amd64
-# and arm64, puts both in one image, checks it, and pushes it to ghcr.io as
-# edge and sha-<commit>, with
-# an SBOM (also saved as a file on each run), build provenance and a keyless cosign signature, as Hotline's
-# image (Peter, 2026-12-09, docs/decisions/scaffold.md). No release tags
-# yet. A by-hand run on another branch builds and checks, but pushes nothing.
+# On every push to main and every release tag (v1.2.3): builds our
+# Collector, the components a load-balancing tier uses with this
+# repository's exporter (distro/manifest.yaml), for amd64 and arm64, puts
+# both in one image, checks it, and pushes it to ghcr.io, with an SBOM
+# (also saved as a file on each run), build provenance and a keyless cosign
+# signature, as Hotline's image (Peter, 2026-12-09,
+# docs/decisions/scaffold.md). Main pushes edge and sha-<commit>, and
+# replaces the GitHub Release named edge, a pre-release with the newest
+# SBOMs. A tag v1.2.3 pushes 1.2.3, 1.2 and latest, and makes the GitHub
+# Release v1.2.3 with generated notes and the SBOMs (release questions Q1
+# to Q5, Peter, 2026-12-17; docs/releasing.md). The program reports the
+# tag's version, or 0.0.0-edge.<commit> on main. A by-hand run on another
+# branch builds and checks, but publishes nothing.
 name: image
 on:
   push:
     branches: [main]
+    tags: ['v*']
   workflow_dispatch:
 permissions:
   contents: read
 env:
   IMAGE: ghcr.io/hotlinehq/otelcol-stateful-loadbalancer
-# One push at a time, so two main pushes cannot swap the edge tag.
+  # Only main and release tags publish anything.
+  PUBLISH: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
+# One main push at a time, so two cannot swap the edge tag. A release tag
+# runs in a group of its own: a waiting run is dropped when a newer one
+# joins its group, and a merge must never drop a release.
 concurrency:
-  group: image
+  group: image-${{ github.ref }}
   cancel-in-progress: false
 jobs:
   collector:
@@ -36,12 +47,25 @@ jobs:
           go-version: '1.27.5'
           check-latest: false
           cache: false
+      # The version the program reports: the tag without its v, or
+      # 0.0.0-edge.<commit> off a tag.
       - name: build the Collector with the exporter
-        run: make collector
-      - name: the program has the exporter
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -eu
+          version="0.0.0-edge.${GITHUB_SHA::7}"
+          if [ "$REF_TYPE" = tag ]; then version="${REF_NAME#v}"; fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          make collector VERSION="$version"
+      - name: the program has the exporter and reports the version
         # A block, because a plain YAML value cannot hold ": " (in the grep).
         run: |
-          dist/linux_${{ matrix.arch }}/otelcol-stateful-loadbalancer components | grep -q 'name: stateful_loadbalancing'
+          set -eu
+          program=dist/linux_${{ matrix.arch }}/otelcol-stateful-loadbalancer
+          "$program" components | grep -q 'name: stateful_loadbalancing'
+          "$program" --version | grep -qF "version $VERSION"
       # Go's vulnerability scanner over the finished program, so the
       # libraries of every component count, not only ours (Peter,
       # 2026-12-17). No image is made while a known vulnerable function is
@@ -74,6 +98,8 @@ jobs:
   image:
     needs: collector
     runs-on: ubuntu-24.04
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
     permissions:
       contents: read
       packages: write   # push to ghcr.io
@@ -89,13 +115,23 @@ jobs:
           name: collector-arm64
           path: dist/linux_arm64
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      # Which Collector release is inside, for the image's description (release
+      # question Q2).
+      - name: read the pinned Collector release
+        run: grep '^COLLECTOR_VERSION=' .github/scripts/collector.env >> "$GITHUB_ENV"
+      # A release tag v1.2.3 gives 1.2.3, 1.2 and latest; a pre-release
+      # such as v1.3.0-rc.1 gives only its own name.
       - id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
           images: ${{ env.IMAGE }}
           tags: |
             type=edge,branch=main
-            type=sha,prefix=sha-,format=short
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-,format=short,enable=${{ github.ref_type != 'tag' }}
+          labels: |
+            org.opencontainers.image.description=OpenTelemetry Collector ${{ env.COLLECTOR_VERSION }} with the stateful load balancer
       # Both platforms, with the SBOM and provenance, saved as one OCI file,
       # so the very file that is checked is the one pushed.
       - name: build both platforms
@@ -126,7 +162,7 @@ jobs:
           test "$(docker inspect collector --format '{{.Config.User}}')" = "65532:65532"
           docker rm -f collector
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        if: github.ref == 'refs/heads/main'
+        if: env.PUBLISH == 'true'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -135,7 +171,7 @@ jobs:
       # --preserve-digests fails rather than change the image.
       - id: push
         name: push the image to ghcr.io
-        if: github.ref == 'refs/heads/main'
+        if: env.PUBLISH == 'true'
         env:
           TAGS: ${{ steps.meta.outputs.tags }}
         run: |
@@ -145,14 +181,14 @@ jobs:
           done
           echo "digest=$(cat digest)" >> "$GITHUB_OUTPUT"
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-        if: github.ref == 'refs/heads/main'
+        if: env.PUBLISH == 'true'
       # The public transparency log (Rekor) sometimes answers 500 for a
       # while (2026-12-11: three pushes to main failed here), so signing
       # tries 5 times over about 8 minutes before it fails the job. A
       # signature that never lands still fails: the image is not trusted
       # unsigned.
       - name: sign the image
-        if: github.ref == 'refs/heads/main'
+        if: env.PUBLISH == 'true'
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
         run: |
@@ -170,3 +206,44 @@ jobs:
           done
           echo "::error::signing failed 5 times; the transparency log may be down"
           exit 1
+
+  # The GitHub Release with the two SBOM files: v1.2.3 for a release tag,
+  # with GitHub's generated notes; edge for main, replaced on every push.
+  release:
+    needs: image
+    if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write   # make the release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: sbom-*
+          path: sboms
+          merge-multiple: true
+      - name: publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -eu
+          contrib=$(grep '^COLLECTOR_VERSION=' .github/scripts/collector.env | cut -d= -f2)
+          notes="Image: \`${IMAGE}@${DIGEST}\`, signed with cosign. OpenTelemetry Collector ${contrib} with the stateful load balancer and the components a load-balancing tier uses, for linux/amd64 and linux/arm64. The SBOMs (the list of libraries inside, CycloneDX) are attached."
+          if [ "$REF_TYPE" = tag ]; then
+            # A version with a pre-release part, such as v0.2.0-rc.1, is a
+            # pre-release, never the latest release.
+            prerelease=
+            case "$REF_NAME" in *-*) prerelease=--prerelease ;; esac
+            gh release create "$REF_NAME" --repo "$REPO" --verify-tag --title "$REF_NAME" $prerelease \
+              --notes "$notes" --generate-notes sboms/*.cdx.json
+          else
+            # edge is replaced in place, with its tag moved to this commit.
+            gh release delete edge --repo "$REPO" --cleanup-tag --yes || true
+            gh release create edge --repo "$REPO" --target "$GITHUB_SHA" --prerelease --title edge \
+              --notes "The newest build of main, replaced on every push; for a stable version use a numbered release. Commit ${GITHUB_SHA}. $notes" \
+              sboms/*.cdx.json
+          fi

@@ -564,7 +564,7 @@ func (s *folderSUT) BecomeProposer(process *folder.Store) context.Context {
 func (s *folderSUT) BecomeProposerUntilResigned(process *folder.Store) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(context.Background())
 	DeferCleanup(cancel)
-	held, err := process.BecomeProposer(ctx)
+	held, err := process.BecomeProposer(ctx, func(error) {})
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	return held, cancel
 }
@@ -576,7 +576,7 @@ func (s *folderSUT) StartBecomingProposer(process *folder.Store) <-chan struct{}
 	done := make(chan struct{})
 	go func() {
 		defer GinkgoRecover()
-		if _, err := process.BecomeProposer(ctx); err == nil {
+		if _, err := process.BecomeProposer(ctx, func(error) {}); err == nil {
 			close(done)
 		}
 	}()
@@ -586,6 +586,6 @@ func (s *folderSUT) StartBecomingProposer(process *folder.Store) <-chan struct{}
 func (s *folderSUT) TryBecomeProposerUntilCancelled() error {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err := s.Process().BecomeProposer(ctx)
+	_, err := s.Process().BecomeProposer(ctx, func(error) {})
 	return err
 }

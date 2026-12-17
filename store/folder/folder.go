@@ -41,14 +41,12 @@ const (
 // again.
 const keep = 2
 
-// LeaseTimes are how the proposer role is held: how long the role lasts
-// with no renewal before another process takes it, and how often the
-// holder renews it and others look at it. A lost role only slows a ring
-// change: the chain, not the role, keeps two proposers from both writing.
-type LeaseTimes struct {
-	Duration    time.Duration
-	RetryPeriod time.Duration
-}
+// LeaseTimes are how the proposer role is held: how long the lease lasts
+// unchanged before another process takes it, and how often the holder
+// renews it and others look at it, the same for every store (store
+// decision 32). A lost role only slows a ring change: the state's own
+// conditional writes, not the lease, keep two proposers from both writing.
+type LeaseTimes = store.LeaseTimes
 
 // Store is one process's view of the ring in one folder.
 type Store struct {
@@ -65,7 +63,7 @@ type Store struct {
 // New gives the store in the folder at path, reading the ring every
 // readEvery while watched.
 func New(path string, lease LeaseTimes, readEvery time.Duration) (*Store, error) {
-	if lease.RetryPeriod <= 0 || lease.RetryPeriod >= lease.Duration || readEvery <= 0 {
+	if err := lease.Check(); err != nil || readEvery <= 0 {
 		return nil, fmt.Errorf("%w: retry period %s, duration %s, read every %s", ErrTimes, lease.RetryPeriod, lease.Duration, readEvery)
 	}
 	if err := CheckPath(path); err != nil {

@@ -29,6 +29,12 @@ var _ = Describe("The fake S3 service", func() {
 		Expect(sut.StatusOf(http.MethodDelete, "/ring-store/state.json", true)).To(Equal(http.StatusMethodNotAllowed))
 	})
 
+	It("writes a call with no condition blindly, over what is there, as S3 does", func() {
+		Expect(sut.StatusOf(http.MethodPut, "/ring-store/state.json", true)).To(Equal(http.StatusOK))
+		Expect(sut.StatusOf(http.MethodPut, "/ring-store/state.json", true)).To(Equal(http.StatusOK))
+		Expect(sut.Object("state.json")).To(BeEmpty())
+	})
+
 	It("counts every call, refused or not", func() {
 		sut.StatusOf(http.MethodDelete, "/ring-store/state.json", true)
 		Expect(sut.Calls()).To(BeEquivalentTo(1))
@@ -60,3 +66,10 @@ func (s *fakeSUT) StatusOf(method, path string, signed bool) int {
 }
 
 func (s *fakeSUT) Calls() int64 { return s.server.Calls() }
+
+// Object is the body stored at key; it fails the test when there is none.
+func (s *fakeSUT) Object(key string) []byte {
+	body, ok := s.server.Object(key)
+	Expect(ok).WithOffset(1).To(BeTrue(), "no object at %s", key)
+	return body
+}

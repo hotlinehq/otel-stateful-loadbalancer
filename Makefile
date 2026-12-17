@@ -14,7 +14,7 @@ BUILDER = $(shell go env GOPATH)/bin/builder
 # built with our pinned Go, as it reads code that needs that Go.
 GOVULNCHECK = GOTOOLCHAIN=go$(GO_LINE) go run golang.org/x/vuln/cmd/govulncheck@v1.11.0
 
-.PHONY: test cover lint vulncheck vulncheck-collector ocb-check collector image builder manifest-check tla-break tla-safety tla-check tla-trace load load-build load-collector load-k6 load-runner load-test load-compare
+.PHONY: test cover lint vulncheck vulncheck-collector ocb-check collector image builder manifest-check tla-break tla-safety tla-check tla-trace load load-build load-collector load-k6 load-runner load-test load-compare e2e
 
 # test runs every module's tests with the race detector, on every pull
 # request (Peter, 2026-12-09, Q2), and gathers coverage in cover.out.
@@ -78,9 +78,15 @@ ocb-check: builder
 
 # collector builds our image's Collector for GOARCH (default: this machine)
 # into dist/linux_<arch>.
+# The program reports VERSION, our release's number, not the Collector's
+# (release question Q2, Peter, 2026-12-17): the image workflow sets it from the git
+# tag. The manifest stays as update-collector.sh made it; the build reads a
+# copy with the version put in.
+VERSION ?= 0.0.0-dev
 collector: builder
 	mkdir -p distro/_build dist/linux_$$(go env GOARCH)
-	cd distro && GOWORK=off CGO_ENABLED=0 GOOS=linux $(BUILDER) --config manifest.yaml
+	sed 's/^  version: .*/  version: $(VERSION)/' distro/manifest.yaml > distro/_build/manifest.yaml
+	cd distro && GOWORK=off CGO_ENABLED=0 GOOS=linux $(BUILDER) --config _build/manifest.yaml
 	cp distro/_build/collector/otelcol-stateful-loadbalancer dist/linux_$$(go env GOARCH)/
 
 # image builds the image from the programs in dist/linux_amd64 and
@@ -176,3 +182,12 @@ load: load-build
 load-compare: load-build
 	test -n "$(BASE_COLLECTOR)" || { echo "BASE_COLLECTOR=<the other build's otelcol-load> is required"; exit 1; }
 	load/out/load -commit $(LOAD_COMMIT) -base-collector $(BASE_COLLECTOR) -base-commit $(BASE_COMMIT) $(if $(LINES),-lines $(LINES))
+
+# e2e runs the fault tests (e2e/README.md, docs/work-plan.md step 6): real
+# sender processes, the Collector load-collector builds, sharing one ring
+# in E2E_STORE (folder, kubernetes or s3; default folder). The e2e module
+# is kept out of go.work and of MODULES, like the load module, so godog
+# stays out of the Collector's modules (scaffold decision 10).
+E2E_STORE ?= folder
+e2e: load-collector
+	cd e2e && GOWORK=off E2E_STORE=$(E2E_STORE) go test -race -count=1 -timeout 15m ./...

@@ -18,9 +18,9 @@ Add the exporter (senders) and the extension (receivers) to your [Collector buil
 
 ```yaml
 exporters:
-  - gomod: github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter v0.0.0-<commit>
+  - gomod: github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter v0.1.0
 extensions:
-  - gomod: github.com/hotlinehq/otel-stateful-loadbalancer/extension/ringguardextension v0.0.0-<commit>
+  - gomod: github.com/hotlinehq/otel-stateful-loadbalancer/extension/ringguardextension v0.1.0
 ```
 
 Each receiving Collector turns the guard on in front of its OTLP receiver, for HTTP, gRPC or both; one guard serves both, as they are one receiver:
@@ -266,7 +266,7 @@ Never force-delete a receiver pod (`kubectl delete pod --force --grace-period=0`
 
 ## The image
 
-`ghcr.io/hotlinehq/otelcol-stateful-loadbalancer:edge`, for amd64 and arm64: an OpenTelemetry Collector with this exporter, the `ring_guard` extension and the components a load-balancing tier uses (the list and why: [docs/decisions/scaffold.md](docs/decisions/scaffold.md), decision 5). Its default config only shows that it starts (`otlp` in, `debug` out); pass your own with `--config`. Built from every change to main, checked with govulncheck, signed with cosign, with an SBOM and build provenance. Each build's run page also keeps the SBOM as a CycloneDX file per platform, under Artifacts.
+`ghcr.io/hotlinehq/otelcol-stateful-loadbalancer`, for amd64 and arm64: an OpenTelemetry Collector with this exporter, the `ring_guard` extension and the components a load-balancing tier uses (the list and why: [docs/decisions/scaffold.md](docs/decisions/scaffold.md), decision 5). Its default config only shows that it starts (`otlp` in, `debug` out); pass your own with `--config`. Each release has the tags `0.1.0`, `0.1` and `latest`; `edge` is the newest build of main. Every image is checked with govulncheck, signed with cosign, with an SBOM (the list of libraries inside) and build provenance. Each release on GitHub has the SBOM as a CycloneDX file per platform, and so does the `edge` pre-release, replaced on every change to main. The program reports our version (`--version`); the image's description names the Collector release inside. How to release: [docs/releasing.md](docs/releasing.md).
 
 ## Working on it
 

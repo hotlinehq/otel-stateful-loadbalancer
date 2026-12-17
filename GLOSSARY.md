@@ -21,7 +21,7 @@ The one receiver a ring maps a shard, and so each of its routing keys, to.
 _Avoid_: leader, primary
 
 **Proposer**:
-The one process that starts and commits a ring change, chosen through the adapter. In Kubernetes: the sender that holds the proposer Lease; in S3, the one that holds the lease file.
+The one process that starts and commits a ring change, chosen through the adapter. In Kubernetes: the sender named in the proposer Lease; in S3, the one named in the lease file; in a folder, the one that wrote the newest file of the `proposer` chain.
 _Avoid_: leader, coordinator, controller
 
 ## Routing
@@ -144,16 +144,28 @@ _Avoid_: none, local store
 The piece that talks to one kind of store (in memory, Kubernetes, S3). Each part that uses a store declares the few store calls it needs; every adapter keeps the promises tested in `store/storetest`.
 _Avoid_: backend, driver, provider, plugin
 
+**Objects**:
+The two or three calls an adapter's rules make of its service, read a copy with its tag and write only over that copy, so a fake in memory can stand in for the service in tests: `s3.Objects` (the real one is `s3.Service`, the fake `s3test.Objects`), and in Kubernetes one `kube.Object` per object (the real ones are `kube.ConfigMap` and `kube.Lease`, the fake `kubetest.Object`). A folder's is `chain.Folder`.
+_Avoid_: client, backend, bucket (a bucket is S3's place, `s3.Bucket`)
+
 **Conditional write**:
 S3's way to make a compare-and-swap: a write with `If-Match: <ETag>` goes through only if the file is still that copy, and one with `If-None-Match: *` only if there is no file yet; otherwise the service answers 412 and writes nothing. The S3 store checks that a service honours both before its first write.
 _Avoid_: optimistic write, precondition (S3's word for the header, not the idea)
 
 **ETag**:
-The tag an S3 service gives each stored copy of a file; it changes whenever the content changes. The S3 store reads it with the state and writes with it, and never shows it to the core: the versions stay what a swap compares.
+The tag an S3 service gives each stored copy of a file; it changes whenever the content changes. The S3 store reads it with the state and writes with it, and never shows it to the core for the state: the versions stay what a swap compares. For the lease file it is the lease's tag.
 _Avoid_: revision, hash
 
+**Lease**:
+The one record that names who holds the proposer role, empty once the role was given up: `store.Lease`, read with a tag and written only over that copy. Every store holds the role through it with the same rule, `store.BecomeProposer` (store decision 32). In S3 it is the lease file, in Kubernetes the Lease object, in a folder the `proposer` chain.
+_Avoid_: lock, election
+
+**Tag**:
+What changes on every write of the lease, so others see its holder is alive: the ETag in S3, the `resourceVersion` in Kubernetes, the newest file's number in a folder. Its value means nothing else.
+_Avoid_: version (the ring has versions)
+
 **Lease file**:
-The S3 store's record of who holds the proposer role, next to the state as `<name>.proposer.json`: the holder's token and a count of its writes. The holder rewrites it every 2 seconds; another sender takes the role once the file has not changed for 15 seconds, timed on its own clock.
+The S3 store's record of who holds the proposer role, next to the state as `<name>.proposer.json`: the holder's token and the time of the write, so each write differs. The holder rewrites it every 2 seconds; another sender takes the role once the file has not changed for 15 seconds, timed on its own clock.
 _Avoid_: lock file, heartbeat
 
 **Chain**:
@@ -223,3 +235,13 @@ _Avoid_: latency, delay, lag
 **Profile run**:
 One more run of a line after its repeats, with Go's profile pages switched on, that saves where the sender spends processor time and hands out memory. Its numbers are left out of every table, since taking a profile slows the sender.
 _Avoid_: profiling repeat, extra repeat
+
+## Fault tests
+
+**Fault test**:
+A scenario in `e2e/` that breaks real sender or receiver processes on purpose (frozen, killed, restarted) and then checks the spec's two promises: every accepted record arrives, and no key reaches an older owner.
+_Avoid_: chaos test, end-to-end test (it is one, but the word says nothing of the faults)
+
+**Accepted record**:
+A record a sender answered with success. It is on the sender's disk, and must arrive at a receiver even if the sender is killed, once it starts again.
+_Avoid_: sent record, acknowledged record

@@ -2,7 +2,8 @@
 // (docs/decisions/scaffold.md, decision 9). It answers, over HTTPS, only
 // the calls this repository makes: get, create, update and delete objects,
 // list and watch them by name and labels, and a pod's status. Like the
-// real server, it refuses an update made from an old copy, keeps an object
+// real server, it refuses an update made from an old copy, keeps the
+// resourceVersion of an update that changes nothing, keeps an object
 // with finalizers until they are cleared, and starts a watch with every
 // matching object. Unlike it, a delete takes effect at once, whatever its
 // grace period, and an object whose labels change out of a watch's
@@ -17,6 +18,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -244,6 +246,13 @@ func (s *Server) update(writer http.ResponseWriter, request *http.Request, w whe
 	if meta["deletionTimestamp"] != nil && len(finalizers(next)) == 0 {
 		s.drop(w, next)
 		reply(writer, http.StatusOK, next)
+		return
+	}
+	// An update that changes nothing is no write, as on the real server:
+	// the object keeps its resourceVersion and no watch hears of it.
+	meta["resourceVersion"] = was["resourceVersion"]
+	if reflect.DeepEqual(next, stored) {
+		reply(writer, http.StatusOK, stored)
 		return
 	}
 	s.store(w, next, "MODIFIED")

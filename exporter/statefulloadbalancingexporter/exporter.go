@@ -479,7 +479,12 @@ func (e *ringExporter) propose(run context.Context, s ringStore, fenced fencing)
 	for {
 		// It fails when run ends; a Kubernetes store also refuses a sender
 		// without a host name, which then leaves the role to the others.
-		role, err := s.BecomeProposer(run)
+		// A lease it cannot read or write, as for a missing permission, is
+		// logged once until the failure changes (review Q2, Peter,
+		// 2026-12-17).
+		role, err := s.BecomeProposer(run, func(err error) {
+			e.settings.Logger.Warn("cannot reach the proposer lease; this sender keeps trying, and cannot change the ring until it can", zap.Error(err))
+		})
 		if err != nil {
 			return
 		}
