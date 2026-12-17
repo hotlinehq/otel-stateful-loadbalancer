@@ -8,9 +8,12 @@
 #             the exporter. Inside this checkout the replace lines still
 #             point every module at its folder, so builds and tests here
 #             never fetch a tag.
-#   tag       tags the checked-out commit for every published module, the
-#             core first, and pushes the tags together. Go finds a module
-#             in a folder by a tag that starts with the folder's path.
+#   tag       tags the checked-out commit for every published module and
+#             pushes the tags: the other modules' tags together, then the
+#             core's tag on its own, because GitHub starts no workflow for
+#             tags pushed more than three at a time, and the core's tag is
+#             the one that starts the image workflow. Go finds a module in
+#             a folder by a tag that starts with the folder's path.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 command=${1:-}
@@ -36,11 +39,13 @@ versions)
 tag)
   tags=()
   for dir in $(published); do
-    if [ "$dir" = . ]; then tag=$version; else tag=$dir/$version; fi
-    git tag -a "$tag" -m "$tag"
-    tags+=("$tag")
+    if [ "$dir" = . ]; then continue; fi
+    git tag -a "$dir/$version" -m "$dir/$version"
+    tags+=("$dir/$version")
   done
+  git tag -a "$version" -m "$version"
   git push origin "${tags[@]}"
+  git push origin "$version"
   ;;
 *)
   echo "usage: release-modules.sh versions|tag vX.Y.Z" >&2

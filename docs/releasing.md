@@ -11,7 +11,7 @@ A release is a version number such as `v0.1.0`, tagged on main, which makes the 
    ```
 
    Inside this checkout the `replace` lines still point every module at its folder, so builds and tests here never fetch a tag. The README's builder example names the version too.
-2. Once it is merged, tag the merge commit on main for every module and push the tags together:
+2. Once it is merged, tag the merge commit on main for every module and push the tags:
 
    ```
    git fetch origin main
@@ -19,7 +19,7 @@ A release is a version number such as `v0.1.0`, tagged on main, which makes the 
    .github/scripts/release-modules.sh tag v0.2.0
    ```
 
-   The script finds the modules itself: every folder with a `go.mod`, except the test tools under `load` and `e2e`. Go finds a module in a folder by a tag that starts with the folder's path.
+   The script finds the modules itself: every folder with a `go.mod`, except the test tools under `load` and `e2e`. Go finds a module in a folder by a tag that starts with the folder's path. It pushes the other modules' tags together, then `v0.2.0` on its own: GitHub starts no workflow for tags pushed more than three at a time, and `v0.2.0` is the tag that starts the release. If the `image` workflow still does not start, run it by hand on the tag: `gh workflow run image.yml --ref v0.2.0`.
 3. The tag `v0.2.0` runs the `image` workflow: it builds the program with that version, pushes the image as `0.2.0`, `0.2` and `latest`, signs it, and makes the GitHub Release `v0.2.0` with GitHub's generated notes, the image's digest and the two SBOM files. A tag with a pre-release part, such as `v0.3.0-rc.1`, gets only its own image tag, and its GitHub Release is marked as a pre-release.
 
 ## Main
