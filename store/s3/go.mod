@@ -1,6 +1,6 @@
 module github.com/hotlinehq/otel-stateful-loadbalancer/store/s3
 
-go 1.26.7
+go 1.27.5
 
 replace (
 	github.com/hotlinehq/otel-stateful-loadbalancer => ../..
