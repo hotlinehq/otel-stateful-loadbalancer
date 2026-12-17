@@ -108,7 +108,7 @@ var _ = Describe("The Kubernetes store", Ordered, func() {
 
 	Context("without a name for this process", func() {
 		It("refuses to bid for the proposer role, as the Lease could not say who holds it", func() {
-			_, err := server.forNamespace().Process("").BecomeProposer(context.Background())
+			_, err := server.forNamespace().Process("").BecomeProposer(context.Background(), func(error) {})
 			Expect(err).To(MatchError(kube.ErrNoIdentity))
 		})
 	})
@@ -247,7 +247,7 @@ func leaseTimes() kube.LeaseTimes {
 func (s *kubeSUT) BecomeProposerUntilResigned(process *kube.Store) context.CancelFunc {
 	ctx, resign := context.WithCancel(context.Background())
 	DeferCleanup(resign)
-	_, err := process.BecomeProposer(ctx)
+	_, err := process.BecomeProposer(ctx, func(error) {})
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	return resign
 }
@@ -257,7 +257,7 @@ func (s *kubeSUT) BecomeProposerUntilResigned(process *kube.Store) context.Cance
 func (s *kubeSUT) BecomeProposer(process *kube.Store) context.Context {
 	ctx, resign := context.WithCancel(context.Background())
 	DeferCleanup(resign)
-	held, err := process.BecomeProposer(ctx)
+	held, err := process.BecomeProposer(ctx, func(error) {})
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	return held
 }

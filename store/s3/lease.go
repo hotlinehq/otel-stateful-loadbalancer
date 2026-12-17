@@ -19,9 +19,10 @@ import (
 
 // BecomeProposer waits until this process holds the role. The context it
 // returns ends when the role is lost: another process wrote the lease, or
-// a renewal failed. Ending ctx gives the role up at once.
-func (s *Store) BecomeProposer(ctx context.Context) (context.Context, error) {
-	return store.BecomeProposer(ctx, leaseFile{objects: s.objects, path: s.leasePath}, []byte(rand.Text()), s.lease)
+// a renewal failed. Ending ctx gives the role up at once. report is told
+// of a read or write of the lease that fails while it waits.
+func (s *Store) BecomeProposer(ctx context.Context, report func(error)) (context.Context, error) {
+	return store.BecomeProposer(ctx, leaseFile{objects: s.objects, path: s.leasePath}, []byte(rand.Text()), s.lease, report)
 }
 
 // leaseFile is the lease as store.BecomeProposer reads and writes it, its

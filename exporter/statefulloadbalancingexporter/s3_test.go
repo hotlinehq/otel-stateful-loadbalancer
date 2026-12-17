@@ -49,6 +49,14 @@ var _ = Describe("The exporter with its ring in S3", func() {
 		})
 	})
 
+	Context("when the service stops answering", func() {
+		It("logs that it cannot reach the proposer lease, so the operator learns why no ring changes", func() {
+			sut := forExporterInS3()
+			sut.inS3.Fail()
+			Eventually(sut.Logged).WithTimeout(10 * time.Second).Should(ContainElement(ContainSubstring("cannot reach the proposer lease")))
+		})
+	})
+
 	Context("starting", func() {
 		It("fails when the service does not answer, rather than run without a ring", func() {
 			Expect(startWith(inS3("http://127.0.0.1:1", "key", "secret"))).NotTo(Succeed())

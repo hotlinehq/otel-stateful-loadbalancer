@@ -28,7 +28,8 @@ type Lease interface {
 	Get(ctx context.Context) (holder []byte, tag string, err error)
 	// Put writes holder only if the record's tag is still tag, or, with
 	// tag empty, only if there is none. It gives the new tag, which must
-	// be new at every write, even of the same holder.
+	// be new at every write, even of the same holder. A write that lost
+	// to another process's is ErrConflict.
 	Put(ctx context.Context, holder []byte, tag string) (string, error)
 }
 
@@ -56,12 +57,16 @@ func (t LeaseTimes) Check() error {
 // BecomeProposer waits until this process holds the role in lease, named
 // holder. The context it returns ends when the role is lost: another
 // process wrote the lease, or a renewal failed or came too late. Ending
-// ctx gives the role up at once.
-func BecomeProposer(ctx context.Context, lease Lease, holder []byte, times LeaseTimes) (context.Context, error) {
+// ctx gives the role up at once. While it waits, report is told of a read
+// or write of the lease that fails, such as one refused for a missing
+// permission, once until the failure changes (review Q2, Peter,
+// 2026-12-17); a write lost to another process is how taking the role
+// works, and is not told.
+func BecomeProposer(ctx context.Context, lease Lease, holder []byte, times LeaseTimes, report func(error)) (context.Context, error) {
 	if err := times.Check(); err != nil {
 		return nil, err
 	}
-	tag, renewed, err := takeLease(ctx, lease, holder, times)
+	tag, renewed, err := takeLease(ctx, lease, holder, times, report)
 	if err != nil {
 		return nil, err
 	}
@@ -115,16 +120,22 @@ func renewLease(ctx context.Context, lease Lease, holder []byte, tag string, dea
 // and gives the tag it wrote and when that write was sent. It tries
 // nothing once ctx has ended: a store whose calls do not look at ctx would
 // otherwise take a free role, then give it up at once, again and again.
-func takeLease(ctx context.Context, lease Lease, holder []byte, times LeaseTimes) (string, time.Time, error) {
+func takeLease(ctx context.Context, lease Lease, holder []byte, times LeaseTimes, report func(error)) (string, time.Time, error) {
 	var last lastSeen
+	// reported is the failure last told, so the same one is told once.
+	reported := ""
 	for {
 		if err := ctx.Err(); err != nil {
 			return "", time.Time{}, err
 		}
 		sent := time.Now()
-		tag, taken, seen := tryLease(ctx, lease, holder, last, times.Duration)
+		tag, taken, seen, err := tryLease(ctx, lease, holder, last, times.Duration)
 		if taken {
 			return tag, sent, nil
+		}
+		if err != nil && !errors.Is(err, ErrConflict) && err.Error() != reported {
+			report(err)
+			reported = err.Error()
 		}
 		last = seen
 		select {
@@ -143,20 +154,19 @@ type lastSeen struct {
 
 // tryLease reads the lease once and writes it with holder if it may: when
 // there is none, when the role was given up, or when the tag has not
-// changed for duration. It gives what it saw, for the next try. A write
-// that fails, because another process wrote first or the store failed,
-// is tried again later.
-func tryLease(ctx context.Context, lease Lease, holder []byte, last lastSeen, duration time.Duration) (tag string, taken bool, seen lastSeen) {
+// changed for duration. It gives what it saw, for the next try, and the
+// failure of a read or write, which is tried again later.
+func tryLease(ctx context.Context, lease Lease, holder []byte, last lastSeen, duration time.Duration) (tag string, taken bool, seen lastSeen, err error) {
 	held, read, err := lease.Get(ctx)
 	switch {
 	case err != nil:
-		return "", false, last
+		return "", false, last, err
 	case read == "", len(held) == 0:
 	case read != last.tag:
-		return "", false, lastSeen{tag: read, at: time.Now()}
+		return "", false, lastSeen{tag: read, at: time.Now()}, nil
 	case time.Since(last.at) < duration:
-		return "", false, last
+		return "", false, last, nil
 	}
 	tag, err = lease.Put(ctx, holder, read)
-	return tag, err == nil, last
+	return tag, err == nil, last, err
 }

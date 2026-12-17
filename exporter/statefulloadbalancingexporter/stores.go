@@ -44,7 +44,7 @@ type ringStore interface {
 	Read(ctx context.Context) (store.State, error)
 	Watch(ctx context.Context) (<-chan store.State, error)
 	Swap(ctx context.Context, from, to store.State) error
-	BecomeProposer(ctx context.Context) (context.Context, error)
+	BecomeProposer(ctx context.Context, report func(error)) (context.Context, error)
 }
 
 // The keys the in_memory store keeps on disk: the whole state now, and

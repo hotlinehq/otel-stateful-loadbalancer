@@ -3,6 +3,8 @@ package folder
 import (
 	"context"
 	"crypto/rand"
+	"errors"
+	"fmt"
 	"strconv"
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store"
@@ -18,9 +20,10 @@ import (
 
 // BecomeProposer waits until this process holds the role. The context it
 // returns ends when the role is lost: another process wrote the chain, or
-// a renewal failed. Ending ctx gives the role up at once.
-func (s *Store) BecomeProposer(ctx context.Context) (context.Context, error) {
-	return store.BecomeProposer(ctx, roleChain{role: s.role}, []byte(rand.Text()), s.lease)
+// a renewal failed. Ending ctx gives the role up at once. report is told
+// of a read or write of the lease that fails while it waits.
+func (s *Store) BecomeProposer(ctx context.Context, report func(error)) (context.Context, error) {
+	return store.BecomeProposer(ctx, roleChain{role: s.role}, []byte(rand.Text()), s.lease, report)
 }
 
 // roleChain is the role's chain as store.BecomeProposer reads and writes
@@ -44,6 +47,10 @@ func (r roleChain) Put(ctx context.Context, holder []byte, tag string) (string, 
 	// No tag, no file yet: the chain starts after 0.
 	after, _ := strconv.ParseUint(tag, 10, 64)
 	next, err := r.role.Append(ctx, after, holder)
+	if errors.Is(err, chain.ErrConflict) {
+		// Another process wrote the next file first.
+		return "", fmt.Errorf("%w: %w", store.ErrConflict, err)
+	}
 	if err != nil {
 		return "", err
 	}

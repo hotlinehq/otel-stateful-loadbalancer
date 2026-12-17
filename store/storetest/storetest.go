@@ -29,7 +29,7 @@ type Store interface {
 	Swap(ctx context.Context, from, to store.State) error
 	// BecomeProposer waits until this process holds the proposer role; the
 	// context it returns ends when the role is lost or ctx ends.
-	BecomeProposer(ctx context.Context) (context.Context, error)
+	BecomeProposer(ctx context.Context, report func(error)) (context.Context, error)
 }
 
 // Subject is one store under test.
@@ -268,7 +268,7 @@ func (s *storeSUT) StopWatching() { s.stopWatch() }
 // BecomeProposer waits until name, in the first process, holds the role.
 func (s *storeSUT) BecomeProposer(name string) context.Context {
 	ctx, resign := s.background()
-	held, err := s.subject.Store.BecomeProposer(ctx)
+	held, err := s.subject.Store.BecomeProposer(ctx, func(error) {})
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	s.hold(name, resign)
 	return held
@@ -281,7 +281,7 @@ func (s *storeSUT) StartBecomingProposerInSecondProcess(name string) {
 	// uncaught: GinkgoRecover catches a failure in it, as in any test.
 	go func() {
 		defer GinkgoRecover()
-		if _, err := s.subject.SecondProcess.BecomeProposer(ctx); err == nil {
+		if _, err := s.subject.SecondProcess.BecomeProposer(ctx, func(error) {}); err == nil {
 			s.hold(name, resign)
 		}
 	}()
@@ -290,7 +290,7 @@ func (s *storeSUT) StartBecomingProposerInSecondProcess(name string) {
 func (s *storeSUT) GiveUpWaitingForProposerInSecondProcess() error {
 	ctx, giveUp := s.background()
 	giveUp()
-	_, err := s.subject.SecondProcess.BecomeProposer(ctx)
+	_, err := s.subject.SecondProcess.BecomeProposer(ctx, func(error) {})
 	return err
 }
 

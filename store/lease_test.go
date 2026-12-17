@@ -3,6 +3,8 @@ package store_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -92,6 +94,30 @@ var _ = Describe("The proposer lease", func() {
 		Expect(leaseTimes().Check()).To(Succeed())
 	})
 
+	It("reports a lease it cannot reach, once while the failure stays the same", func() {
+		process := sut.Process("first")
+		sut.Cut(process)
+		sut.StartBecomingProposer(process)
+		Eventually(sut.Reads(process)).Should(BeNumerically(">=", 3))
+		Expect(sut.Reports(process)()).To(HaveExactElements(MatchError(errCut)))
+	})
+
+	It("reports a write that fails, and a new failure after another one", func() {
+		process := sut.Process("first")
+		sut.Cut(process)
+		sut.StartBecomingProposer(process)
+		Eventually(sut.Reports(process)).Should(HaveLen(1))
+		sut.FailWrites(process)
+		Eventually(sut.Reports(process)).Should(HaveExactElements(MatchError(errCut), MatchError(errWriteFailed)))
+	})
+
+	It("does not report a write lost to another process, which is how taking the role works", func() {
+		process := sut.Process("first")
+		sut.LoseNextWrites(process, 2)
+		Eventually(sut.StartBecomingProposer(process)).Should(BeClosed())
+		Expect(sut.Reports(process)()).To(BeEmpty())
+	})
+
 	It("tries nothing when the caller has already given up", func() {
 		process := sut.Process("first")
 		Expect(sut.TryBecomingProposerAlreadyCancelled(process)).To(MatchError(context.Canceled))
@@ -122,6 +148,31 @@ func (s *leaseSUT) Process(name string) string {
 	return name
 }
 
+// become asks for the role as process, its failures reported on its link.
+func (s *leaseSUT) become(ctx context.Context, process string, times store.LeaseTimes) (context.Context, error) {
+	link := s.links[process]
+	return store.BecomeProposer(ctx, link, []byte(process), times, link.report)
+}
+
+// Reports are the failures process was told of, oldest first.
+func (s *leaseSUT) Reports(process string) func() []error {
+	return s.links[process].reported
+}
+
+// Reads counts the reads of the lease process made.
+func (s *leaseSUT) Reads(process string) func() int32 { return s.links[process].reads.Load }
+
+// FailWrites makes every write of process fail, and lets its reads
+// through again.
+func (s *leaseSUT) FailWrites(process string) {
+	s.links[process].failWrites.Store(true)
+	s.links[process].down.Store(false)
+}
+
+// LoseNextWrites makes the next n writes of process lose to another
+// process, as two that try at once do.
+func (s *leaseSUT) LoseNextWrites(process string, n int32) { s.links[process].lose.Store(n) }
+
 // BecomeProposer waits until process holds the role, and gives the
 // context that ends when it loses it.
 func (s *leaseSUT) BecomeProposer(process string) context.Context {
@@ -134,7 +185,7 @@ func (s *leaseSUT) BecomeProposer(process string) context.Context {
 func (s *leaseSUT) BecomeProposerUntilResigned(process string) (context.Context, context.CancelFunc) {
 	ctx, resign := context.WithCancel(context.Background())
 	DeferCleanup(resign)
-	held, err := store.BecomeProposer(ctx, s.links[process], []byte(process), leaseTimes())
+	held, err := s.become(ctx, process, leaseTimes())
 	Expect(err).WithOffset(2).NotTo(HaveOccurred())
 	return held, resign
 }
@@ -147,7 +198,7 @@ func (s *leaseSUT) StartBecomingProposer(process string) <-chan struct{} {
 	holds := make(chan struct{})
 	go func() {
 		defer GinkgoRecover()
-		if _, err := store.BecomeProposer(ctx, s.links[process], []byte(process), leaseTimes()); err == nil {
+		if _, err := s.become(ctx, process, leaseTimes()); err == nil {
 			close(holds)
 		}
 	}()
@@ -165,7 +216,7 @@ func (s *leaseSUT) TryBecomingProposerUntilCancelled(process string) error {
 		Eventually(link.reads.Load).Should(BeNumerically(">=", 3))
 		giveUp()
 	}()
-	_, err := store.BecomeProposer(ctx, link, []byte(process), leaseTimes())
+	_, err := s.become(ctx, process, leaseTimes())
 	return err
 }
 
@@ -174,13 +225,13 @@ func (s *leaseSUT) TryBecomingProposerUntilCancelled(process string) error {
 func (s *leaseSUT) TryBecomingProposerAlreadyCancelled(process string) error {
 	ctx, giveUp := context.WithCancel(context.Background())
 	giveUp()
-	_, err := store.BecomeProposer(ctx, s.links[process], []byte(process), leaseTimes())
+	_, err := s.become(ctx, process, leaseTimes())
 	return err
 }
 
 // TryBecomingProposerWith asks for the role with times.
 func (s *leaseSUT) TryBecomingProposerWith(process string, times store.LeaseTimes) error {
-	_, err := store.BecomeProposer(context.Background(), s.links[process], []byte(process), times)
+	_, err := s.become(context.Background(), process, times)
 	return err
 }
 
@@ -219,7 +270,7 @@ type leaseRecord struct {
 	writes int
 }
 
-var errOldCopy = errors.New("the lease changed since it was read")
+var errOldCopy = fmt.Errorf("%w: the lease changed since it was read", store.ErrConflict)
 
 func (r *leaseRecord) Get(context.Context) (holder []byte, tag string, err error) {
 	r.lock.Lock()
@@ -247,14 +298,36 @@ func (r *leaseRecord) tag() string {
 }
 
 // leaseLink is one process's way to the lease: it passes every call on
-// until it is cut, and counts the reads.
+// until it is cut, counts the reads, can fail or lose writes, and keeps
+// the failures reported to its process.
 type leaseLink struct {
-	record *leaseRecord
-	down   atomic.Bool
-	reads  atomic.Int32
+	record     *leaseRecord
+	down       atomic.Bool
+	failWrites atomic.Bool
+	lose       atomic.Int32
+	reads      atomic.Int32
+
+	lock    sync.Mutex
+	reports []error
 }
 
-var errCut = errors.New("the link to the lease is cut")
+var (
+	errCut         = errors.New("the link to the lease is cut")
+	errWriteFailed = errors.New("the lease write failed")
+	errLost        = fmt.Errorf("%w: another process wrote first", store.ErrConflict)
+)
+
+func (l *leaseLink) report(err error) {
+	l.lock.Lock()
+	defer l.lock.Unlock()
+	l.reports = append(l.reports, err)
+}
+
+func (l *leaseLink) reported() []error {
+	l.lock.Lock()
+	defer l.lock.Unlock()
+	return slices.Clone(l.reports)
+}
 
 func (l *leaseLink) Get(ctx context.Context) (holder []byte, tag string, err error) {
 	l.reads.Add(1)
@@ -265,8 +338,13 @@ func (l *leaseLink) Get(ctx context.Context) (holder []byte, tag string, err err
 }
 
 func (l *leaseLink) Put(ctx context.Context, holder []byte, tag string) (string, error) {
-	if l.down.Load() {
+	switch {
+	case l.down.Load():
 		return "", errCut
+	case l.failWrites.Load():
+		return "", errWriteFailed
+	case l.lose.Add(-1) >= 0:
+		return "", errLost
 	}
 	return l.record.Put(ctx, holder, tag)
 }

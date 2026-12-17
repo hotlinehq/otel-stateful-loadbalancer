@@ -711,7 +711,7 @@ func (s *s3SUT) BecomeProposer(process *s3.Store) context.Context {
 func (s *s3SUT) BecomeProposerUntilResigned(process *s3.Store) (context.Context, context.CancelFunc) {
 	ctx, resign := context.WithCancel(context.Background())
 	DeferCleanup(resign)
-	held, err := process.BecomeProposer(ctx)
+	held, err := process.BecomeProposer(ctx, func(error) {})
 	Expect(err).WithOffset(2).NotTo(HaveOccurred())
 	return held, resign
 }
@@ -724,7 +724,7 @@ func (s *s3SUT) StartBecomingProposer(process *s3.Store) <-chan struct{} {
 	holds := make(chan struct{})
 	go func() {
 		defer GinkgoRecover()
-		if _, err := process.BecomeProposer(ctx); err == nil {
+		if _, err := process.BecomeProposer(ctx, func(error) {}); err == nil {
 			close(holds)
 		}
 	}()
