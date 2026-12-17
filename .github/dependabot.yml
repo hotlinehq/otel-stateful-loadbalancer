@@ -1,18 +1,26 @@
 # Keeps pinned things up to date, as in Hotline (docs/decisions/scaffold.md).
 # The Collector modules are left out: they move together, to one release,
 # with .github/scripts/update-collector.sh.
+#
+# Every update lands in one weekly pull request, the "all" group below,
+# instead of one pull request per package and folder (Peter, 2026-12-17).
+# Security updates still come on their own, as soon as they are found.
 version: 2
+multi-ecosystem-groups:
+  all:
+    schedule:
+      interval: weekly
 updates:
   # The GitHub Actions, pinned to exact commits.
   - package-ecosystem: github-actions
     directory: /
-    schedule:
-      interval: weekly
+    multi-ecosystem-group: all
+    patterns: ["*"]
   # The image's pinned base, for Debian's security fixes.
   - package-ecosystem: docker
     directory: /distro
-    schedule:
-      interval: weekly
+    multi-ecosystem-group: all
+    patterns: ["*"]
   - package-ecosystem: gomod
     directories:
       - /
@@ -22,8 +30,8 @@ updates:
       - /store/kube
       - /store/s3
       - /store/folder
-    schedule:
-      interval: weekly
+    multi-ecosystem-group: all
+    patterns: ["*"]
     ignore:
       - dependency-name: go.opentelemetry.io/collector*
       - dependency-name: github.com/open-telemetry/opentelemetry-collector-contrib*
