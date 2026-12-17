@@ -170,56 +170,14 @@ var _ = Describe("The Kubernetes store", Ordered, func() {
 	})
 })
 
-// The Kubernetes store's own rules, over its two objects kept in memory
-// (kubetest.Object), with no API server: each process reaches them over
-// a link of its own that a test can cut.
+// The Kubernetes store's promises over its two objects kept in memory
+// (kubetest.Object), with no API server. The lease rule itself is tested
+// once, in the store package.
 var _ = Describe("The Kubernetes store, over objects in memory", func() {
 	storetest.ItKeepsTheStorePromises(func() storetest.Subject {
 		sut := forObjectsInMemory()
 		sut.StartAtRing(8, "r-0", "r-1", "r-2")
 		return storetest.Subject{Store: sut.Process("first"), SecondProcess: sut.Process("second")}
-	})
-
-	Context("holding the proposer role", func() {
-		var sut *memorySUT
-		BeforeEach(func() { sut = forObjectsInMemory() })
-
-		It("learns it lost the role when another process took the Lease", func() {
-			held := sut.BecomeProposer(sut.Process("first"))
-			sut.GiveTheLeaseTo("someone-else")
-			Eventually(held.Done()).Should(BeClosed())
-		})
-
-		It("learns it lost the role when it cannot renew the Lease", func() {
-			process := sut.Process("first")
-			held := sut.BecomeProposer(process)
-			sut.Cut(process)
-			Eventually(held.Done()).Should(BeClosed())
-		})
-
-		It("has given the Lease up by the time it tells the holder the role ended", func() {
-			held, resign := sut.BecomeProposerUntilResigned(sut.Process("first"))
-			resign()
-			Eventually(held.Done()).Should(BeClosed())
-			Expect(sut.LeaseHolder()).To(BeEmpty())
-		})
-
-		It("passes the role on once a holder that died stops renewing the Lease, as timed on the taker's own clock", func() {
-			first := sut.Process("first")
-			sut.BecomeProposer(first)
-			sut.Cut(first)
-			sut.BecomeProposer(sut.Process("second"))
-			Expect(sut.LeaseHolder()).To(Equal("second"))
-		})
-
-		It("keeps trying while it cannot reach the objects, and takes the role once it can", func() {
-			process := sut.Process("first")
-			sut.Cut(process)
-			holds := sut.StartBecomingProposer(process)
-			Consistently(holds).WithTimeout(3 * testRetryPeriod).ShouldNot(BeClosed())
-			sut.Reconnect(process)
-			Eventually(holds).Should(BeClosed())
-		})
 	})
 })
 
@@ -490,103 +448,21 @@ func (s *kubeSUT) ReplaceConfigMap(data map[string]string) {
 type memorySUT struct {
 	state *kubetest.Object
 	role  *kubetest.Object
-	links map[*kube.Store]*atomic.Bool
 }
 
 // forObjectsInMemory keeps the store's objects in memory, with no API
 // server.
 func forObjectsInMemory() *memorySUT {
-	return &memorySUT{state: kubetest.NewObject(), role: kubetest.NewObject(), links: map[*kube.Store]*atomic.Bool{}}
+	return &memorySUT{state: kubetest.NewObject(), role: kubetest.NewObject()}
 }
 
-// Process is one sender's view of the store, over a link of its own.
+// Process is one sender's view of the store.
 func (s *memorySUT) Process(identity string) *kube.Store {
-	down := &atomic.Bool{}
-	process, err := kube.New(&link{object: s.state, down: down}, &link{object: s.role, down: down}, identity, leaseTimes())
+	process, err := kube.New(s.state, s.role, identity, leaseTimes())
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
-	s.links[process] = down
 	return process
 }
 
 func (s *memorySUT) StartAtRing(version ring.Version, receivers ...string) {
 	writeRingsUpTo(s.Process("setup"), version, receivers)
 }
-
-// Cut stops process reaching the objects, as a sender that dies or loses
-// its network: it lets go of nothing.
-func (s *memorySUT) Cut(process *kube.Store) { s.links[process].Store(true) }
-
-// Reconnect lets process reach the objects again.
-func (s *memorySUT) Reconnect(process *kube.Store) { s.links[process].Store(false) }
-
-// GiveTheLeaseTo writes holder into the Lease, as another process taking
-// it would.
-func (s *memorySUT) GiveTheLeaseTo(holder string) {
-	_, revision, err := s.role.Get(context.Background())
-	Expect(err).WithOffset(1).NotTo(HaveOccurred())
-	_, err = s.role.Put(context.Background(), []byte(holder), revision)
-	Expect(err).WithOffset(1).NotTo(HaveOccurred())
-}
-
-// LeaseHolder is the holder the Lease names, empty when it was given up.
-func (s *memorySUT) LeaseHolder() string {
-	holder, _, err := s.role.Get(context.Background())
-	Expect(err).WithOffset(1).NotTo(HaveOccurred())
-	return string(holder)
-}
-
-// BecomeProposer waits until process holds the role.
-func (s *memorySUT) BecomeProposer(process *kube.Store) context.Context {
-	held, _ := s.BecomeProposerUntilResigned(process)
-	return held
-}
-
-// BecomeProposerUntilResigned waits until process holds the role, and
-// gives the function that resigns it.
-func (s *memorySUT) BecomeProposerUntilResigned(process *kube.Store) (context.Context, context.CancelFunc) {
-	ctx, resign := context.WithCancel(context.Background())
-	DeferCleanup(resign)
-	held, err := process.BecomeProposer(ctx)
-	Expect(err).WithOffset(2).NotTo(HaveOccurred())
-	return held, resign
-}
-
-// StartBecomingProposer waits for the role in the background; the channel
-// closes once process holds it.
-func (s *memorySUT) StartBecomingProposer(process *kube.Store) <-chan struct{} {
-	ctx, resign := context.WithCancel(context.Background())
-	DeferCleanup(resign)
-	holds := make(chan struct{})
-	go func() {
-		defer GinkgoRecover()
-		if _, err := process.BecomeProposer(ctx); err == nil {
-			close(holds)
-		}
-	}()
-	return holds
-}
-
-// link is one process's way to one object: it passes every call on until
-// down, shared by the process's links, cuts it.
-type link struct {
-	object *kubetest.Object
-	down   *atomic.Bool
-}
-
-var errCut = errors.New("the link to the objects is cut")
-
-func (l *link) Get(ctx context.Context) (body []byte, revision string, err error) {
-	if l.down.Load() {
-		return nil, "", errCut
-	}
-	return l.object.Get(ctx)
-}
-
-func (l *link) Put(ctx context.Context, body []byte, revision string) (string, error) {
-	if l.down.Load() {
-		return "", errCut
-	}
-	return l.object.Put(ctx, body, revision)
-}
-
-func (l *link) Changes(ctx context.Context) <-chan struct{} { return l.object.Changes(ctx) }

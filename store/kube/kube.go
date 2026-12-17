@@ -51,15 +51,12 @@ type WatchedObject interface {
 	Changes(ctx context.Context) <-chan struct{}
 }
 
-// LeaseTimes are how the proposer role is held in the Lease: how long it
-// lasts unchanged before another process takes it, and how often the
-// holder renews it and others look at it. A lost role only slows a ring
-// change; the store's compare-and-swap, not the Lease, keeps two
-// proposers from both writing.
-type LeaseTimes struct {
-	Duration    time.Duration
-	RetryPeriod time.Duration
-}
+// LeaseTimes are how the proposer role is held: how long the lease lasts
+// unchanged before another process takes it, and how often the holder
+// renews it and others look at it, the same for every store (store
+// decision 32). A lost role only slows a ring change: the state's own
+// conditional writes, not the lease, keep two proposers from both writing.
+type LeaseTimes = store.LeaseTimes
 
 // readRetry is the pause before a failed read of a change is tried again.
 const readRetry = time.Second

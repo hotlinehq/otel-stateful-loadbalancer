@@ -157,7 +157,7 @@ The tag an S3 service gives each stored copy of a file; it changes whenever the 
 _Avoid_: revision, hash
 
 **Lease file**:
-The S3 store's record of who holds the proposer role, next to the state as `<name>.proposer.json`: the holder's token and a count of its writes. The holder rewrites it every 2 seconds; another sender takes the role once the file has not changed for 15 seconds, timed on its own clock.
+The S3 store's record of who holds the proposer role, next to the state as `<name>.proposer.json`: the holder's token and the time of the write, so each write differs. The holder rewrites it every 2 seconds; another sender takes the role once the file has not changed for 15 seconds, timed on its own clock.
 _Avoid_: lock file, heartbeat
 
 **Chain**:

@@ -46,12 +46,10 @@ const maxKey = 1024
 
 // LeaseTimes are how the proposer role is held: how long the lease lasts
 // unchanged before another process takes it, and how often the holder
-// renews it and others look at it. A lost role only slows a ring change:
+// renews it and others look at it, the same for every store (store
+// decision 32). A lost role only slows a ring change: the state's own
 // conditional writes, not the lease, keep two proposers from both writing.
-type LeaseTimes struct {
-	Duration    time.Duration
-	RetryPeriod time.Duration
-}
+type LeaseTimes = store.LeaseTimes
 
 // Store is one process's view of the state in one bucket.
 type Store struct {
