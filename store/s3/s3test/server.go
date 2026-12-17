@@ -1,5 +1,7 @@
 // Package s3test is a fake S3 service for tests (docs/decisions/scaffold.md,
-// decision 9; store decision 29). It answers, over plain HTTP and with
+// decision 9; store decision 29): Bucket, the store's two calls in memory,
+// and Server, which serves a Bucket over HTTP. The server answers, over
+// plain HTTP and with
 // path-style addresses (/bucket/key), only the calls the S3 store makes:
 // GET of an object, with If-None-Match, and PUT of an object, with
 // If-Match or If-None-Match: *. Like S3, it gives each stored copy an ETag
@@ -15,12 +17,15 @@ package s3test
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"github.com/hotlinehq/otel-stateful-loadbalancer/store"
 )
 
 // Server is the fake S3 service, holding one bucket.
@@ -30,11 +35,9 @@ type Server struct {
 	keyID  string
 	token  string
 
-	lock    sync.Mutex
-	objects map[string]stored
-	// ignoreConditions writes as a service that does not know the
-	// condition headers does: blindly.
-	ignoreConditions bool
+	objects *Bucket
+
+	lock sync.Mutex
 	// refusals is how many of the next conditional writes answer refusal
 	// and write nothing, as S3 answers 409 or 404 when a delete raced a
 	// conditional write.
@@ -47,16 +50,11 @@ type Server struct {
 	calls atomic.Int64
 }
 
-type stored struct {
-	body []byte
-	etag string
-}
-
 // Start starts a fake S3 service with one empty bucket, which accepts
 // calls signed with keyID and, when token is not empty, that session
 // token. Close stops it.
 func Start(bucket, keyID, token string) *Server {
-	s := &Server{bucket: bucket, keyID: keyID, token: token, objects: map[string]stored{}}
+	s := &Server{bucket: bucket, keyID: keyID, token: token, objects: NewBucket()}
 	s.server = httptest.NewServer(http.HandlerFunc(s.serve))
 	return s
 }
@@ -68,28 +66,15 @@ func (s *Server) URL() string { return s.server.URL }
 func (s *Server) Close() { s.server.Close() }
 
 // Object is the object at key and whether it exists.
-func (s *Server) Object(key string) ([]byte, bool) {
-	s.lock.Lock()
-	defer s.lock.Unlock()
-	object, ok := s.objects[key]
-	return object.body, ok
-}
+func (s *Server) Object(key string) ([]byte, bool) { return s.objects.Object(key) }
 
 // Write writes the object at key as someone editing the bucket by hand
 // would: blindly, with no condition.
-func (s *Server) Write(key string, body []byte) {
-	s.lock.Lock()
-	defer s.lock.Unlock()
-	s.objects[key] = stored{body: body, etag: etagOf(body)}
-}
+func (s *Server) Write(key string, body []byte) { s.objects.Write(key, body) }
 
 // IgnoreConditions makes every write blind, as a service that does not
 // know If-Match and If-None-Match is.
-func (s *Server) IgnoreConditions() {
-	s.lock.Lock()
-	defer s.lock.Unlock()
-	s.ignoreConditions = true
-}
+func (s *Server) IgnoreConditions() { s.objects.IgnoreConditions() }
 
 // RefuseNextConditionalWrites makes the next n writes with If-Match or
 // If-None-Match answer status and write nothing.
@@ -147,27 +132,28 @@ func (s *Server) signedForUs(r *http.Request, body []byte) bool {
 
 func (s *Server) get(w http.ResponseWriter, r *http.Request, key string) {
 	s.lock.Lock()
-	object, ok := s.objects[key]
 	failing := s.failing
 	s.lock.Unlock()
+	unless := r.Header.Get("If-None-Match")
+	// The fake bucket never fails.
+	object, _ := s.objects.Get(r.Context(), key, unless)
 	switch {
 	case failing:
 		answer(w, http.StatusServiceUnavailable, "SlowDown")
-	case !ok:
+	case object.ETag == "":
 		answer(w, http.StatusNotFound, "NoSuchKey")
-	case r.Header.Get("If-None-Match") == object.etag:
-		w.Header().Set("ETag", object.etag)
+	case object.ETag == unless:
+		w.Header().Set("ETag", object.ETag)
 		w.WriteHeader(http.StatusNotModified)
 	default:
-		w.Header().Set("ETag", object.etag)
-		_, _ = w.Write(object.body)
+		w.Header().Set("ETag", object.ETag)
+		_, _ = w.Write(object.Body)
 	}
 }
 
 func (s *Server) put(w http.ResponseWriter, r *http.Request, key string, body []byte) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
-	object, exists := s.objects[key]
 	ifMatch, ifNoneMatch := r.Header.Get("If-Match"), r.Header.Get("If-None-Match")
 	switch {
 	case s.failing:
@@ -177,20 +163,20 @@ func (s *Server) put(w http.ResponseWriter, r *http.Request, key string, body []
 		s.refusals--
 		answer(w, s.refusal, "Refused")
 		return
-	case s.ignoreConditions:
-	case ifMatch != "" && ifMatch != object.etag, ifNoneMatch == "*" && exists:
+	case ifMatch == "" && ifNoneMatch != "*":
+		s.objects.Write(key, body)
+		w.Header().Set("ETag", etagOf(body))
+		return
+	}
+	// If-None-Match: * is a write only if there is no object, an empty
+	// ETag to the bucket. Unlike S3, an If-Match on an object that does
+	// not exist answers 412, not 404.
+	etag, err := s.objects.Put(r.Context(), key, body, ifMatch)
+	if errors.Is(err, store.ErrConflict) {
 		answer(w, http.StatusPreconditionFailed, "PreconditionFailed")
 		return
 	}
-	s.objects[key] = stored{body: body, etag: etagOf(body)}
-	w.Header().Set("ETag", s.objects[key].etag)
-}
-
-// etagOf is a tag that changes with the content, in quotes as S3's are.
-// S3 uses the MD5 of an object in one part; any hash will do here.
-func etagOf(body []byte) string {
-	sum := sha256.Sum256(body)
-	return `"` + hex.EncodeToString(sum[:16]) + `"`
+	w.Header().Set("ETag", etag)
 }
 
 // answer writes an S3 error, as XML with its code.

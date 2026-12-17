@@ -6,6 +6,8 @@ import (
 	"net/http/httptest"
 	"time"
 
+	"github.com/hotlinehq/otel-stateful-loadbalancer/store/s3"
+
 	"github.com/hotlinehq/otel-stateful-loadbalancer/exporter/statefulloadbalancingexporter"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store/s3/s3test"
@@ -50,6 +52,10 @@ var _ = Describe("The exporter with its ring in S3", func() {
 	Context("starting", func() {
 		It("fails when the service does not answer, rather than run without a ring", func() {
 			Expect(startWith(inS3("http://127.0.0.1:1", "key", "secret"))).NotTo(Succeed())
+		})
+
+		It("fails with an endpoint that is not an address, should the config not have been checked", func() {
+			Expect(startWith(inS3("minio:9000", "key", "secret"))).To(MatchError(s3.ErrEndpoint))
 		})
 
 		It("follows no redirect, so its signed calls never go to another host", func() {

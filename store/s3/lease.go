@@ -33,7 +33,7 @@ func (s *Store) BecomeProposer(ctx context.Context) (context.Context, error) {
 		defer func() {
 			release, done := context.WithTimeout(context.WithoutCancel(ctx), s.lease.RetryPeriod)
 			defer done()
-			_, _ = s.put(release, s.leasePath, leaseBody("", renewals+1), onlyIf(etag))
+			_, _ = s.objects.Put(release, s.leasePath, leaseBody("", renewals+1), etag)
 		}()
 		renew := time.NewTicker(s.lease.RetryPeriod)
 		defer renew.Stop()
@@ -66,7 +66,7 @@ func (s *Store) BecomeProposer(ctx context.Context) (context.Context, error) {
 func (s *Store) renew(ctx context.Context, deadline time.Time, body []byte, etag string) (string, error) {
 	renewal, done := context.WithDeadline(ctx, deadline)
 	defer done()
-	return s.put(renewal, s.leasePath, body, onlyIf(etag))
+	return s.objects.Put(renewal, s.leasePath, body, etag)
 }
 
 // takeLease tries every RetryPeriod until it writes the lease with token:
@@ -100,22 +100,22 @@ type lastSeen struct {
 // tryLease reads the lease once and writes it with token if it may. It
 // gives what it saw, for the next try.
 func (s *Store) tryLease(ctx context.Context, token string, last lastSeen) (etag string, renewals uint64, taken bool, seen lastSeen) {
-	read, err := s.get(ctx, s.leasePath, "")
+	read, err := s.objects.Get(ctx, s.leasePath, "")
 	if err != nil {
 		return "", 0, false, last
 	}
-	holder, count, readable := parseLease(read.body)
+	holder, count, readable := parseLease(read.Body)
 	switch {
-	case read.etag == "":
+	case read.ETag == "":
 	// A lease it cannot read counts as held by someone it cannot name.
 	case readable && holder == "":
-	case read.etag != last.etag:
-		return "", 0, false, lastSeen{etag: read.etag, at: time.Now()}
+	case read.ETag != last.etag:
+		return "", 0, false, lastSeen{etag: read.ETag, at: time.Now()}
 	case time.Since(last.at) < s.lease.Duration:
 		return "", 0, false, last
 	}
 	renewals = count + 1
-	etag, err = s.put(ctx, s.leasePath, leaseBody(token, renewals), onlyIf(read.etag))
+	etag, err = s.objects.Put(ctx, s.leasePath, leaseBody(token, renewals), read.ETag)
 	return etag, renewals, err == nil && etag != "", last
 }
 

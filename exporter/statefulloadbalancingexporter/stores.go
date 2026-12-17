@@ -25,15 +25,13 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 )
 
-// The proposer role's default times, in both stores: the Kubernetes
-// defaults for a Lease. The role lasts roleDuration without a renewal; a
-// Kubernetes holder keeps trying to renew for roleRenewDeadline; every
-// process tries every roleRetryPeriod. A lost role only slows a ring
-// change.
+// The proposer role's default times, in every store: the Kubernetes
+// defaults for a Lease. The role lasts roleDuration without a renewal;
+// every process tries every roleRetryPeriod. A lost role only slows a
+// ring change.
 const (
-	roleDuration      = 15 * time.Second
-	roleRenewDeadline = 10 * time.Second
-	roleRetryPeriod   = 2 * time.Second
+	roleDuration    = 15 * time.Second
+	roleRetryPeriod = 2 * time.Second
 )
 
 // ErrStoreName refuses an exporter whose name cannot name a ConfigMap and
@@ -151,12 +149,10 @@ func kubernetesStore(client kubernetes.Interface, id component.ID, namespace str
 	if problems := validation.IsDNS1123Subdomain(name); len(problems) > 0 {
 		return nil, fmt.Errorf("%w: %s: %s", ErrStoreName, name, strings.Join(problems, "; "))
 	}
-	// A host name that cannot be read leaves the name empty, and the Lease
+	// A host name that cannot be read leaves the name empty, and the store
 	// refuses a bid without one: this sender then never proposes.
 	identity, _ := os.Hostname()
-	return kube.New(client, namespace, name, identity, kube.LeaseTimes{
-		Duration: roleDuration, RenewDeadline: roleRenewDeadline, RetryPeriod: roleRetryPeriod,
-	}), nil
+	return kube.New(kube.NewCluster(client, namespace, name), identity, kube.LeaseTimes{Duration: roleDuration, RetryPeriod: roleRetryPeriod})
 }
 
 // s3CallTimeout is the longest one call to the S3 service may take, so a
@@ -184,7 +180,11 @@ func s3Store(config *S3StoreConfig, getenv func(string) string) (*s3.Store, erro
 		keys = role.Keys
 	}
 	bucket := s3.Bucket{Endpoint: config.Endpoint, Region: config.Region, Name: config.Bucket, PathStyle: config.ForcePathStyle}
-	return s3.New(client, bucket, config.FilePath, keys, s3.LeaseTimes{Duration: roleDuration, RetryPeriod: roleRetryPeriod}, s3ReadEvery)
+	service, err := s3.NewService(client, bucket, keys)
+	if err != nil {
+		return nil, err
+	}
+	return s3.New(service, config.FilePath, s3.LeaseTimes{Duration: roleDuration, RetryPeriod: roleRetryPeriod}, s3ReadEvery)
 }
 
 // folderReadEvery is how often a sender reads the ring from its folder,

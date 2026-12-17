@@ -5,26 +5,23 @@
 // read; the proposer role in a lease file next to it; and changes found
 // by reading the state every second. It works with any service that
 // speaks S3's API and honours those conditions, which it checks before
-// its first write. It speaks plain HTTP with Go's standard library and
+// its first write. The store's rules reach the bucket only through
+// Objects, two calls, so a test can put a fake in its place; Service is
+// the real one, which speaks plain HTTP with Go's standard library and
 // signs each call itself (package sigv4): no AWS SDK.
 package s3
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store"
-	"github.com/hotlinehq/otel-stateful-loadbalancer/store/s3/sigv4"
 )
 
 var (
@@ -35,10 +32,6 @@ var (
 	// when a condition said not to: its every write would be blind, and
 	// two proposers could both win.
 	ErrNoConditionalWrites = errors.New("the S3 service ignores If-Match or If-None-Match, so the store cannot write safely")
-	// ErrAnswer is an answer of the service that the store cannot use.
-	ErrAnswer = errors.New("the S3 service refused the call")
-	// ErrTooLarge refuses a file far larger than any ring.
-	ErrTooLarge = errors.New("the S3 store's file is larger than any state")
 	// ErrTimes refuses times where the holder could not renew the lease
 	// before it ends, or a watch that never reads.
 	ErrTimes = errors.New("the S3 store needs a retry period above 0 and shorter than the lease's duration, and a read period above 0")
@@ -46,31 +39,10 @@ var (
 	// or that is the lease or check file of another ring.
 	ErrPath = errors.New("the S3 store's file_path must end in .json but not in .proposer.json or .check.json, not start with /, " +
 		"and be at most 1015 bytes")
-	// ErrEndpoint refuses an endpoint that is not an http or https address.
-	ErrEndpoint = errors.New("the S3 store's endpoint must be an http or https address with a host and no query")
 )
-
-// maxFile is the most the store reads of a file: a state of a thousand
-// receivers is under 100 KiB.
-const maxFile = 4 << 20
 
 // maxKey is the longest key (a file's path in the bucket) S3 takes.
 const maxKey = 1024
-
-// Bucket is where the store's files are.
-type Bucket struct {
-	// Endpoint is the service's address, such as http://minio:9000; empty
-	// is AWS in Region.
-	Endpoint string
-	// Region names the region the signature is for; services other than
-	// AWS have their own rule, such as auto for Cloudflare R2.
-	Region string
-	// Name is the bucket's name.
-	Name string
-	// PathStyle puts the bucket in the path, not the host name, as MinIO
-	// and some other services need.
-	PathStyle bool
-}
 
 // LeaseTimes are how the proposer role is held: how long the lease lasts
 // unchanged before another process takes it, and how often the holder
@@ -83,14 +55,10 @@ type LeaseTimes struct {
 
 // Store is one process's view of the state in one bucket.
 type Store struct {
-	client *http.Client
-	// base is the bucket's address; each object's key goes after it.
-	base   url.URL
-	region string
+	objects Objects
 	// statePath, leasePath and checkPath are the paths of the state, the
 	// lease, and the file the conditional write check uses.
 	statePath, leasePath, checkPath string
-	keys                            func(context.Context) (sigv4.Keys, error)
 	lease                           LeaseTimes
 	// readEvery is how often a watch reads the state.
 	readEvery time.Duration
@@ -104,22 +72,40 @@ type Store struct {
 	written chan struct{}
 }
 
-// New gives the store whose state is at path in bucket, calling through
-// client, signing with the keys gets, and reading the state every
-// readEvery while watched.
-func New(client *http.Client, bucket Bucket, path string, keys func(context.Context) (sigv4.Keys, error), lease LeaseTimes, readEvery time.Duration) (*Store, error) {
+// Objects is what the store needs of a bucket: two calls, each on one
+// object by its key (its path in the bucket). Service is the real one.
+type Objects interface {
+	// Get reads the object at key. When its ETag is still unless, it may
+	// leave the body out and give that ETag alone. No object is an Object
+	// with an empty ETag, and no error.
+	Get(ctx context.Context, key, unless string) (Object, error)
+	// Put writes body at key only if the object's ETag is still etag, or,
+	// with etag empty, only if there is no object. It gives the new copy's
+	// ETag; a condition that failed is store.ErrConflict.
+	Put(ctx context.Context, key string, body []byte, etag string) (string, error)
+}
+
+// Object is one object as read: its body and the ETag of that copy, a
+// tag that changes with each write. The ETag is empty when there is no
+// object.
+type Object struct {
+	Body []byte
+	ETag string
+}
+
+// New gives the store whose state is at path among objects, reading the
+// state every readEvery while watched.
+func New(objects Objects, path string, lease LeaseTimes, readEvery time.Duration) (*Store, error) {
 	if lease.RetryPeriod <= 0 || lease.RetryPeriod >= lease.Duration || readEvery <= 0 {
 		return nil, fmt.Errorf("%w: retry period %s, duration %s, read every %s", ErrTimes, lease.RetryPeriod, lease.Duration, readEvery)
 	}
-	if err := errors.Join(CheckPath(path), CheckEndpoint(bucket.Endpoint)); err != nil {
+	if err := CheckPath(path); err != nil {
 		return nil, err
 	}
-	base := baseAddress(bucket)
 	name := strings.TrimSuffix(path, ".json")
 	return &Store{
-		client: client, base: base, region: bucket.Region,
-		statePath: path, leasePath: name + ".proposer.json", checkPath: name + ".check.json",
-		keys: keys, lease: lease, readEvery: readEvery, written: make(chan struct{}),
+		objects: objects, statePath: path, leasePath: name + ".proposer.json", checkPath: name + ".check.json",
+		lease: lease, readEvery: readEvery, written: make(chan struct{}),
 	}, nil
 }
 
@@ -134,156 +120,6 @@ func CheckPath(path string) error {
 	return nil
 }
 
-// CheckEndpoint says whether endpoint is a service's address; empty is
-// AWS.
-func CheckEndpoint(endpoint string) error {
-	if endpoint == "" {
-		return nil
-	}
-	address, err := url.Parse(endpoint)
-	if err != nil || (address.Scheme != "http" && address.Scheme != "https") || address.Host == "" || address.RawQuery != "" {
-		return fmt.Errorf("%w: %q", ErrEndpoint, endpoint)
-	}
-	return nil
-}
-
-// baseAddress is the address each key goes after: the bucket in the host
-// name, or in the path, after the endpoint's own path.
-func baseAddress(bucket Bucket) url.URL {
-	endpoint := "https://s3." + bucket.Region + ".amazonaws.com"
-	if bucket.Endpoint != "" {
-		endpoint = bucket.Endpoint
-	}
-	// CheckEndpoint has parsed it already.
-	base, _ := url.Parse(endpoint)
-	base.Path = strings.TrimSuffix(base.Path, "/")
-	if bucket.PathStyle {
-		base.Path += "/" + bucket.Name
-	} else {
-		base.Host = bucket.Name + "." + base.Host
-	}
-	return *base
-}
-
-// file is one file as read: its body and the ETag of that copy. The ETag
-// is empty when there is no file.
-type file struct {
-	body []byte
-	etag string
-}
-
-// get reads the file at key. When its ETag is still unless, the service
-// sends no body, and get gives the file with that ETag alone.
-func (s *Store) get(ctx context.Context, key, unless string) (file, error) {
-	headers := http.Header{}
-	if unless != "" {
-		headers.Set("If-None-Match", unless)
-	}
-	answer, err := s.call(ctx, http.MethodGet, key, nil, headers)
-	if err != nil {
-		return file{}, err
-	}
-	defer func() { _ = answer.Body.Close() }()
-	switch answer.StatusCode {
-	case http.StatusNotFound:
-		return file{}, missingBucket(answer)
-	case http.StatusNotModified:
-		return file{etag: unless}, nil
-	case http.StatusOK:
-	default:
-		return file{}, refused(answer)
-	}
-	body, err := io.ReadAll(io.LimitReader(answer.Body, maxFile+1))
-	if err != nil {
-		return file{}, err
-	}
-	if len(body) > maxFile {
-		return file{}, fmt.Errorf("%w: %s", ErrTooLarge, key)
-	}
-	// With no ETag, the next write would have no condition to rest on.
-	etag := answer.Header.Get("ETag")
-	if etag == "" {
-		return file{}, fmt.Errorf("%w: GET %s answered with no ETag", ErrAnswer, answer.Request.URL.Path)
-	}
-	return file{body: body, etag: etag}, nil
-}
-
-// onlyIf is the condition of a write: If-Match on the ETag of the copy
-// read, or If-None-Match: * when there was no file.
-func onlyIf(etag string) http.Header {
-	if etag == "" {
-		return http.Header{"If-None-Match": {"*"}}
-	}
-	return http.Header{"If-Match": {etag}}
-}
-
-// put writes body at key if the condition holds. It gives the new copy's
-// ETag; a condition that failed is store.ErrConflict.
-func (s *Store) put(ctx context.Context, key string, body []byte, condition http.Header) (string, error) {
-	answer, err := s.call(ctx, http.MethodPut, key, body, condition)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = answer.Body.Close() }()
-	switch answer.StatusCode {
-	case http.StatusOK:
-		return answer.Header.Get("ETag"), nil
-	// 412: the condition failed. 409: the write raced another, or a
-	// delete. 404: the file was deleted since it was read, unless the
-	// bucket is missing.
-	case http.StatusNotFound:
-		if err := missingBucket(answer); err != nil {
-			return "", err
-		}
-		return "", fmt.Errorf("%w: %s answered %d", store.ErrConflict, key, answer.StatusCode)
-	case http.StatusPreconditionFailed, http.StatusConflict:
-		return "", fmt.Errorf("%w: %s answered %d", store.ErrConflict, key, answer.StatusCode)
-	default:
-		return "", refused(answer)
-	}
-}
-
-// call signs and sends one call for the file at key.
-func (s *Store) call(ctx context.Context, method, key string, body []byte, headers http.Header) (*http.Response, error) {
-	keys, err := s.keys(ctx)
-	if err != nil {
-		return nil, err
-	}
-	address := s.base
-	address.Path += "/" + key
-	// It cannot fail: the method is the store's own, and the address was
-	// parsed in New.
-	request, _ := http.NewRequestWithContext(ctx, method, address.String(), bytes.NewReader(body))
-	request.URL = &address
-	for name, values := range headers {
-		request.Header[name] = values
-	}
-	sigv4.Sign(request, body, keys, s.region, "s3", time.Now())
-	return s.client.Do(request)
-}
-
-// refused is an answer the store cannot use, with its status and the
-// start of what the service said, such as its error code.
-func refused(answer *http.Response) error {
-	said, _ := io.ReadAll(io.LimitReader(answer.Body, 512))
-	return refusal(answer, said)
-}
-
-// missingBucket is the error of a 404 answer whose code says the bucket,
-// not the file, is missing, as with a mistyped bucket name; nil when it is
-// only the file.
-func missingBucket(answer *http.Response) error {
-	said, _ := io.ReadAll(io.LimitReader(answer.Body, 512))
-	if bytes.Contains(said, []byte("<Code>NoSuchBucket</Code>")) {
-		return refusal(answer, said)
-	}
-	return nil
-}
-
-func refusal(answer *http.Response, said []byte) error {
-	return fmt.Errorf("%w: %s %s answered %d: %s", ErrAnswer, answer.Request.Method, answer.Request.URL.Path, answer.StatusCode, said)
-}
-
 // Read returns the state as stored now; no file yet is the empty state,
 // before the first ring.
 func (s *Store) Read(ctx context.Context) (store.State, error) {
@@ -294,12 +130,12 @@ func (s *Store) Read(ctx context.Context) (store.State, error) {
 // read returns the state and the ETag of the copy it read, empty when
 // there is no file.
 func (s *Store) read(ctx context.Context) (store.State, string, error) {
-	read, err := s.get(ctx, s.statePath, "")
-	if err != nil || read.etag == "" {
+	read, err := s.objects.Get(ctx, s.statePath, "")
+	if err != nil || read.ETag == "" {
 		return store.State{}, "", err
 	}
-	state, err := parse(read.body)
-	return state, read.etag, err
+	state, err := parse(read.Body)
+	return state, read.ETag, err
 }
 
 func parse(body []byte) (store.State, error) {
@@ -330,7 +166,7 @@ func (s *Store) Swap(ctx context.Context, from, to store.State) error {
 	if stored.Current != from.Current || stored.Next != from.Next {
 		return fmt.Errorf("%w: stored %d/%d, read %d/%d", store.ErrConflict, stored.Current, stored.Next, from.Current, from.Next)
 	}
-	if _, err = s.put(ctx, s.statePath, body, onlyIf(etag)); err != nil {
+	if _, err = s.objects.Put(ctx, s.statePath, body, etag); err != nil {
 		return err
 	}
 	s.lock.Lock()
@@ -357,13 +193,14 @@ func (s *Store) checkConditions(ctx context.Context) error {
 		return nil
 	}
 	body := []byte(`{"checks":"conditional writes"}`)
-	if _, err := s.put(ctx, s.checkPath, body, onlyIf("")); err != nil && !errors.Is(err, store.ErrConflict) {
+	if _, err := s.objects.Put(ctx, s.checkPath, body, ""); err != nil && !errors.Is(err, store.ErrConflict) {
 		return err
 	}
-	for _, condition := range []http.Header{onlyIf(`"not-its-etag"`), onlyIf("")} {
-		_, err := s.put(ctx, s.checkPath, body, condition)
+	// Once only over a copy that is not there, once only if there is none.
+	for _, etag := range []string{`"not-its-etag"`, ""} {
+		_, err := s.objects.Put(ctx, s.checkPath, body, etag)
 		if err == nil {
-			return fmt.Errorf("%w: it wrote with %v", ErrNoConditionalWrites, condition)
+			return fmt.Errorf("%w: it wrote over %s with the ETag %q", ErrNoConditionalWrites, s.checkPath, etag)
 		}
 		if !errors.Is(err, store.ErrConflict) {
 			return err
