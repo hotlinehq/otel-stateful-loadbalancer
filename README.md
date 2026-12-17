@@ -6,7 +6,7 @@ OpenTelemetry Collector load balancing with one owner per routing key, safe acro
 
 Some receivers of telemetry keep state per key, such as latency percentiles per route and minute. They give right answers only when all data for one key reaches one instance, and never two at once. The Collector's `loadbalancing` exporter routes by key, but while the set of receivers changes, two receivers can get the same key. This project closes that gap. How and why: [docs/spec.md](docs/spec.md), checked with a model checker ([docs/tla/](docs/tla/README.md)).
 
-Status: the design is agreed; the code is being built step by step ([docs/work-plan.md](docs/work-plan.md)). Built: the receiver guard and its `ring_guard` extension, for HTTP and gRPC servers; the exporter for traces, metrics, logs and profiles over HTTP or gRPC, with `static`, `kubernetes`, `dns`, `dns_srv` or `file` service discovery and the `in_memory`, `kubernetes` or `s3` store; and the proposer, which changes the ring when the receivers change. Next: the image's own fault tests (step 6).
+Status: the design is agreed; the code is being built step by step ([docs/work-plan.md](docs/work-plan.md)). Built: the receiver guard and its `ring_guard` extension, for HTTP and gRPC servers; the exporter for traces, metrics, logs and profiles over HTTP or gRPC, with `static`, `kubernetes`, `dns`, `dns_srv` or `file` service discovery and the `in_memory`, `kubernetes`, `s3` or `folder` store; and the proposer, which changes the ring when the receivers change. Next: the image's own fault tests (step 6).
 
 ## Contract with the receivers
 
@@ -86,6 +86,8 @@ exporters:
       #   force_path_style: true           # optional; MinIO needs it
       #   access_key_id: ${env:S3_ACCESS_KEY_ID}  # optional; both or neither: neither is the pod's AWS role
       #   secret_access_key: ${file:/var/run/secrets/s3/secret}  # optional; ${env:...} works too
+      # folder:                            # senders on one machine, or sharing NFS 4.1
+      #   path: /var/lib/rings/latency     # required; an existing folder, one ring each
     routing_key:
       default: [service.instance.id, domain, route]
       traces: [trace_id]                   # optional: a signal's own key
@@ -243,6 +245,10 @@ Treat the right to write those files as the right to route data, as with the Con
 ```
 
 Every write the store makes has a condition, its check file's too, so the policy covers all three files.
+
+**`folder`**: senders on one machine, or on many machines sharing a folder over NFS 4.1, keep the ring as numbered files in a folder: `ring.1`, `ring.2`, and so on, one per change. A file is first written under a temporary name, flushed to disk, then linked to its number, which the file system refuses if the name is taken, so two proposers cannot both win. Old files are deleted by any sender after each write: an empty file such as `ring.boundary.6` says which numbers may go, and a sender that wrote or read a number at or under it starts again, so no paused sender brings an old ring back. The proposer role is a second chain in the same folder, `proposer.N`, with the same rules. No locks and no shared clock. Senders read the ring every second.
+
+The folder must never lose a file it confirmed. Use a disk that keeps flushed writes (ext4, XFS, btrfs; not tmpfs). On NFS, use version 4.1 or newer, export with `sync`, and mount with `lookupcache=positive` or `lookupcache=none`, so a machine never remembers that a newer file is missing. The store does not check these yet. Give each deployment its own folder.
 
 ### Routing key
 

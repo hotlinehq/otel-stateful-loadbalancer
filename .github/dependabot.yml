@@ -21,6 +21,7 @@ updates:
       - /store/storetest
       - /store/kube
       - /store/s3
+      - /store/folder
     schedule:
       interval: weekly
     ignore:

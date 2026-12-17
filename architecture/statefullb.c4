@@ -87,7 +87,7 @@ model {
       proposer = component 'Proposer' 'Runs inside the exporter on one sender at a time: health and fence calls every 2 seconds, proposes and commits ring changes' {
         technology 'Go, core package, built (step 5)'
       }
-      store = component 'Store' 'Holds only the ring: in_memory on the sender\'s disk, kubernetes in a ConfigMap and a Lease, or s3 in a JSON file in a bucket' {
+      store = component 'Store' 'Holds only the ring: in_memory on the sender\'s disk, kubernetes in a ConfigMap and a Lease, s3 in a JSON file in a bucket, or folder in numbered files in a folder' {
         technology 'Go, built (step 4)'
       }
       discovery = component 'Service discovery' 'Which receivers exist, how to reach them, which are gone: a static list, the pods of a Kubernetes service, the addresses or SRV targets of a DNS name, or the addresses in a file' {
@@ -110,9 +110,17 @@ model {
       technology 'Go module, standard library only, built'
       description 'The ring in a JSON file, written with conditional writes on its ETag; the proposer role in a lease file next to it; the ring read every second; each call signed by the adapter itself'
     }
+    folderAdapter = container 'Folder adapter' {
+      technology 'Go module, standard library only, built'
+      description 'The ring as a chain of numbered files, each made only under a free name; a boundary file says which old files may be deleted; the proposer role a second chain; the ring read every second'
+    }
   }
 
   objectStore = system 'S3 service' 'Any service that speaks S3\'s API and honours conditional writes, such as AWS S3, MinIO or Cloudflare R2: holds the ring and the proposer lease' {
+    style { color muted }
+  }
+
+  fileSystem = system 'File system' 'A local disk for senders on one machine, or NFS 4.1 shared by many: holds the ring and the proposer role' {
     style { color muted }
   }
 
@@ -128,6 +136,8 @@ model {
   lb.adapter -> kube 'compare-and-swap'
   lb.sender.store -> lb.s3Adapter 's3 store'
   lb.s3Adapter -> objectStore 'conditional writes, reads every second'
+  lb.sender.store -> lb.folderAdapter 'folder store'
+  lb.folderAdapter -> fileSystem 'create only if the name is free, list, read every second'
   lb.sender -> metrics 'own metrics, OTLP'
   operator -> lb.sender 'config'
   operator -> service 'scales'

@@ -4,6 +4,7 @@ use (
 	.
 	./exporter/statefulloadbalancingexporter
 	./extension/ringguardextension
+	./store/folder
 	./store/kube
 	./store/s3
 	./store/storetest

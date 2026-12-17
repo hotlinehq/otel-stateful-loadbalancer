@@ -14,6 +14,7 @@ import (
 
 	"github.com/hotlinehq/otel-stateful-loadbalancer/ring"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store"
+	"github.com/hotlinehq/otel-stateful-loadbalancer/store/folder"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store/kube"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store/s3"
 	"github.com/hotlinehq/otel-stateful-loadbalancer/store/s3/sigv4"
@@ -184,4 +185,17 @@ func s3Store(config *S3StoreConfig, getenv func(string) string) (*s3.Store, erro
 	}
 	bucket := s3.Bucket{Endpoint: config.Endpoint, Region: config.Region, Name: config.Bucket, PathStyle: config.ForcePathStyle}
 	return s3.New(client, bucket, config.FilePath, keys, s3.LeaseTimes{Duration: roleDuration, RetryPeriod: roleRetryPeriod}, s3ReadEvery)
+}
+
+// folderReadEvery is how often a sender reads the ring from its folder,
+// which tells no one of a change (store decision 30).
+const folderReadEvery = time.Second
+
+// folderStore is the folder store the config names.
+func folderStore(config *FolderStoreConfig) (*folder.Store, error) {
+	kept, err := folder.New(config.Path, folder.LeaseTimes{Duration: roleDuration, RetryPeriod: roleRetryPeriod}, folderReadEvery)
+	if err != nil {
+		return nil, fmt.Errorf("store.folder: %w", err)
+	}
+	return kept, nil
 }

@@ -19,6 +19,7 @@ exclude:
   - store/storetest
   - store/kube
   - store/s3
+  - store/folder
   - distro
   - load
   - _upstream

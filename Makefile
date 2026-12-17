@@ -3,7 +3,7 @@ include .github/scripts/collector.env
 
 # Every Go module here. The core has the standard library only; each
 # Collector component is a module of its own (docs/decisions/scaffold.md).
-MODULES = . exporter/statefulloadbalancingexporter extension/ringguardextension store/storetest store/kube store/s3
+MODULES = . exporter/statefulloadbalancingexporter extension/ringguardextension store/storetest store/kube store/s3 store/folder
 # The store tests run in their own module, so the in-memory store they
 # test is counted there (store decision 14); the fake Kubernetes API server
 # in store/kube/kubetest is counted by the Kubernetes store's tests, and the
@@ -114,10 +114,13 @@ docs/tla/CommunityModules-deps.jar:
 
 # tla-trace runs the real proposer, guards and store for seeds 1 to SEEDS
 # (default 200), writes a trace of each run, and has the model checker
-# follow each through RingSwitch.tla; it runs on every pull request
+# follow each through RingSwitch.tla; then the same for the folder store's
+# boundary chain through docs/tla/filestore/BoundaryChain.tla. It runs on
+# every pull request
 # (docs/tla/trace/README.md). More by hand: make tla-trace SEEDS=2000
 tla-trace: docs/tla/tla2tools.jar docs/tla/CommunityModules-deps.jar
 	docs/tla/trace/check.sh $(SEEDS)
+	docs/tla/filestore/trace-check.sh $(SEEDS)
 
 # The load test (load/README.md, docs/decisions/load-test.md). load-build
 # builds what it runs: the Collector it measures (load/otelcol.yaml), k6
