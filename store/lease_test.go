@@ -84,6 +84,14 @@ var _ = Describe("The proposer lease", func() {
 		Expect(sut.TryBecomingProposerUntilCancelled(sut.Process("second"))).To(MatchError(context.Canceled))
 	})
 
+	It("refuses times where the holder could not renew the lease before it ends", func() {
+		for _, times := range []store.LeaseTimes{{Duration: time.Second}, {Duration: time.Second, RetryPeriod: time.Second}} {
+			Expect(times.Check()).To(MatchError(store.ErrLeaseTimes), "%+v", times)
+			Expect(sut.TryBecomingProposerWith(sut.Process("first"), times)).To(MatchError(store.ErrLeaseTimes))
+		}
+		Expect(leaseTimes().Check()).To(Succeed())
+	})
+
 	It("tries nothing when the caller has already given up", func() {
 		process := sut.Process("first")
 		Expect(sut.TryBecomingProposerAlreadyCancelled(process)).To(MatchError(context.Canceled))
@@ -167,6 +175,12 @@ func (s *leaseSUT) TryBecomingProposerAlreadyCancelled(process string) error {
 	ctx, giveUp := context.WithCancel(context.Background())
 	giveUp()
 	_, err := store.BecomeProposer(ctx, s.links[process], []byte(process), leaseTimes())
+	return err
+}
+
+// TryBecomingProposerWith asks for the role with times.
+func (s *leaseSUT) TryBecomingProposerWith(process string, times store.LeaseTimes) error {
+	_, err := store.BecomeProposer(context.Background(), s.links[process], []byte(process), times)
 	return err
 }
 

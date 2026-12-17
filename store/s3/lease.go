@@ -3,6 +3,7 @@ package s3
 import (
 	"context"
 	"crypto/rand"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -47,8 +48,14 @@ func (l leaseFile) Get(ctx context.Context) (holder []byte, tag string, err erro
 	return []byte(name), read.ETag, nil
 }
 
+// Put refuses an answer with no ETag: the next renewal would have no
+// condition to rest on.
 func (l leaseFile) Put(ctx context.Context, holder []byte, tag string) (string, error) {
-	return l.objects.Put(ctx, l.path, leaseBody(holder, time.Now()), tag)
+	etag, err := l.objects.Put(ctx, l.path, leaseBody(holder, time.Now()), tag)
+	if err == nil && etag == "" {
+		return "", fmt.Errorf("%w: PUT %s answered with no ETag", ErrAnswer, l.path)
+	}
+	return etag, err
 }
 
 func leaseBody(holder []byte, at time.Time) []byte {

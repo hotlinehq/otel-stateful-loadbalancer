@@ -153,8 +153,16 @@ S3's way to make a compare-and-swap: a write with `If-Match: <ETag>` goes throug
 _Avoid_: optimistic write, precondition (S3's word for the header, not the idea)
 
 **ETag**:
-The tag an S3 service gives each stored copy of a file; it changes whenever the content changes. The S3 store reads it with the state and writes with it, and never shows it to the core: the versions stay what a swap compares.
+The tag an S3 service gives each stored copy of a file; it changes whenever the content changes. The S3 store reads it with the state and writes with it, and never shows it to the core for the state: the versions stay what a swap compares. For the lease file it is the lease's tag.
 _Avoid_: revision, hash
+
+**Lease**:
+The one record that names who holds the proposer role, empty once the role was given up: `store.Lease`, read with a tag and written only over that copy. Every store holds the role through it with the same rule, `store.BecomeProposer` (store decision 32). In S3 it is the lease file, in Kubernetes the Lease object, in a folder the `proposer` chain.
+_Avoid_: lock, election
+
+**Tag**:
+What changes on every write of the lease, so others see its holder is alive: the ETag in S3, the `resourceVersion` in Kubernetes, the newest file's number in a folder. Its value means nothing else.
+_Avoid_: version (the ring has versions)
 
 **Lease file**:
 The S3 store's record of who holds the proposer role, next to the state as `<name>.proposer.json`: the holder's token and the time of the write, so each write differs. The holder rewrites it every 2 seconds; another sender takes the role once the file has not changed for 15 seconds, timed on its own clock.

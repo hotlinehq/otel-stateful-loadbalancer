@@ -308,6 +308,11 @@ var _ = Describe("The S3 store", func() {
 			Expect(held.Done()).To(BeClosed())
 		})
 
+		It("does not hold the role when the service answers a lease write with no ETag, as the next renewal would have no condition to rest on", func() {
+			holds := sut.StartBecomingProposer(sut.ProcessWithoutETagsOnWrites())
+			Consistently(holds).WithTimeout(10 * testLease().RetryPeriod).ShouldNot(BeClosed())
+		})
+
 		It("has given the lease up by the time it tells the holder the role ended", func() {
 			held, resign := sut.BecomeProposerUntilResigned(sut.Process())
 			resign()
@@ -520,6 +525,12 @@ func (s *s3SUT) ProcessOfAnotherBucket() *s3.Store {
 // way, as behind a proxy that drops it.
 func (s *s3SUT) ProcessWithoutETags() *s3.Store {
 	return s.processOver(&link{dropETags: true}, s.bucket())
+}
+
+// ProcessWithoutETagsOnWrites is a process whose service answers its
+// writes with no ETag, though its reads with one.
+func (s *s3SUT) ProcessWithoutETagsOnWrites() *s3.Store {
+	return s.processOver(&link{dropWriteETags: true}, s.bucket())
 }
 
 func (s *s3SUT) processOver(network *link, where s3.Bucket) *s3.Store {
@@ -750,6 +761,7 @@ type link struct {
 	refuseUnconditional bool
 	failIfMatch         bool
 	dropETags           bool
+	dropWriteETags      bool
 }
 
 func (l *link) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -766,7 +778,7 @@ func (l *link) RoundTrip(r *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	if l.dropETags {
+	if l.dropETags || l.dropWriteETags && r.Method == http.MethodPut {
 		answer.Header.Del("ETag")
 	}
 	if l.stalled.Load() {

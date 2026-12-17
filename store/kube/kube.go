@@ -74,8 +74,8 @@ type Store struct {
 // New gives the store of the state in state and the proposer role in
 // role, as the process identity, holding the role with times.
 func New(state WatchedObject, role Object, identity string, times LeaseTimes) (*Store, error) {
-	if times.RetryPeriod <= 0 || times.RetryPeriod >= times.Duration {
-		return nil, fmt.Errorf("%w: retry period %s, duration %s", ErrTimes, times.RetryPeriod, times.Duration)
+	if err := times.Check(); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrTimes, err)
 	}
 	return &Store{state: state, role: role, identity: identity, times: times}, nil
 }

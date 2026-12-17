@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"time"
 )
 
@@ -32,11 +34,23 @@ type Lease interface {
 
 // LeaseTimes are how the proposer role is held: how long the lease lasts
 // unchanged before another process takes it, and how often the holder
-// renews it and others look at it. The retry period must be above 0 and
-// shorter than the duration, so the holder can renew before it ends.
+// renews it and others look at it.
 type LeaseTimes struct {
 	Duration    time.Duration
 	RetryPeriod time.Duration
+}
+
+// ErrLeaseTimes refuses lease times where the holder could not renew the
+// lease before it ends.
+var ErrLeaseTimes = errors.New("the lease's retry period must be above 0 and shorter than its duration")
+
+// Check refuses times where the holder could not renew the lease before
+// it ends: a retry period of 0 or less, or not shorter than the duration.
+func (t LeaseTimes) Check() error {
+	if t.RetryPeriod <= 0 || t.RetryPeriod >= t.Duration {
+		return fmt.Errorf("%w: retry period %s, duration %s", ErrLeaseTimes, t.RetryPeriod, t.Duration)
+	}
+	return nil
 }
 
 // BecomeProposer waits until this process holds the role in lease, named
@@ -44,6 +58,9 @@ type LeaseTimes struct {
 // process wrote the lease, or a renewal failed or came too late. Ending
 // ctx gives the role up at once.
 func BecomeProposer(ctx context.Context, lease Lease, holder []byte, times LeaseTimes) (context.Context, error) {
+	if err := times.Check(); err != nil {
+		return nil, err
+	}
 	tag, renewed, err := takeLease(ctx, lease, holder, times)
 	if err != nil {
 		return nil, err

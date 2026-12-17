@@ -63,7 +63,7 @@ type Store struct {
 // New gives the store in the folder at path, reading the ring every
 // readEvery while watched.
 func New(path string, lease LeaseTimes, readEvery time.Duration) (*Store, error) {
-	if lease.RetryPeriod <= 0 || lease.RetryPeriod >= lease.Duration || readEvery <= 0 {
+	if err := lease.Check(); err != nil || readEvery <= 0 {
 		return nil, fmt.Errorf("%w: retry period %s, duration %s, read every %s", ErrTimes, lease.RetryPeriod, lease.Duration, readEvery)
 	}
 	if err := CheckPath(path); err != nil {
