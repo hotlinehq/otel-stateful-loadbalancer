@@ -1,6 +1,6 @@
 # Releasing
 
-A release is a version number such as `v0.1.0`, tagged on main, which makes the image, the GitHub Release and the Go modules that others build with (release questions Q1 to Q5, Peter, 2026-12-17, in `docs/decisions/scaffold.md`, decision 16). Tagging and publishing reach outside the repository: only after Peter says go.
+A release is a version number such as `v0.1.0`, tagged on main, which makes the image, the GitHub Release and the Go modules that others build with (release questions Q1 to Q5, Peter, 2026-12-17, in `docs/decisions/scaffold.md`, decision 17). Tagging and publishing reach outside the repository: only after Peter says go.
 
 ## Steps
 
