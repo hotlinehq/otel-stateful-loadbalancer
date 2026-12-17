@@ -1,6 +1,6 @@
 # otel-stateful-loadbalancer
 
-![Senders route each routing key to its one owner in the stateful service, with the ring version on every request; a ring change goes through the store in four steps, and service discovery says which receivers exist and which are gone](architecture/stateful-loadbalancer.png)
+![Senders route each routing key to its one owner in the stateful service, with the ring version on every request; a ring change goes through the store in four steps; the store is kept in one of four kinds, in_memory, kubernetes, s3 or folder; and service discovery says which receivers exist and which are gone](architecture/stateful-loadbalancer.png)
 
 OpenTelemetry Collector load balancing with one owner per routing key, safe across scaling.
 
@@ -14,7 +14,7 @@ What the load balancer sends a receiver (two headers, three kinds of call) and t
 
 ## In your own Collector build
 
-Add the exporter (senders) and the extension (receivers) to your [Collector builder](https://opentelemetry.io/docs/collector/custom-collector/) config. Both are built against Collector v0.166.0:
+Add the exporter (senders) and the extension (receivers) to your [Collector builder](https://opentelemetry.io/docs/collector/custom-collector/) config. Both are built against Collector v0.166.0 and need Go 1.27.5 or newer:
 
 ```yaml
 exporters:
@@ -86,7 +86,7 @@ exporters:
       #   force_path_style: true           # optional; MinIO needs it
       #   access_key_id: ${env:S3_ACCESS_KEY_ID}  # optional; both or neither: neither is the pod's AWS role
       #   secret_access_key: ${file:/var/run/secrets/s3/secret}  # optional; ${env:...} works too
-      # folder:                            # senders on one machine, or sharing NFS 4.1
+      # folder:                            # senders on one machine, or sharing Amazon EFS
       #   path: /var/lib/rings/latency     # required; an existing folder, one ring each
     routing_key:
       default: [service.instance.id, domain, route]
@@ -223,7 +223,7 @@ With `dns`, `dns_srv` and `file`, a receiver that leaves the list while it still
 
 **`kubernetes`**: any number of senders share the ring in a ConfigMap, and one of them at a time changes it, under a Lease. Both are named after the exporter: `stateful-loadbalancing` for `stateful_loadbalancing`, `stateful-loadbalancing-latency` for `stateful_loadbalancing/latency`. `namespace` is where they are; the sender's own by default. Outside a cluster, the sender reads the kubeconfig file `KUBECONFIG` names.
 
-**`s3`**: any number of senders share the ring in one JSON file in a bucket of any service that speaks S3's API: AWS S3, MinIO, Cloudflare R2, OVHcloud and others. Each write is conditional: it goes through only if the file is still the copy the writer read (`If-Match` on its ETag, a tag the service gives each stored copy), so two proposers cannot both win. Before its first write, the store checks that the service refuses a write whose condition fails, and writes nothing to one that does not. The proposer role is a lease file next to it: `rings/team-a/latency.proposer.json` for the example, and a check file, `latency.check.json`, so `file_path` must not end in `.proposer.json` or `.check.json`. Senders read the ring every second, so a ring change may take a second longer to reach them. Calls are signed by the exporter itself, with no AWS SDK.
+**`s3`**: any number of senders share the ring in one JSON file in a bucket of any service that speaks S3's API: AWS S3, MinIO, Cloudflare R2, OVHcloud and others. Each write is conditional: it goes through only if the file is still the copy the writer read (`If-Match` on its ETag, a tag the service gives each stored copy), so two proposers cannot both win. Before its first write, the store checks that the service refuses a write whose condition fails, and writes nothing to one that does not. The proposer role is a lease file next to it: `rings/team-a/latency.proposer.json` for the example, and a check file, `latency.check.json`, so `file_path` must not end in `.proposer.json` or `.check.json`. Senders read the ring every second, so a ring change may take a second longer to reach them. Calls are signed by the exporter itself, with no AWS SDK; tests check its signatures against AWS's own examples, and the escaping of each edge of the letters and digits a path may keep as they are.
 
 Without `access_key_id` and `secret_access_key`, the store uses the pod's AWS role: its Kubernetes service account role (`AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_ROLE_ARN`) or EKS Pod Identity (`AWS_CONTAINER_CREDENTIALS_FULL_URI`), with keys that end by themselves and are renewed before they do. A secret read with `${file:...}` is read once, at start. The key needs `s3:GetObject` and `s3:PutObject` on the three files, or their folder.
 
@@ -246,9 +246,9 @@ Treat the right to write those files as the right to route data, as with the Con
 
 Every write the store makes has a condition, its check file's too, so the policy covers all three files.
 
-**`folder`**: senders on one machine, or on many machines sharing a folder over NFS 4.1, keep the ring as numbered files in a folder: `ring.1`, `ring.2`, and so on, one per change. A file is first written under a temporary name, flushed to disk, then linked to its number, which the file system refuses if the name is taken, so two proposers cannot both win. Old files are deleted by any sender after each write: an empty file such as `ring.boundary.6` says which numbers may go, and a sender that wrote or read a number at or under it starts again, so no paused sender brings an old ring back. The proposer role is a second chain in the same folder, `proposer.N`, with the same rules. No locks and no shared clock. Senders read the ring every second.
+**`folder`**: senders on one machine, or on many machines sharing a folder over NFS 4.1 such as Amazon EFS, keep the ring as numbered files in a folder: `ring.1`, `ring.2`, and so on, one per change. A file is first written under a temporary name, flushed to disk, then linked to its number, which the file system refuses if the name is taken, so two proposers cannot both win. Old files are deleted by any sender after each write: an empty file such as `ring.boundary.6` says which numbers may go, and a sender that wrote or read a number at or under it starts again, so no paused sender brings an old ring back. The proposer role is a second chain in the same folder, `proposer.N`, with the same rules. No locks and no shared clock. Senders read the ring every second.
 
-The folder must never lose a file it confirmed. Use a disk that keeps flushed writes (ext4, XFS, btrfs; not tmpfs). On NFS, use version 4.1 or newer, export with `sync`, and mount with `lookupcache=positive` or `lookupcache=none`, so a machine never remembers that a newer file is missing. The store does not check these yet. Give each deployment its own folder.
+The folder must never lose a file it confirmed. Use a disk that keeps flushed writes (ext4, XFS, btrfs; not tmpfs). On NFS, use version 4.1 or newer, export with `sync`, and mount with `lookupcache=positive` or `lookupcache=none`, so a machine never remembers that a newer file is missing. Amazon EFS, in its regional kind, meets these rules and is the one shared folder this README names: it keeps each write in several zones before it answers, as S3 Standard does. A self-run NFS server, or a Kubernetes volume many pods can write at once, is only as safe as a server the store cannot see: prefer the `s3` store there. The store does not check these rules yet. Give each deployment its own folder.
 
 ### Routing key
 
@@ -280,6 +280,8 @@ make tla-break   # the model checks that must find a broken rule
 make tla-safety  # the model checks of the real algorithm (hours)
 make tla-check CONFIG=break-blindWrite.cfg   # one model check
 ```
+
+The Go version and the Collector release that every module builds with are pinned in one place, [.github/scripts/collector.env](.github/scripts/collector.env); change them only with `.github/scripts/update-collector.sh`, then update the numbers in [In your own Collector build](#in-your-own-collector-build). Dependabot sends one grouped pull request a week for the Go modules, the actions and the image's base; security updates still come on their own.
 
 Rules for contributors, people and AI alike: [CLAUDE.md](CLAUDE.md).
 
