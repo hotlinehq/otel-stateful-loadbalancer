@@ -15,6 +15,9 @@ set -uo pipefail
 config=${1:?usage: check.sh <config>.cfg}
 cd "$(dirname "$0")"
 test -f "$config" || { echo "$config: no such config"; exit 1; }
+case $config in
+  *Trace.cfg) echo "$config: is for the trace check, run make tla-trace"; exit 1 ;;
+esac
 
 # boundary-*.cfg configs are for BoundaryChain.tla, the others for
 # FileChain.tla.

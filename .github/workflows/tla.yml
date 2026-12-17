@@ -34,10 +34,12 @@ jobs:
       list: ${{ steps.list.outputs.list }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      # A *Trace.cfg file is for the trace check (make tla-trace), which
+      # replays recorded runs of the Go code; it is not a model check.
       - id: list
         env:
           FOLDER: ${{ inputs.model == 'filestore' && 'docs/tla/filestore' || 'docs/tla' }}
-        run: echo "list=$(cd "$FOLDER" && ls *.cfg | jq -R -s -c 'split("\n") | map(select(. != ""))')" >> "$GITHUB_OUTPUT"
+        run: echo "list=$(cd "$FOLDER" && ls *.cfg | grep -v 'Trace\.cfg$' | jq -R -s -c 'split("\n") | map(select(. != ""))')" >> "$GITHUB_OUTPUT"
   check:
     needs: configs
     if: inputs.model != 'filestore'
