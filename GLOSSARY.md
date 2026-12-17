@@ -21,7 +21,7 @@ The one receiver a ring maps a shard, and so each of its routing keys, to.
 _Avoid_: leader, primary
 
 **Proposer**:
-The one process that starts and commits a ring change, chosen through the adapter. In Kubernetes: the sender that holds the proposer Lease; in S3, the one that holds the lease file.
+The one process that starts and commits a ring change, chosen through the adapter. In Kubernetes: the sender named in the proposer Lease; in S3 and a folder, the one that holds the lease file.
 _Avoid_: leader, coordinator, controller
 
 ## Routing
@@ -223,3 +223,13 @@ _Avoid_: latency, delay, lag
 **Profile run**:
 One more run of a line after its repeats, with Go's profile pages switched on, that saves where the sender spends processor time and hands out memory. Its numbers are left out of every table, since taking a profile slows the sender.
 _Avoid_: profiling repeat, extra repeat
+
+## Fault tests
+
+**Fault test**:
+A scenario in `e2e/` that breaks real sender or receiver processes on purpose (frozen, killed, restarted) and then checks the spec's two promises: every accepted record arrives, and no key reaches an older owner.
+_Avoid_: chaos test, end-to-end test (it is one, but the word says nothing of the faults)
+
+**Accepted record**:
+A record a sender answered with success. It is on the sender's disk, and must arrive at a receiver even if the sender is killed, once it starts again.
+_Avoid_: sent record, acknowledged record

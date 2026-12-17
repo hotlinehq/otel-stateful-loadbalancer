@@ -78,9 +78,15 @@ ocb-check: builder
 
 # collector builds our image's Collector for GOARCH (default: this machine)
 # into dist/linux_<arch>.
+# The program reports VERSION, our release's number, not the Collector's
+# (release question Q2, Peter, 2026-12-17): the image workflow sets it from the git
+# tag. The manifest stays as update-collector.sh made it; the build reads a
+# copy with the version put in.
+VERSION ?= 0.0.0-dev
 collector: builder
 	mkdir -p distro/_build dist/linux_$$(go env GOARCH)
-	cd distro && GOWORK=off CGO_ENABLED=0 GOOS=linux $(BUILDER) --config manifest.yaml
+	sed 's/^  version: .*/  version: $(VERSION)/' distro/manifest.yaml > distro/_build/manifest.yaml
+	cd distro && GOWORK=off CGO_ENABLED=0 GOOS=linux $(BUILDER) --config _build/manifest.yaml
 	cp distro/_build/collector/otelcol-stateful-loadbalancer dist/linux_$$(go env GOARCH)/
 
 # image builds the image from the programs in dist/linux_amd64 and

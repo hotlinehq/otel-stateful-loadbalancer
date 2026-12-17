@@ -8,8 +8,8 @@ replace (
 )
 
 require (
-	github.com/hotlinehq/otel-stateful-loadbalancer v0.0.0-00010101000000-000000000000
-	github.com/hotlinehq/otel-stateful-loadbalancer/store/storetest v0.0.0-00010101000000-000000000000
+	github.com/hotlinehq/otel-stateful-loadbalancer v0.1.0
+	github.com/hotlinehq/otel-stateful-loadbalancer/store/storetest v0.1.0
 	github.com/onsi/ginkgo/v2 v2.37.0
 	github.com/onsi/gomega v1.45.0
 )

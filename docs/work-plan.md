@@ -95,7 +95,7 @@ Build: the proposer's rules in a core package (standard library only), run insid
 
 Tests: with the in-memory adapter and fake receivers behind the real guard: scale up, scale down, proposer replaced mid-change finishes the change, a receiver restarted mid-change is opened at `next`.
 
-## Step 6: `distro` and `e2e`
+## Step 6: `distro` and `e2e` (built)
 
 Build: builder config (OTLP receiver, file storage, this exporter). Fault tests, as godog feature files in their own `e2e/` module (scaffold decision 10), with real processes and a file-backed or in-memory adapter:
 - a sender frozen with SIGSTOP across a ring change, then resumed;

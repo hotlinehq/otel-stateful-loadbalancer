@@ -13,11 +13,11 @@ replace (
 
 require (
 	github.com/cucumber/godog v0.16.0
-	github.com/hotlinehq/otel-stateful-loadbalancer v0.0.0-20261211205643-ecee3e282262
+	github.com/hotlinehq/otel-stateful-loadbalancer v0.1.0
 	github.com/hotlinehq/otel-stateful-loadbalancer/load v0.0.0-00010101000000-000000000000
-	github.com/hotlinehq/otel-stateful-loadbalancer/store/folder v0.0.0-00010101000000-000000000000
-	github.com/hotlinehq/otel-stateful-loadbalancer/store/kube v0.0.0-00010101000000-000000000000
-	github.com/hotlinehq/otel-stateful-loadbalancer/store/s3 v0.0.0-00010101000000-000000000000
+	github.com/hotlinehq/otel-stateful-loadbalancer/store/folder v0.1.0
+	github.com/hotlinehq/otel-stateful-loadbalancer/store/kube v0.1.0
+	github.com/hotlinehq/otel-stateful-loadbalancer/store/s3 v0.1.0
 	k8s.io/api v0.37.4
 	k8s.io/apimachinery v0.37.4
 	k8s.io/client-go v0.37.4
