@@ -37,7 +37,7 @@ cover:
 		exit 1; }
 
 # lint needs golangci-lint v2.15 built with Go 1.27:
-#   GOTOOLCHAIN=go1.27.4 go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
+#   GOTOOLCHAIN=go1.27.5 go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
 lint:
 	bash .github/scripts/check-test-waits.sh
 	bash .github/scripts/check-goroutines.sh

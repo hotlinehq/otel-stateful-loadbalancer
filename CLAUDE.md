@@ -35,7 +35,7 @@ An OpenTelemetry Collector load balancer that keeps one owner per routing key, s
 ## Before every push
 
 - `make test` (every module, with the race detector) and `make cover` (every function 100% covered).
-- `make lint`. It needs golangci-lint v2.15 built with Go 1.27: `GOTOOLCHAIN=go1.27.4 go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0`. Never add a lint skip on your own; fix the cause, or ask Peter.
+- `make lint`. It needs golangci-lint v2.15 built with Go 1.27: `GOTOOLCHAIN=go1.27.5 go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0`. Never add a lint skip on your own; fix the cause, or ask Peter.
 - `make ocb-check` when the exporter or its dependencies change: it builds an outside Collector with the standard builder.
 - Run the decomplect skill on the changes and address its feedback.
 
