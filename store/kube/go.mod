@@ -1,11 +1,11 @@
 module github.com/hotlinehq/otel-stateful-loadbalancer/store/kube
 
-go 1.26.0
+go 1.26.7
 
 require (
 	github.com/hotlinehq/otel-stateful-loadbalancer v0.0.0-00010101000000-000000000000
 	github.com/hotlinehq/otel-stateful-loadbalancer/store/storetest v0.0.0-00010101000000-000000000000
-	github.com/onsi/ginkgo/v2 v2.35.0
+	github.com/onsi/ginkgo/v2 v2.37.0
 	github.com/onsi/gomega v1.45.0
 	k8s.io/api v0.37.4
 	k8s.io/apimachinery v0.37.4

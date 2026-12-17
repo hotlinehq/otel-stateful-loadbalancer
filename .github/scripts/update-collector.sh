@@ -21,11 +21,14 @@ cd "$root"
 
 if [ $# -eq 2 ]; then
   COLLECTOR_VERSION=$1 COLLECTOR_STABLE_VERSION=$2
-  COLLECTOR_GO=$(curl -fsSL "https://raw.githubusercontent.com/open-telemetry/opentelemetry-collector/v$COLLECTOR_VERSION/go.mod" |
+  release_go=$(curl -fsSL "https://raw.githubusercontent.com/open-telemetry/opentelemetry-collector/v$COLLECTOR_VERSION/go.mod" |
     awk '$1 == "go" { print $2; exit }')
+  # The go line never drops below what a library here already needs, and
+  # rises when the new release needs more.
+  GO_LINE=$(printf '%s\n%s\n' "$GO_LINE" "$release_go" | sort -V | tail -1)
   sed -i.bak -e "s/^COLLECTOR_VERSION=.*/COLLECTOR_VERSION=$COLLECTOR_VERSION/" \
     -e "s/^COLLECTOR_STABLE_VERSION=.*/COLLECTOR_STABLE_VERSION=$COLLECTOR_STABLE_VERSION/" \
-    -e "s/^COLLECTOR_GO=.*/COLLECTOR_GO=$COLLECTOR_GO/" .github/scripts/collector.env
+    -e "s/^GO_LINE=.*/GO_LINE=$GO_LINE/" .github/scripts/collector.env
   rm .github/scripts/collector.env.bak
   sed -i.bak -E -e "s#(go\.opentelemetry\.io/collector/[^ ]+) v0\.[0-9]+\.[0-9]+#\1 v$COLLECTOR_VERSION#" \
     -e "s#(go\.opentelemetry\.io/collector/[^ ]+) v1\.[0-9]+\.[0-9]+#\1 v$COLLECTOR_STABLE_VERSION#" distro/ocb-check.yaml
@@ -41,7 +44,7 @@ if [ $# -eq 2 ]; then
     # The load test's modules are outside go.work (Makefile, load-build).
     case $dir in load | load/*) export GOWORK=off ;; *) unset GOWORK ;; esac
     (cd "$dir" &&
-      go mod edit -go="$COLLECTOR_GO" &&
+      go mod edit -go="$GO_LINE" &&
       for dep in $(go list -m -f '{{if not .Main}}{{.Path}}{{end}}' all | grep '^go.opentelemetry.io/collector' || true); do
         case $(go list -m -f '{{.Version}}' "$dep") in
           v1.*) go get "$dep@v$COLLECTOR_STABLE_VERSION" ;;
@@ -50,7 +53,7 @@ if [ $# -eq 2 ]; then
       done &&
       go mod tidy)
   done < <(git ls-files '*go.mod')
-  go work edit -go="$COLLECTOR_GO"
+  go work edit -go="$GO_LINE"
 fi
 
 upstream="https://raw.githubusercontent.com/open-telemetry/opentelemetry-collector-releases/v$COLLECTOR_VERSION/distributions/otelcol-contrib/manifest.yaml"
