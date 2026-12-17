@@ -1,11 +1,11 @@
 module github.com/hotlinehq/otel-stateful-loadbalancer
 
-// The lowest Go the pinned Collector release needs, so anyone who can build
-// that Collector can build this. CI builds with a newer Go.
-go 1.26.0
+// The GO_LINE in .github/scripts/collector.env: the latest Go release,
+// never below the pinned Collector release's go line.
+go 1.27.5
 
 require (
-	github.com/onsi/ginkgo/v2 v2.35.0
+	github.com/onsi/ginkgo/v2 v2.37.0
 	github.com/onsi/gomega v1.45.0
 )
 

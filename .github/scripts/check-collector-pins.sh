@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # check-collector-pins.sh fails when a module here names a Collector module
-# at a version other than the pinned release, or has a go line above that
-# release's, and checks the outside build check's list too. Then the exporter drops into anyone's build of that release
+# at a version other than the pinned release, or has a go line other than
+# GO_LINE, and checks the outside build check's list too. Then the exporter drops into anyone's build of that release
 # without changing what the rest of their build gets (docs/decisions/scaffold.md).
 set -euo pipefail
 root=$(git rev-parse --show-toplevel)
@@ -17,8 +17,8 @@ while IFS= read -r mod; do
     status=1
   fi
   go=$(awk '$1 == "go" { print $2; exit }' "$mod")
-  if [ "$go" != "$COLLECTOR_GO" ]; then
-    echo "$mod: go $go, want go $COLLECTOR_GO, as Collector v$COLLECTOR_VERSION"
+  if [ "$go" != "$GO_LINE" ]; then
+    echo "$mod: go $go, want go $GO_LINE, the GO_LINE in collector.env"
     status=1
   fi
   while read -r path version; do
@@ -39,8 +39,8 @@ for list in distro/ocb-check.yaml load/otelcol.yaml; do
   done < <(awk '$2 == "gomod:" && $3 ~ /^go\.opentelemetry\.io\/collector/ { print $3, $4 }' "$list")
 done
 work=$(awk '$1 == "go" { print $2; exit }' go.work)
-if [ "$work" != "$COLLECTOR_GO" ]; then
-  echo "go.work: go $work, want go $COLLECTOR_GO"
+if [ "$work" != "$GO_LINE" ]; then
+  echo "go.work: go $work, want go $GO_LINE"
   status=1
 fi
 exit $status
