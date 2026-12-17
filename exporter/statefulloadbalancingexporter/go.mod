@@ -8,10 +8,10 @@ require (
 	github.com/hotlinehq/otel-stateful-loadbalancer/store/folder v0.0.0-00010101000000-000000000000
 	github.com/hotlinehq/otel-stateful-loadbalancer/store/kube v0.0.0-00010101000000-000000000000
 	github.com/hotlinehq/otel-stateful-loadbalancer/store/s3 v0.0.0-00010101000000-000000000000
-	github.com/klauspost/compress v1.20.4
+	github.com/klauspost/compress v1.21.0
 	github.com/onsi/ginkgo/v2 v2.37.0
 	github.com/onsi/gomega v1.45.0
-	github.com/pierrec/lz4/v4 v4.1.33
+	github.com/pierrec/lz4/v4 v4.1.35
 	github.com/stretchr/testify v1.12.1
 	go.opentelemetry.io/collector/component v1.72.0
 	go.opentelemetry.io/collector/component/componenttest v0.166.0
