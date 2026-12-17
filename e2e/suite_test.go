@@ -2,6 +2,7 @@ package e2e_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -100,6 +101,17 @@ func initializeScenario(sc *godog.ScenarioContext, collector string, kind storeK
 	recordSteps(sc, func() *recordsSUT { return s.records })
 }
 
+// The errors a scenario fails with.
+var (
+	errTimedOut     = errors.New("timed out")
+	errNoRecords    = errors.New("no sender accepted any record")
+	errLost         = errors.New("accepted records were lost")
+	errOlderOwner   = errors.New("records were accepted by an older owner of their key")
+	errStoreKind    = errors.New("E2E_STORE must be folder, kubernetes or s3")
+	errNoSender     = errors.New("no such sender")
+	errStillRunning = errors.New("a sender did not end within 10 seconds of SIGKILL")
+)
+
 // waitFor checks done every 100 milliseconds until it holds, or fails
 // after limit, saying what it waited for. A test never sleeps a fixed time
 // and hopes (docs/flakes.md).
@@ -110,7 +122,7 @@ func waitFor(limit time.Duration, what string, done func() bool) error {
 	for !done() {
 		select {
 		case <-deadline:
-			return fmt.Errorf("waited %s for %s", limit, what)
+			return fmt.Errorf("%w: waited %s for %s", errTimedOut, limit, what)
 		case <-tick.C:
 		}
 	}

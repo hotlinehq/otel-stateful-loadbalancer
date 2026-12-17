@@ -64,7 +64,7 @@ type ringSUT struct {
 }
 
 // readerLease is the lease the reader is made with; it never bids.
-var readerLease = 15 * time.Second
+const readerLease = 15 * time.Second
 
 func forStore(kind storeKind, work string) (*ringSUT, error) {
 	switch kind {
@@ -75,7 +75,7 @@ func forStore(kind storeKind, work string) (*ringSUT, error) {
 	case folderStore:
 		return forFolder(work)
 	}
-	return nil, fmt.Errorf("E2E_STORE must be folder, kubernetes or s3, not %q", kind)
+	return nil, fmt.Errorf("%w, not %q", errStoreKind, kind)
 }
 
 func forFolder(work string) (*ringSUT, error) {
@@ -191,7 +191,7 @@ func (s *ringSUT) waitForState(what string, holds func(store.State) bool) error 
 		return lastErr == nil && holds(last)
 	})
 	if err != nil {
-		return fmt.Errorf("%w; last read %+v, %v", err, last, lastErr)
+		return fmt.Errorf("%w; last read %+v, %w", err, last, lastErr)
 	}
 	return nil
 }

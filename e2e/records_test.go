@@ -2,6 +2,7 @@ package e2e_test
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net/http"
 	"sync"
@@ -87,7 +88,12 @@ func (s *recordsSUT) send(url string, refused *atomic.Bool, calls *atomic.Int64)
 		case <-every.C:
 		}
 		body, first := s.maker.Make(time.Now())
-		answer, err := s.client.Post(url, "application/x-protobuf", bytes.NewReader(body))
+		request, err := http.NewRequestWithContext(context.Background(), http.MethodPost, url, bytes.NewReader(body))
+		if err != nil {
+			continue
+		}
+		request.Header.Set("Content-Type", "application/x-protobuf")
+		answer, err := s.client.Do(request)
 		if err != nil {
 			continue
 		}
@@ -135,13 +141,13 @@ func (s *recordsSUT) Stop() {
 func (s *recordsSUT) EveryAcceptedArrives() error {
 	s.Stop()
 	if s.accepted.Count() == 0 {
-		return fmt.Errorf("no sender accepted any record")
+		return errNoRecords
 	}
 	err := waitFor(3*time.Minute, "every accepted record to arrive", func() bool {
 		return s.accepted.Missing(s.receivers.Delivered()) == 0
 	})
 	if err != nil {
-		return fmt.Errorf("%w: %d of %d accepted records lost", err, s.accepted.Missing(s.receivers.Delivered()), s.accepted.Count())
+		return fmt.Errorf("%w: %w: %d of %d", errLost, err, s.accepted.Missing(s.receivers.Delivered()), s.accepted.Count())
 	}
 	return nil
 }
@@ -150,7 +156,7 @@ func (s *recordsSUT) EveryAcceptedArrives() error {
 // below one another receiver had already accepted it at.
 func (s *recordsSUT) NoOlderOwner() error {
 	if report := s.receivers.Report(); report.OlderOwner != 0 {
-		return fmt.Errorf("%d records were accepted by an older owner of their key: %+v", report.OlderOwner, report)
+		return fmt.Errorf("%w: %d of them, %+v", errOlderOwner, report.OlderOwner, report)
 	}
 	return nil
 }

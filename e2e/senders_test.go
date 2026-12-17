@@ -1,8 +1,8 @@
 package e2e_test
 
 import (
+	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -133,7 +133,11 @@ func (s *sendersSUT) config(one *sender) map[string]any {
 
 // takesCalls says whether the sender's OTLP receiver answers.
 func (s *sendersSUT) takesCalls(one *sender) bool {
-	answer, err := http.Get(s.URL(one))
+	request, err := http.NewRequestWithContext(context.Background(), http.MethodGet, s.URL(one), http.NoBody)
+	if err != nil {
+		return false
+	}
+	answer, err := http.DefaultClient.Do(request)
 	if err != nil {
 		return false
 	}
@@ -164,7 +168,7 @@ func (s *sendersSUT) Names() []string {
 func (s *sendersSUT) Signal(name string, signal syscall.Signal) error {
 	one, ok := s.running[name]
 	if !ok {
-		return fmt.Errorf("no sender %q", name)
+		return fmt.Errorf("%w: %q", errNoSender, name)
 	}
 	return one.process.Process.Signal(signal)
 }
@@ -179,7 +183,7 @@ func (s *sendersSUT) Kill(name string) error {
 	case <-s.running[name].exited:
 		return nil
 	case <-time.After(10 * time.Second):
-		return errors.New("sender " + name + " did not end within 10 seconds of SIGKILL")
+		return fmt.Errorf("%w: %s", errStillRunning, name)
 	}
 }
 
@@ -203,7 +207,8 @@ func (s *sendersSUT) Close() {
 
 // freePort is a port nothing listens on now.
 func freePort() (int, error) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	var config net.ListenConfig
+	listener, err := config.Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		return 0, err
 	}
