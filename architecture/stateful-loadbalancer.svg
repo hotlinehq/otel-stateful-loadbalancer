@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1800 1000" width="1800" height="1000" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1800 1050" width="1800" height="1050" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
   <title>Stateful load balancer: one owner per routing key, safe across scaling</title>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
@@ -21,7 +21,7 @@
     </filter>
   </defs>
 
-  <rect width="1800" height="1000" fill="#FFFFFF"/>
+  <rect width="1800" height="1050" fill="#FFFFFF"/>
 
   <!-- Header -->
   <text x="60" y="78" font-size="38" font-weight="700" fill="#0F172A">stateful</text>
@@ -144,17 +144,35 @@
   <text x="855" y="282" font-size="11" fill="#155E75" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, monospace">ring-version</text>
 
   <!-- Store -->
-  <rect x="900" y="625" width="520" height="180" rx="20" fill="#EEF4FF" stroke="#2563EB" stroke-width="2" filter="url(#shadow)"/>
+  <rect x="900" y="625" width="520" height="230" rx="20" fill="#EEF4FF" stroke="#2563EB" stroke-width="2" filter="url(#shadow)"/>
   <text x="924" y="662" font-size="20" font-weight="700" fill="#1E3A8A">Store</text>
-  <text x="992" y="662" font-size="14" fill="#1E40AF">in_memory, kubernetes (ConfigMap, Lease) or s3 (files)</text>
-  <g style="white-space: pre" font-size="15" fill="#1E3A8A" font-family="'SF Mono', Menlo, Consolas, monospace">
-    <text x="924" y="696">current = 8   [r-0, r-1, r-2]</text>
-    <text x="924" y="722">next    = 9   [r-0, r-1, r-2, r-3]</text>
-    <text x="924" y="748">proposer:     sender-1 (lease)</text>
+  <text x="992" y="662" font-size="14" fill="#1E40AF">only the ring; every write is a compare-and-swap</text>
+  <g font-size="15" fill="#1E3A8A" font-family="'SF Mono', Menlo, Consolas, monospace">
+    <text x="924" y="698">current</text><text x="1004" y="698">= 8</text><text x="1064" y="698">[r-0, r-1, r-2]</text>
+    <text x="924" y="724">next</text><text x="1004" y="724">= 9</text><text x="1064" y="724">[r-0, r-1, r-2, r-3]</text>
+    <text x="924" y="750">proposer:</text><text x="1064" y="750">sender-1 (lease)</text>
   </g>
-  <text x="924" y="784" font-size="14" fill="#1E40AF">Holds only the ring; every write is a compare-and-swap.</text>
+  <text x="924" y="784" font-size="14" fill="#1E40AF">Kept in one of four kinds, one per exporter:</text>
+  <g>
+    <rect x="920" y="796" width="111" height="44" rx="10" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.5"/>
+    <rect x="1043" y="796" width="111" height="44" rx="10" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.5"/>
+    <rect x="1166" y="796" width="111" height="44" rx="10" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.5"/>
+    <rect x="1289" y="796" width="111" height="44" rx="10" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.5"/>
+  </g>
+  <g font-size="13" font-weight="700" fill="#1E3A8A" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, monospace">
+    <text x="975.5" y="815">in_memory</text>
+    <text x="1098.5" y="815">kubernetes</text>
+    <text x="1221.5" y="815">s3</text>
+    <text x="1344.5" y="815">folder</text>
+  </g>
+  <g font-size="12" fill="#1E40AF" text-anchor="middle">
+    <text x="975.5" y="832">one sender</text>
+    <text x="1098.5" y="832">ConfigMap</text>
+    <text x="1221.5" y="832">a bucket</text>
+    <text x="1344.5" y="832">a folder</text>
+  </g>
   <!-- Service discovery -->
-  <rect x="1490" y="625" width="250" height="180" rx="20" fill="#ECFDF5" stroke="#059669" stroke-width="2" filter="url(#shadow)"/>
+  <rect x="1490" y="625" width="250" height="230" rx="20" fill="#ECFDF5" stroke="#059669" stroke-width="2" filter="url(#shadow)"/>
   <text x="1514" y="662" font-size="20" font-weight="700" fill="#065F46">Service discovery</text>
   <g font-size="14" fill="#047857">
     <text x="1514" y="688"><tspan font-weight="700">static</tspan>, <tspan font-weight="700">file</tspan>: a list,</text>
@@ -165,8 +183,8 @@
     <text x="1514" y="788">which are gone for good</text>
   </g>
   <!-- Proposer asks service discovery -->
-  <path d="M560,722 L560,820 L1615,820 L1615,809" fill="none" stroke="#059669" stroke-width="2.5" marker-end="url(#arrowGreen)"/>
-  <text x="1160" y="838" font-size="13" font-weight="700" fill="#047857" text-anchor="middle">wanted? gone?</text>
+  <path d="M560,722 L560,870 L1615,870 L1615,859" fill="none" stroke="#059669" stroke-width="2.5" marker-end="url(#arrowGreen)"/>
+  <text x="1160" y="888" font-size="13" font-weight="700" fill="#047857" text-anchor="middle">wanted? gone?</text>
   <!-- Proposer writes the store -->
   <path d="M790,690 L896,700" fill="none" stroke="#7C3AED" stroke-width="2.5" marker-end="url(#arrowPurple)"/>
   <text x="800" y="728" font-size="13" font-weight="700" fill="#5B21B6">propose,</text>
@@ -193,30 +211,30 @@
   <text x="1514" y="564" font-size="13" fill="#64748B">checker (TLA+)</text>
 
   <!-- Changing the ring -->
-  <text x="60" y="845" font-size="20" font-weight="700" fill="#0F172A">Changing the ring, 8 to 9</text>
+  <text x="60" y="895" font-size="20" font-weight="700" fill="#0F172A">Changing the ring, 8 to 9</text>
   <g filter="url(#shadow)">
-    <rect x="60" y="860" width="390" height="110" rx="14" fill="#F3EEFF" stroke="#7C3AED" stroke-width="2"/>
-    <rect x="490" y="860" width="390" height="110" rx="14" fill="#F3EEFF" stroke="#7C3AED" stroke-width="2"/>
-    <rect x="920" y="860" width="390" height="110" rx="14" fill="#F3EEFF" stroke="#7C3AED" stroke-width="2"/>
-    <rect x="1350" y="860" width="390" height="110" rx="14" fill="#F3EEFF" stroke="#7C3AED" stroke-width="2"/>
+    <rect x="60" y="910" width="390" height="110" rx="14" fill="#F3EEFF" stroke="#7C3AED" stroke-width="2"/>
+    <rect x="490" y="910" width="390" height="110" rx="14" fill="#F3EEFF" stroke="#7C3AED" stroke-width="2"/>
+    <rect x="920" y="910" width="390" height="110" rx="14" fill="#F3EEFF" stroke="#7C3AED" stroke-width="2"/>
+    <rect x="1350" y="910" width="390" height="110" rx="14" fill="#F3EEFF" stroke="#7C3AED" stroke-width="2"/>
   </g>
   <g font-size="17" font-weight="700" fill="#5B21B6">
-    <text x="80" y="892">1  Propose</text>
-    <text x="510" y="892">2  Fence</text>
-    <text x="940" y="892">3  Commit</text>
-    <text x="1370" y="892">4  Switch</text>
+    <text x="80" y="942">1  Propose</text>
+    <text x="510" y="942">2  Fence</text>
+    <text x="940" y="942">3  Commit</text>
+    <text x="1370" y="942">4  Switch</text>
   </g>
   <g font-size="14" fill="#4C1D95">
-    <text x="80" y="920">The proposer writes next = 9</text>
-    <text x="80" y="942">with the new list of receivers.</text>
-    <text x="510" y="920">The proposer calls each receiver of ring 8:</text>
-    <text x="510" y="942">it raises its floor to 9, then answers 200.</text>
-    <text x="940" y="920">When all have answered, or service</text>
-    <text x="940" y="942">discovery says gone, it writes current = 9.</text>
-    <text x="1370" y="920">Each sender builds ring 9 and sends</text>
-    <text x="1370" y="942">with version 9. Until then: 503, retry.</text>
+    <text x="80" y="970">The proposer writes next = 9</text>
+    <text x="80" y="992">with the new list of receivers.</text>
+    <text x="510" y="970">The proposer calls each receiver of ring 8:</text>
+    <text x="510" y="992">it raises its floor to 9, then answers 200.</text>
+    <text x="940" y="970">When all have answered, or service</text>
+    <text x="940" y="992">discovery says gone, it writes current = 9.</text>
+    <text x="1370" y="970">Each sender builds ring 9 and sends</text>
+    <text x="1370" y="992">with version 9. Until then: 503, retry.</text>
   </g>
-  <path d="M450,915 L486,915" fill="none" stroke="#7C3AED" stroke-width="2" marker-end="url(#arrowPurple)"/>
-  <path d="M880,915 L916,915" fill="none" stroke="#7C3AED" stroke-width="2" marker-end="url(#arrowPurple)"/>
-  <path d="M1310,915 L1346,915" fill="none" stroke="#7C3AED" stroke-width="2" marker-end="url(#arrowPurple)"/>
+  <path d="M450,965 L486,965" fill="none" stroke="#7C3AED" stroke-width="2" marker-end="url(#arrowPurple)"/>
+  <path d="M880,965 L916,965" fill="none" stroke="#7C3AED" stroke-width="2" marker-end="url(#arrowPurple)"/>
+  <path d="M1310,965 L1346,965" fill="none" stroke="#7C3AED" stroke-width="2" marker-end="url(#arrowPurple)"/>
 </svg>
