@@ -1,0 +1,30 @@
+# The fault tests (e2e/README.md, docs/work-plan.md step 6) on every pull
+# request and push to main: real sender processes frozen, killed and
+# restarted, checked against the spec's two promises. One job per store,
+# side by side, so a pull request waits about as long as for one
+# (Peter, 2026-12-17).
+name: e2e
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  faults:
+    name: faults on ${{ matrix.store }}
+    strategy:
+      fail-fast: false
+      matrix:
+        store: [folder, kubernetes, s3]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.27.5'
+          check-latest: false
+          cache-dependency-path: '**/go.sum'
+      - name: run the fault tests
+        run: make e2e E2E_STORE=${{ matrix.store }}

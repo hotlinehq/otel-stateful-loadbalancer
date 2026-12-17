@@ -14,7 +14,7 @@ BUILDER = $(shell go env GOPATH)/bin/builder
 # built with our pinned Go, as it reads code that needs that Go.
 GOVULNCHECK = GOTOOLCHAIN=go$(GO_LINE) go run golang.org/x/vuln/cmd/govulncheck@v1.11.0
 
-.PHONY: test cover lint vulncheck vulncheck-collector ocb-check collector image builder manifest-check tla-break tla-safety tla-check tla-trace load load-build load-collector load-k6 load-runner load-test load-compare
+.PHONY: test cover lint vulncheck vulncheck-collector ocb-check collector image builder manifest-check tla-break tla-safety tla-check tla-trace load load-build load-collector load-k6 load-runner load-test load-compare e2e
 
 # test runs every module's tests with the race detector, on every pull
 # request (Peter, 2026-12-09, Q2), and gathers coverage in cover.out.
@@ -176,3 +176,12 @@ load: load-build
 load-compare: load-build
 	test -n "$(BASE_COLLECTOR)" || { echo "BASE_COLLECTOR=<the other build's otelcol-load> is required"; exit 1; }
 	load/out/load -commit $(LOAD_COMMIT) -base-collector $(BASE_COLLECTOR) -base-commit $(BASE_COMMIT) $(if $(LINES),-lines $(LINES))
+
+# e2e runs the fault tests (e2e/README.md, docs/work-plan.md step 6): real
+# sender processes, the Collector load-collector builds, sharing one ring
+# in E2E_STORE (folder, kubernetes or s3; default folder). The e2e module
+# is kept out of go.work and of MODULES, like the load module, so godog
+# stays out of the Collector's modules (scaffold decision 10).
+E2E_STORE ?= folder
+e2e: load-collector
+	cd e2e && GOWORK=off E2E_STORE=$(E2E_STORE) go test -race -count=1 -timeout 15m ./...
