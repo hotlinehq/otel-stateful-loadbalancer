@@ -90,8 +90,14 @@ type ringExporter struct {
 	// refiling says a refile started and has not finished: the queues hold
 	// parts filed by two counts, and nothing is sent.
 	refiling bool
-	// changed is closed when the ring in use changes, then replaced.
+	// changed is closed when the ring in use changes, or a start token in
+	// tokens, then replaced.
 	changed chan struct{}
+	// tokens holds, with a retention, the start token each owner of a
+	// shard named in its answer to this sender's last probe call: "" for
+	// a guard too old to name it. An owner not in it has not answered yet.
+	// The map is replaced, never changed.
+	tokens map[string]string
 	// senders is how many shards of each lane have a sender running.
 	senders int
 
@@ -166,6 +172,14 @@ func (e *ringExporter) begin(ctx context.Context, host component.Host) error {
 			// uncaught: Round only reads and writes the store and sends fence
 			// calls, as the send path does with no catcher.
 			go e.propose(run, ringStore, fencing{receivers: where, transport: sender})
+			if e.keeps() {
+				e.running.Add(2)
+				// uncaught: it only sends probe calls, as the proposer does
+				// with no catcher.
+				go e.learnTokens(run, sender)
+				// uncaught: it only deletes kept parts from the queues.
+				go e.expire(run)
+			}
 			return nil
 		}
 		err = errors.Join(err, sender.close())
@@ -191,8 +205,8 @@ func (e *ringExporter) openQueues(ctx context.Context, host component.Host) erro
 		oldest:    oldestSpan,
 		marshal:   (&ptrace.ProtoMarshaler{}).MarshalTraces,
 		unmarshal: (&ptrace.ProtoUnmarshaler{}).UnmarshalTraces,
-		send: func(ctx context.Context, owner string, v ring.Version, part ptrace.Traces) error {
-			return e.transport.sendTraces(ctx, owner, v, part)
+		send: func(ctx context.Context, owner string, v ring.Version, token, kind string, part ptrace.Traces) error {
+			return e.transport.sendTraces(ctx, owner, v, token, kind, part)
 		},
 	}
 	e.metrics = &signalLane[pmetric.Metrics]{
@@ -203,8 +217,8 @@ func (e *ringExporter) openQueues(ctx context.Context, host component.Host) erro
 		oldest:    oldestPoint,
 		marshal:   (&pmetric.ProtoMarshaler{}).MarshalMetrics,
 		unmarshal: (&pmetric.ProtoUnmarshaler{}).UnmarshalMetrics,
-		send: func(ctx context.Context, owner string, v ring.Version, part pmetric.Metrics) error {
-			return e.transport.sendMetrics(ctx, owner, v, part)
+		send: func(ctx context.Context, owner string, v ring.Version, token, kind string, part pmetric.Metrics) error {
+			return e.transport.sendMetrics(ctx, owner, v, token, kind, part)
 		},
 	}
 	e.logs = &signalLane[plog.Logs]{
@@ -215,8 +229,8 @@ func (e *ringExporter) openQueues(ctx context.Context, host component.Host) erro
 		oldest:    oldestLog,
 		marshal:   (&plog.ProtoMarshaler{}).MarshalLogs,
 		unmarshal: (&plog.ProtoUnmarshaler{}).UnmarshalLogs,
-		send: func(ctx context.Context, owner string, v ring.Version, part plog.Logs) error {
-			return e.transport.sendLogs(ctx, owner, v, part)
+		send: func(ctx context.Context, owner string, v ring.Version, token, kind string, part plog.Logs) error {
+			return e.transport.sendLogs(ctx, owner, v, token, kind, part)
 		},
 	}
 	e.profiles = &signalLane[pprofile.Profiles]{
@@ -233,8 +247,8 @@ func (e *ringExporter) openQueues(ctx context.Context, host component.Host) erro
 		oldest:    oldestProfile,
 		marshal:   (&pprofile.ProtoMarshaler{}).MarshalProfiles,
 		unmarshal: (&pprofile.ProtoUnmarshaler{}).UnmarshalProfiles,
-		send: func(ctx context.Context, owner string, v ring.Version, part pprofile.Profiles) error {
-			return e.transport.sendProfiles(ctx, owner, v, part)
+		send: func(ctx context.Context, owner string, v ring.Version, token, kind string, part pprofile.Profiles) error {
+			return e.transport.sendProfiles(ctx, owner, v, token, kind, part)
 		},
 	}
 	e.lanes = []lane{e.traces, e.metrics, e.logs, e.profiles}
@@ -373,9 +387,12 @@ func (e *ringExporter) use(run context.Context, state store.State, owners ring.R
 			continue
 		}
 		e.setRefiling(true)
-		dropped, err := l.queues().Refile(run, state.Shards, l.split)
+		dropped, forgotten, err := l.queues().Refile(run, state.Shards, l.split)
 		if dropped > 0 {
 			e.settings.Logger.Warn("dropped queued parts that cannot be read", zap.String("signal", l.name()), zap.Int("parts", dropped))
+		}
+		if forgotten > 0 {
+			e.settings.Logger.Info("deleted the kept parts, as a new shard count keeps none; the next replays hold only parts not yet delivered", zap.String("signal", l.name()), zap.Int("parts", forgotten))
 		}
 		if err != nil {
 			return err
@@ -412,8 +429,9 @@ func (e *ringExporter) send(run context.Context, l lane, shard int) {
 	defer e.running.Done()
 	added := l.queues().Added(shard)
 	wait := newBackoff()
+	var replaying replay
 	for {
-		changed, delivered, err := e.sendHead(run, l, shard)
+		changed, delivered, err := e.sendHead(run, l, shard, &replaying)
 		if delivered {
 			wait.reset()
 			continue
@@ -434,29 +452,44 @@ func (e *ringExporter) send(run context.Context, l lane, shard int) {
 	}
 }
 
-// sendHead sends the head of a shard's queue once. delivered says the
-// owner took it; an error says to try again later; neither says there is
-// nothing to send until parts come or the ring changes. A part that cannot
-// be read is dropped, as sending it again would fail again. A send under
-// way when the exporter stops is let finish, within its own timeout, so
-// the owner does not get it twice after a restart.
-func (e *ringExporter) sendHead(run context.Context, l lane, shard int) (changed <-chan struct{}, delivered bool, err error) {
+// sendHead sends the head of a shard's queue once, or with a retention,
+// while the shard's owner or its start token is not the one the shard last
+// finished a replay to, the next kept part of a replay (decision 36).
+// delivered says the owner took it; an error says to try again later;
+// neither says there is nothing to send until parts come, the ring changes
+// or the owner's start token is learned. A part that cannot be read is
+// dropped, as sending it again would fail again. A send under way when the
+// exporter stops is let finish, within its own timeout, so the owner does
+// not get it twice after a restart.
+func (e *ringExporter) sendHead(run context.Context, l lane, shard int, replaying *replay) (changed <-chan struct{}, delivered bool, err error) {
 	ctx := context.WithoutCancel(run)
 	e.filing.RLock()
 	defer e.filing.RUnlock()
 	e.ringLock.RLock()
-	owners, version, shards, refiling := e.owners, e.version, e.shards, e.refiling
+	owners, version, shards, refiling, tokens := e.owners, e.version, e.shards, e.refiling, e.tokens
 	changed = e.changed
 	e.ringLock.RUnlock()
 	if shard >= shards || refiling {
 		return changed, false, nil
+	}
+	owner := owners.ShardOwner(shard)
+	token := ""
+	if e.keeps() {
+		var known bool
+		if token, known = tokens[owner]; !known {
+			return changed, false, nil
+		}
+		if to := replayTarget(owner, token); to != l.queues().ReplayedTo(shard) {
+			delivered, err = e.replayNext(ctx, l, shard, replaying, to, owner, version, token)
+			return changed, delivered, err
+		}
 	}
 	item, ok, err := l.queues().Head(ctx, shard)
 	if !ok {
 		return changed, false, err
 	}
 	if err == nil {
-		err = l.deliver(ctx, item.Data, owners.ShardOwner(shard), version)
+		err = l.deliver(ctx, item.Data, owner, version, token, "")
 	}
 	if errors.Is(err, shardqueue.ErrUnreadable) {
 		e.settings.Logger.Warn("dropped a queued part that cannot be read", zap.String("signal", l.name()), zap.Int("shard", shard), zap.Error(err))
@@ -465,7 +498,11 @@ func (e *ringExporter) sendHead(run context.Context, l lane, shard int) (changed
 	if err != nil {
 		return changed, false, err
 	}
-	err = l.queues().Remove(ctx, shard)
+	if e.keeps() {
+		err = l.queues().Keep(ctx, shard, time.Now())
+	} else {
+		err = l.queues().Remove(ctx, shard)
+	}
 	return changed, err == nil, err
 }
 

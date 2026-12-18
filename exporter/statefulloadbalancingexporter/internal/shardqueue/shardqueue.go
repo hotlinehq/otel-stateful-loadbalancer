@@ -5,6 +5,11 @@
 // oldest timestamp of its records, so the age of the oldest queued data can
 // be read from the head of a queue, also after a restart.
 //
+// An item the owner took can be kept: it stays on disk, ahead of the
+// items still to send, until it expires, so its sender can send it again
+// to a new or restarted owner (decision 36). Positions number every item
+// of a shard's queue, kept or still to send, and only go up.
+//
 // Every change is one batch of the storage extension, which file_storage
 // writes in one transaction: an item is never half added, half removed or
 // in two queues after a crash.
@@ -72,13 +77,16 @@ type Queues struct {
 	queues     []*queue
 }
 
-// queue is one shard's queue: items head to tail-1, and their bytes.
-// During a refile, the items before end are still to be refiled; the ones
-// from end on are filed by the new count already.
+// queue is one shard's queue: kept items first to head-1, items still to
+// send head to tail-1, and the bytes of both. During a refile, the items
+// before end are still to be refiled; the ones from end on are filed by
+// the new count already.
 type queue struct {
-	head, tail int64
-	end        int64
-	bytes      int64
+	first, head, tail int64
+	end               int64
+	bytes             int64
+	// replayedTo is what the shard's sender last finished a replay to.
+	replayedTo string
 	// added has a value when items came since the sender last looked.
 	added chan struct{}
 }
@@ -106,7 +114,20 @@ func Open(ctx context.Context, disk Storage, prefix string, limit int64) (*Queue
 				return nil, err
 			}
 		}
-		q.queues = append(q.queues, &queue{head: read[0], tail: read[1], bytes: read[2], end: read[3], added: make(chan struct{}, 1)})
+		// Queues an older build wrote keep nothing: their first kept item
+		// is the head.
+		first, err := q.numberOr(ctx, q.shardKey(shard, "first"), read[0])
+		if err != nil {
+			return nil, err
+		}
+		replayedTo, err := disk.Get(ctx, q.shardKey(shard, "replayed_to"))
+		if err != nil {
+			return nil, err
+		}
+		q.queues = append(q.queues, &queue{
+			first: first, head: read[0], tail: read[1], bytes: read[2], end: read[3],
+			replayedTo: string(replayedTo), added: make(chan struct{}, 1),
+		})
 	}
 	return q, nil
 }
@@ -139,20 +160,19 @@ func (q *Queues) Add(ctx context.Context, shards int, parts map[int]Item) error 
 	if q.filedBy != 0 && q.filedBy != shards {
 		return fmt.Errorf("%w: %d, not %d", ErrFiledByOther, q.filedBy, shards)
 	}
-	for shard, part := range parts {
-		if shard < len(q.queues) {
-			held := q.queues[shard]
-			if held.head != held.tail && held.bytes+size(part) > q.limit {
-				return fmt.Errorf("%w: shard %d holds %d bytes", ErrFull, shard, held.bytes)
-			}
-		}
-	}
 	q.grow(shards)
+	moved := q.plan()
 	changes := []*storage.Operation{
 		storage.SetOperation(q.key("filed_by"), text(int64(shards))),
 		storage.SetOperation(q.key("queues"), text(int64(len(q.queues)))),
 	}
-	moved := q.plan()
+	for shard, part := range parts {
+		room, err := q.makeRoom(ctx, moved, shard, size(part))
+		if err != nil {
+			return err
+		}
+		changes = append(changes, room...)
+	}
 	for shard, part := range parts {
 		changes = append(changes, moved.append(shard, part)...)
 	}
@@ -162,6 +182,26 @@ func (q *Queues) Add(ctx context.Context, shards int, parts map[int]Item) error 
 	q.filedBy = shards
 	moved.apply()
 	return nil
+}
+
+// makeRoom plans, in moved, deleting the oldest kept items of a shard
+// until an item of length bytes fits under the limit. Items still to send
+// are never deleted: if they alone leave no room, the addition is refused,
+// unless there are none, as an empty queue takes one item of any size.
+func (q *Queues) makeRoom(ctx context.Context, moved *changes, shard int, length int64) ([]*storage.Operation, error) {
+	held := q.queues[shard]
+	var deletes []*storage.Operation
+	for moved.bytesOf(shard)+length > q.limit && moved.firstOf(shard) < held.head {
+		raw, err := q.disk.Get(ctx, q.itemKey(shard, moved.firstOf(shard)))
+		if err != nil {
+			return nil, err
+		}
+		deletes = append(deletes, moved.forget(shard, len(raw))...)
+	}
+	if held.head != held.tail && moved.bytesOf(shard)+length > q.limit {
+		return nil, fmt.Errorf("%w: shard %d holds %d bytes", ErrFull, shard, moved.bytesOf(shard))
+	}
+	return deletes, nil
 }
 
 // Added gives a channel that has a value when items came to a shard's
@@ -191,7 +231,9 @@ func (q *Queues) Head(ctx context.Context, shard int) (Item, bool, error) {
 }
 
 // Remove takes the oldest item out of a shard's queue, once its owner has
-// it. An empty queue stays as it is.
+// it, and keeps none: items an earlier run kept are deleted first, so a
+// sender that no longer keeps items frees their room. An empty queue stays
+// as it is.
 func (q *Queues) Remove(ctx context.Context, shard int) error {
 	q.lock.Lock()
 	defer q.lock.Unlock()
@@ -199,20 +241,142 @@ func (q *Queues) Remove(ctx context.Context, shard int) error {
 		return nil
 	}
 	held := q.queues[shard]
+	for held.first < held.head {
+		if err := q.forgetOldest(ctx, shard); err != nil {
+			return err
+		}
+	}
 	raw, err := q.disk.Get(ctx, q.itemKey(shard, held.head))
 	if err != nil {
 		return err
 	}
+	moved := q.plan()
+	if err := q.disk.Batch(ctx, moved.take(shard, len(raw))...); err != nil {
+		return err
+	}
+	moved.apply()
+	return nil
+}
+
+// Keep marks the item at the head of a shard's queue as taken by its
+// owner at a time, and keeps it on disk until Expire deletes it. An empty
+// queue stays as it is.
+func (q *Queues) Keep(ctx context.Context, shard int, at time.Time) error {
+	q.lock.Lock()
+	defer q.lock.Unlock()
+	if shard >= len(q.queues) || q.queues[shard].head == q.queues[shard].tail {
+		return nil
+	}
+	held := q.queues[shard]
 	if err := q.disk.Batch(ctx,
-		storage.DeleteOperation(q.itemKey(shard, held.head)),
+		storage.SetOperation(q.keptAtKey(shard, held.head), text(at.UnixNano())),
+		storage.SetOperation(q.shardKey(shard, "first"), text(held.first)),
 		storage.SetOperation(q.shardKey(shard, "head"), text(held.head+1)),
-		storage.SetOperation(q.shardKey(shard, "bytes"), text(held.bytes-int64(len(raw)))),
 	); err != nil {
 		return err
 	}
 	held.head++
-	held.bytes -= int64(len(raw))
 	return nil
+}
+
+// Positions gives where a shard's kept items start, and where the items
+// still to send start: kept items are at oldestKept to next-1, the item
+// to send next at next. A shard never queued has both at 0.
+func (q *Queues) Positions(shard int) (oldestKept, next int64) {
+	q.lock.Lock()
+	defer q.lock.Unlock()
+	if shard >= len(q.queues) {
+		return 0, 0
+	}
+	return q.queues[shard].first, q.queues[shard].head
+}
+
+// At gives the item at a position of a shard's queue, kept or still to
+// send, and false when no item is there.
+func (q *Queues) At(ctx context.Context, shard int, position int64) (Item, bool, error) {
+	q.lock.Lock()
+	defer q.lock.Unlock()
+	if shard >= len(q.queues) || position < q.queues[shard].first || position >= q.queues[shard].tail {
+		return Item{}, false, nil
+	}
+	raw, err := q.disk.Get(ctx, q.itemKey(shard, position))
+	if err != nil {
+		return Item{}, false, err
+	}
+	item, err := decode(raw)
+	return item, true, err
+}
+
+// OldestKeptAt gives when the owner took a shard's oldest kept item, and
+// false when nothing is kept.
+func (q *Queues) OldestKeptAt(ctx context.Context, shard int) (time.Time, bool, error) {
+	q.lock.Lock()
+	defer q.lock.Unlock()
+	if shard >= len(q.queues) || q.queues[shard].first == q.queues[shard].head {
+		return time.Time{}, false, nil
+	}
+	at, err := q.keptAt(ctx, shard, q.queues[shard].first)
+	return at, err == nil, err
+}
+
+// Expire deletes a shard's kept items the owner took before a time,
+// oldest first, one batch each, and gives how many it deleted.
+func (q *Queues) Expire(ctx context.Context, shard int, before time.Time) (int, error) {
+	q.lock.Lock()
+	defer q.lock.Unlock()
+	expired := 0
+	for shard < len(q.queues) && q.queues[shard].first < q.queues[shard].head {
+		held := q.queues[shard]
+		at, err := q.keptAt(ctx, shard, held.first)
+		if err != nil || !at.Before(before) {
+			return expired, err
+		}
+		if err := q.forgetOldest(ctx, shard); err != nil {
+			return expired, err
+		}
+		expired++
+	}
+	return expired, nil
+}
+
+// ReplayedTo gives what a shard's sender last finished a replay to, as
+// SetReplayedTo saved it; "" before the first.
+func (q *Queues) ReplayedTo(shard int) string {
+	q.lock.Lock()
+	defer q.lock.Unlock()
+	if shard >= len(q.queues) {
+		return ""
+	}
+	return q.queues[shard].replayedTo
+}
+
+// SetReplayedTo saves what a shard's sender finished a replay to.
+func (q *Queues) SetReplayedTo(ctx context.Context, shard int, to string) error {
+	q.lock.Lock()
+	defer q.lock.Unlock()
+	count := max(len(q.queues), shard+1)
+	if err := q.disk.Batch(ctx,
+		storage.SetOperation(q.shardKey(shard, "replayed_to"), []byte(to)),
+		storage.SetOperation(q.key("queues"), text(int64(count))),
+	); err != nil {
+		return err
+	}
+	q.grow(count)
+	q.queues[shard].replayedTo = to
+	return nil
+}
+
+// keptAt reads when the owner took the kept item at a position.
+func (q *Queues) keptAt(ctx context.Context, shard int, position int64) (time.Time, error) {
+	value, err := q.disk.Get(ctx, q.keptAtKey(shard, position))
+	if err != nil {
+		return time.Time{}, err
+	}
+	nanos, err := strconv.ParseInt(string(value), 10, 64)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("%w: %s holds %q", ErrUnreadable, q.keptAtKey(shard, position), value)
+	}
+	return time.Unix(0, nanos), nil
 }
 
 // Refile files every queued item by a new shard count: each is split by
@@ -225,21 +389,53 @@ func (q *Queues) Remove(ctx context.Context, shard int) error {
 // count, then refiles by the new one: a refile walks the queues by shard,
 // not by age, so only queues that hold each key in one queue, in order,
 // keep every key's older parts ahead of its newer ones. An item that
-// cannot be read or split is dropped; dropped counts them.
-func (q *Queues) Refile(ctx context.Context, shards int, split Split) (dropped int, err error) {
+// cannot be read or split is dropped; dropped counts them. Kept items are
+// deleted first, as they were delivered already (Q6); forgotten counts
+// them.
+func (q *Queues) Refile(ctx context.Context, shards int, split Split) (dropped, forgotten int, err error) {
 	q.lock.Lock()
 	defer q.lock.Unlock()
 	if stopped := q.refilingTo; stopped != 0 && stopped != shards {
-		if dropped, err = q.refile(ctx, stopped, split); err != nil {
-			return dropped, err
+		if dropped, forgotten, err = q.refile(ctx, stopped, split); err != nil {
+			return dropped, forgotten, err
 		}
 	}
-	more, err := q.refile(ctx, shards, split)
-	return dropped + more, err
+	more, moreForgotten, err := q.refile(ctx, shards, split)
+	return dropped + more, forgotten + moreForgotten, err
+}
+
+// forgetKept deletes every kept item, one batch each, for a refile.
+func (q *Queues) forgetKept(ctx context.Context) (forgotten int, err error) {
+	for shard, held := range q.queues {
+		for held.first < held.head {
+			if err := q.forgetOldest(ctx, shard); err != nil {
+				return forgotten, err
+			}
+			forgotten++
+		}
+	}
+	return forgotten, nil
+}
+
+// forgetOldest deletes the oldest kept item of a shard in one batch.
+func (q *Queues) forgetOldest(ctx context.Context, shard int) error {
+	raw, err := q.disk.Get(ctx, q.itemKey(shard, q.queues[shard].first))
+	if err != nil {
+		return err
+	}
+	moved := q.plan()
+	if err := q.disk.Batch(ctx, moved.forget(shard, len(raw))...); err != nil {
+		return err
+	}
+	moved.apply()
+	return nil
 }
 
 // refile is Refile by one count, under the lock.
-func (q *Queues) refile(ctx context.Context, shards int, split Split) (dropped int, err error) {
+func (q *Queues) refile(ctx context.Context, shards int, split Split) (dropped, forgotten int, err error) {
+	if forgotten, err = q.forgetKept(ctx); err != nil {
+		return 0, forgotten, err
+	}
 	q.grow(shards)
 	if q.refilingTo != shards {
 		mark := []*storage.Operation{
@@ -250,7 +446,7 @@ func (q *Queues) refile(ctx context.Context, shards int, split Split) (dropped i
 			mark = append(mark, storage.SetOperation(q.shardKey(shard, "end"), text(held.tail)))
 		}
 		if err := q.disk.Batch(ctx, mark...); err != nil {
-			return 0, err
+			return 0, forgotten, err
 		}
 		q.refilingTo = shards
 		for _, held := range q.queues {
@@ -262,7 +458,7 @@ func (q *Queues) refile(ctx context.Context, shards int, split Split) (dropped i
 		for held.head < held.end {
 			raw, err := q.disk.Get(ctx, q.itemKey(shard, held.head))
 			if err != nil {
-				return dropped, err
+				return dropped, forgotten, err
 			}
 			moved := q.plan()
 			item, err := decode(raw)
@@ -279,7 +475,7 @@ func (q *Queues) refile(ctx context.Context, shards int, split Split) (dropped i
 				changes = append(changes, moved.append(to, part)...)
 			}
 			if err := q.disk.Batch(ctx, changes...); err != nil {
-				return dropped, err
+				return dropped, forgotten, err
 			}
 			moved.apply()
 		}
@@ -295,10 +491,10 @@ func (q *Queues) refile(ctx context.Context, shards int, split Split) (dropped i
 		done = append(done, storage.DeleteOperation(q.shardKey(shard, "end")))
 	}
 	if err := q.disk.Batch(ctx, done...); err != nil {
-		return dropped, err
+		return dropped, forgotten, err
 	}
 	q.filedBy, q.refilingTo = shards, 0
-	return dropped, nil
+	return dropped, forgotten, nil
 }
 
 // grow makes queues up to count in memory. Add and Refile write the
@@ -312,15 +508,44 @@ func (q *Queues) grow(count int) {
 // plan starts the changes of one batch, kept apart from the queues until
 // the batch is on disk.
 func (q *Queues) plan() *changes {
-	return &changes{queues: q, heads: map[int]int64{}, tails: map[int]int64{}, bytes: map[int]int64{}}
+	return &changes{queues: q, firsts: map[int]int64{}, heads: map[int]int64{}, tails: map[int]int64{}, bytes: map[int]int64{}}
 }
 
-// changes are new heads, tails and byte counts, by shard.
+// changes are new first kept items, heads, tails and byte counts, by
+// shard.
 type changes struct {
 	queues *Queues
+	firsts map[int]int64
 	heads  map[int]int64
 	tails  map[int]int64
 	bytes  map[int]int64
+}
+
+func (c *changes) firstOf(shard int) int64 {
+	if first, ok := c.firsts[shard]; ok {
+		return first
+	}
+	return c.queues.queues[shard].first
+}
+
+func (c *changes) headOf(shard int) int64 {
+	if head, ok := c.heads[shard]; ok {
+		return head
+	}
+	return c.queues.queues[shard].head
+}
+
+// forget deletes the oldest kept item of a shard, an item of length bytes.
+func (c *changes) forget(shard, length int) []*storage.Operation {
+	first := c.firstOf(shard)
+	c.firsts[shard] = first + 1
+	c.bytes[shard] = c.bytesOf(shard) - int64(length)
+	return []*storage.Operation{
+		storage.DeleteOperation(c.queues.itemKey(shard, first)),
+		storage.DeleteOperation(c.queues.keptAtKey(shard, first)),
+		storage.SetOperation(c.queues.shardKey(shard, "first"), text(first+1)),
+		storage.SetOperation(c.queues.shardKey(shard, "bytes"), text(c.bytes[shard])),
+	}
 }
 
 func (c *changes) bytesOf(shard int) int64 {
@@ -331,31 +556,31 @@ func (c *changes) bytesOf(shard int) int64 {
 }
 
 // append writes part at the end of a shard's queue, at most once per
-// shard in one batch. It writes the head too, so a queue a refile to fewer
-// shards left on disk starts afresh.
+// shard in one batch. It writes the head and the first kept item too, so
+// a queue a refile to fewer shards left on disk starts afresh.
 func (c *changes) append(shard int, part Item) []*storage.Operation {
 	tail := c.queues.queues[shard].tail
 	c.tails[shard] = tail + 1
 	c.bytes[shard] = c.bytesOf(shard) + size(part)
-	head := c.queues.queues[shard].head
-	if moved, ok := c.heads[shard]; ok {
-		head = moved
-	}
 	return []*storage.Operation{
-		storage.SetOperation(c.queues.shardKey(shard, "head"), text(head)),
+		storage.SetOperation(c.queues.shardKey(shard, "first"), text(c.firstOf(shard))),
+		storage.SetOperation(c.queues.shardKey(shard, "head"), text(c.headOf(shard))),
 		storage.SetOperation(c.queues.itemKey(shard, tail), encode(part)),
 		storage.SetOperation(c.queues.shardKey(shard, "tail"), text(tail+1)),
 		storage.SetOperation(c.queues.shardKey(shard, "bytes"), text(c.bytes[shard])),
 	}
 }
 
-// take deletes the head of a shard's queue, an item of length bytes.
+// take deletes the head of a shard's queue, an item of length bytes, when
+// nothing is kept.
 func (c *changes) take(shard, length int) []*storage.Operation {
 	head := c.queues.queues[shard].head
+	c.firsts[shard] = head + 1
 	c.heads[shard] = head + 1
 	c.bytes[shard] = c.bytesOf(shard) - int64(length)
 	return []*storage.Operation{
 		storage.DeleteOperation(c.queues.itemKey(shard, head)),
+		storage.SetOperation(c.queues.shardKey(shard, "first"), text(head+1)),
 		storage.SetOperation(c.queues.shardKey(shard, "head"), text(head+1)),
 		storage.SetOperation(c.queues.shardKey(shard, "bytes"), text(c.bytes[shard])),
 	}
@@ -364,6 +589,9 @@ func (c *changes) take(shard, length int) []*storage.Operation {
 // apply takes the changes into the queues, once they are on disk, and
 // tells the senders of shards that got items.
 func (c *changes) apply() {
+	for shard, first := range c.firsts {
+		c.queues.queues[shard].first = first
+	}
 	for shard, head := range c.heads {
 		c.queues.queues[shard].head = head
 	}
@@ -390,6 +618,10 @@ func (q *Queues) itemKey(shard int, index int64) string {
 	return q.shardKey(shard, strconv.FormatInt(index, 10))
 }
 
+func (q *Queues) keptAtKey(shard int, index int64) string {
+	return q.itemKey(shard, index) + "/kept_at"
+}
+
 // number reads a whole number written by text; a missing key is 0. No
 // count or index is below 0, so one that is was not written here.
 func (q *Queues) number(ctx context.Context, key string) (int64, error) {
@@ -402,6 +634,16 @@ func (q *Queues) number(ctx context.Context, key string) (int64, error) {
 		return 0, fmt.Errorf("%w: %s holds %q", ErrUnreadable, key, value)
 	}
 	return parsed, nil
+}
+
+// numberOr reads a whole number as number does, or gives fallback when
+// the key is missing.
+func (q *Queues) numberOr(ctx context.Context, key string, fallback int64) (int64, error) {
+	value, err := q.disk.Get(ctx, key)
+	if err != nil || value == nil {
+		return fallback, err
+	}
+	return q.number(ctx, key)
 }
 
 func text(number int64) []byte { return []byte(strconv.FormatInt(number, 10)) }

@@ -462,7 +462,7 @@ func (s *kubernetesSUT) startReceiver(name, address string) {
 		go func() { _ = server.Serve(listener) }()
 		pod.stop = func() { _ = server.Close() }
 	} else {
-		server := grpc.NewServer(grpc.UnaryInterceptor(guardInterceptor(guard, receiver.DefaultVersionHeader, receiver.DefaultStartTokenHeader)))
+		server := grpc.NewServer(grpc.UnaryInterceptor(guardInterceptor(func() *receiver.Guard { return guard }, receiver.DefaultVersionHeader, receiver.DefaultStartTokenHeader)))
 		ptraceotlp.RegisterGRPCServer(server, &podTraces{s: s, name: name})
 		go func() { _ = server.Serve(listener) }()
 		pod.stop = server.Stop

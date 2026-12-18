@@ -160,6 +160,57 @@ var _ = Describe("The receiver guard", func() {
 		})
 	})
 
+	// A sender that keeps parts after the 200 names the start token it
+	// last read on each data call, so a restarted receiver is never sent a
+	// new part before that sender's replay (exporter decision 38).
+	Context("opened, for a sender that names the start token", func() {
+		BeforeEach(func() { sut = forGuardOpenAt(8) })
+
+		It("passes a data request that names its own start token, and names the token back", func() {
+			token := sut.OwnToken()
+			Expect(sut.SendNamingToken(8, token)).To(Equal(http.StatusOK))
+			Expect(sut.ServiceRead()).To(Equal("telemetry"))
+			Expect(sut.LastToken()).To(Equal(token))
+		})
+
+		It("refuses a data request that names another start token with 503, naming its own, so the sender replays first", func() {
+			Expect(sut.SendNamingToken(8, "a-token-from-before-a-restart")).To(Equal(http.StatusServiceUnavailable))
+			Expect(sut.ServiceGot()).To(BeZero())
+			Expect(sut.LastToken()).To(Equal(sut.OwnToken()))
+		})
+
+		It("refuses a data request that asks with 0, which is no token", func() {
+			Expect(sut.SendNamingToken(8, "0")).To(Equal(http.StatusServiceUnavailable))
+			Expect(sut.LastToken()).To(Equal(sut.OwnToken()))
+		})
+
+		It("names its start token on a probe call that names one, so a sender with nothing to send learns of a restart", func() {
+			Expect(sut.ProbeNamingToken("0")).To(Equal(http.StatusOK))
+			Expect(sut.LastToken()).To(Equal(sut.OwnToken()))
+		})
+
+		It("names no start token on a probe call that names none, so the proposer still reads a named token as closed", func() {
+			Expect(sut.Probe()).To(Equal(http.StatusOK))
+			Expect(sut.LastToken()).To(BeEmpty())
+		})
+
+		It("passes a data request that names no start token, as from a sender that keeps nothing", func() {
+			Expect(sut.Send(8)).To(Equal(http.StatusOK))
+			Expect(sut.LastToken()).To(BeEmpty())
+		})
+
+		It("lets a service that reads the headers itself, as the gRPC guard does, admit a request with or without a token", func() {
+			Expect(sut.AdmittedDirectly(8, "")).To(BeTrue())
+			Expect(sut.AdmittedDirectly(8, sut.OwnToken())).To(BeTrue())
+			Expect(sut.AdmittedDirectly(8, "a-token-from-before-a-restart")).To(BeFalse())
+			Expect(sut.AdmittedDirectly(7, "")).To(BeFalse())
+		})
+
+		It("still refuses a data request below its floor that names its own start token", func() {
+			Expect(sut.SendNamingToken(7, sut.OwnToken())).To(Equal(http.StatusServiceUnavailable))
+		})
+	})
+
 	Context("answering with its floor (decision 24)", func() {
 		It("names its floor in the version header of a fence answer", func() {
 			sut = forGuardOpenAt(8)
@@ -360,6 +411,42 @@ func (s *guardSUT) OpenAt(v ring.Version) int {
 
 func (s *guardSUT) OpenAtWithHeaders(v ring.Version, versionHeader, tokenHeader string) int {
 	return s.do(fenceCall(), map[string][]string{versionHeader: {version(v)}, tokenHeader: {s.Token()}})
+}
+
+// SendNamingToken sends a data request routed with ring v that names the
+// start token a sender last read.
+func (s *guardSUT) SendNamingToken(v ring.Version, token string) int {
+	return s.do(data(), map[string][]string{s.versionHeader: {version(v)}, s.tokenHeader: {token}})
+}
+
+// ProbeNamingToken sends a sender's probe call: an empty request without
+// the version header, naming the start token the sender knows, or 0.
+func (s *guardSUT) ProbeNamingToken(token string) int {
+	return s.do(fenceCall(), map[string][]string{"x-ring-call": {"probe"}, s.tokenHeader: {token}})
+}
+
+// AdmittedDirectly asks the guard itself whether a data request at v,
+// naming token or "" for none, may pass, as a service that reads the
+// headers itself does, and lets it finish at once.
+func (s *guardSUT) AdmittedDirectly(v ring.Version, token string) bool {
+	admit := func() (func(), bool) { return s.guard.AdmitNamingToken(v, token) }
+	if token == "" {
+		admit = func() (func(), bool) { return s.guard.Admit(v) }
+	}
+	done, ok := admit()
+	if ok {
+		done()
+	}
+	return ok
+}
+
+// OwnToken asks the guard for its start token, open or closed, as a
+// sender that keeps parts does: with a probe call naming 0.
+func (s *guardSUT) OwnToken() string {
+	code, reply := s.serve(fenceCall(), 0, map[string][]string{"x-ring-call": {"probe"}, s.tokenHeader: {"0"}})
+	Expect(code).WithOffset(1).To(Equal(http.StatusOK))
+	Expect(reply.Get(s.tokenHeader)).WithOffset(1).NotTo(BeEmpty())
+	return reply.Get(s.tokenHeader)
 }
 
 // Token asks the closed guard for its start token, as the proposer does.

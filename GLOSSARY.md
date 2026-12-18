@@ -105,11 +105,11 @@ An empty OTLP request from the proposer to one receiver without the version head
 _Avoid_: ping, health check, heartbeat
 
 **Call kind header**:
-The header the proposer marks its calls with: `x-ring-call: probe` or `x-ring-call: fence`. Guards do not read it yet; it lets a service or a log tell these calls apart.
+The header that marks a call's kind: `x-ring-call: probe` or `x-ring-call: fence` on the proposer's calls, `probe` on a sender's own probe call, and `replay` on a data call sent again. New data calls carry none. Guards do not read it; it lets a service or a log tell these calls apart.
 _Avoid_: probe flag, marker
 
 **Start token**:
-A random value a receiver picks each time it starts. A started receiver is closed, refusing every request with a version header, until a fence call carrying its current token opens it. Like Kafka's broker epoch.
+A random value a receiver picks each time it starts. A started receiver is closed, refusing every request with a version header, until a fence call carrying its current token opens it. With a retention, senders also put it on data calls, so a call meant for an earlier start is refused, and learn it with their own probe calls. Like Kafka's broker epoch.
 _Avoid_: session ID, nonce, epoch (that word is taken by the ring version)
 
 **Closed**:

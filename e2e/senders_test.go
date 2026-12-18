@@ -28,6 +28,7 @@ func senderSteps(sc *godog.ScenarioContext, sut func() *sendersSUT) {
 	sc.Step(`^sender "(\w+)" is frozen$`, func(name string) error { return sut().Signal(name, syscall.SIGSTOP) })
 	sc.Step(`^sender "(\w+)" is resumed$`, func(name string) error { return sut().Signal(name, syscall.SIGCONT) })
 	sc.Step(`^sender "(\w+)" is killed$`, func(name string) error { return sut().Kill(name) })
+	sc.Step(`^senders keep delivered records for (\d+) minutes$`, func(minutes int) { sut().KeepFor(minutes) })
 }
 
 // sendersSUT is the senders: each a real process of the Collector the load
@@ -40,6 +41,9 @@ type sendersSUT struct {
 	ring      *ringSUT
 	receivers *receiversSUT
 	running   map[string]*sender
+	// retention is how long senders started from now on keep delivered
+	// records; 0 keeps none.
+	retention time.Duration
 }
 
 type sender struct {
@@ -120,7 +124,7 @@ func (s *sendersSUT) config(one *sender) map[string]any {
 			"receivers":   map[string]any{"file": map[string]any{"path": s.receivers.File(), "interval": "1s"}},
 			"store":       s.ring.Config(),
 			"routing_key": map[string]any{"default": []string{batch.KeyAttribute}},
-			"queue":       map[string]any{"storage": "file_storage", "shard_size_mib": 1},
+			"queue":       s.queue(),
 		}},
 		"service": map[string]any{
 			"extensions": []string{"file_storage"},
@@ -129,6 +133,20 @@ func (s *sendersSUT) config(one *sender) map[string]any {
 			"pipelines": map[string]any{"logs": logs},
 		},
 	}
+}
+
+// KeepFor makes senders started from now on keep each delivered record
+// for minutes, and replay them (exporter decision 36).
+func (s *sendersSUT) KeepFor(minutes int) { s.retention = time.Duration(minutes) * time.Minute }
+
+// queue is the senders' queue settings: 1 MiB a shard, so a queue fills in
+// seconds while no receiver answers; with a retention, 64 MiB a shard, so
+// kept records are not dropped for room while a scenario runs.
+func (s *sendersSUT) queue() map[string]any {
+	if s.retention == 0 {
+		return map[string]any{"storage": "file_storage", "shard_size_mib": 1}
+	}
+	return map[string]any{"storage": "file_storage", "shard_size_mib": 64, "retention": s.retention.String()}
 }
 
 // takesCalls says whether the sender's OTLP receiver answers.

@@ -21,21 +21,25 @@ import (
 
 // transport sends one part to its owner with the ring's version, over one
 // protocol (docs/decisions/exporter.md, decision 10). Only an answer of
-// success counts as delivered.
+// success counts as delivered. A data call carries the owner's start token
+// when token is not "" (decision 38), and is marked with kind, such as
+// callReplay, when kind is not "" (decision 39).
 type transport interface {
-	sendTraces(ctx context.Context, owner string, version ring.Version, part ptrace.Traces) error
-	sendMetrics(ctx context.Context, owner string, version ring.Version, part pmetric.Metrics) error
-	sendLogs(ctx context.Context, owner string, version ring.Version, part plog.Logs) error
-	sendProfiles(ctx context.Context, owner string, version ring.Version, part pprofile.Profiles) error
+	sendTraces(ctx context.Context, owner string, version ring.Version, token, kind string, part ptrace.Traces) error
+	sendMetrics(ctx context.Context, owner string, version ring.Version, token, kind string, part pmetric.Metrics) error
+	sendLogs(ctx context.Context, owner string, version ring.Version, token, kind string, part plog.Logs) error
+	sendProfiles(ctx context.Context, owner string, version ring.Version, token, kind string, part pprofile.Profiles) error
 	// fence sends owner an empty request at version, carrying its start
 	// token or "": a fence call (docs/spec.md). fenced is a 200, and
 	// startToken the token a closed receiver names in its answer. An error
 	// means no answer came.
 	fence(ctx context.Context, owner string, version ring.Version, token string) (fenced bool, startToken string, err error)
 	// probe sends owner an empty request without the version: a probe
-	// call, which the guard passes to the service, and answers naming its
-	// start token while closed. An error means no answer came.
-	probe(ctx context.Context, owner string) (startToken string, err error)
+	// call, which the guard passes to the service. It carries token when
+	// that is not "", and the guard then names its start token in the
+	// answer, open or closed; else only while closed (decision 38). An
+	// error means no answer came.
+	probe(ctx context.Context, owner, token string) (startToken string, err error)
 	// keepOnly closes what it holds open for any receiver not in owners,
 	// so receivers that left do not pile up.
 	keepOnly(owners []string)
@@ -47,10 +51,13 @@ type transport interface {
 // address; Kubernetes receivers by pod name, whose address can change.
 type addressOf func(owner string) (string, error)
 
-// The kinds of call the proposer makes, as the call kind header names them.
+// The kinds of call, as the call kind header names them: the proposer's,
+// and a sender's own probe, and a data call sent again (decision 39). A new
+// data call carries none.
 const (
-	callProbe = "probe"
-	callFence = "fence"
+	callProbe  = "probe"
+	callFence  = "fence"
+	callReplay = "replay"
 )
 
 // errNotDelivered keeps a part a receiver did not answer with 200.
@@ -110,37 +117,41 @@ func newHTTPTransport(ctx context.Context, host component.Host, telemetry compon
 
 // Marshalling data the Collector already holds cannot fail.
 
-func (t *httpTransport) sendTraces(ctx context.Context, owner string, version ring.Version, part ptrace.Traces) error {
+func (t *httpTransport) sendTraces(ctx context.Context, owner string, version ring.Version, token, kind string, part ptrace.Traces) error {
 	body, _ := (&ptrace.ProtoMarshaler{}).MarshalTraces(part)
-	return t.post(ctx, owner, pathTraces, version, body)
+	return t.post(ctx, owner, pathTraces, version, token, kind, body)
 }
 
-func (t *httpTransport) sendMetrics(ctx context.Context, owner string, version ring.Version, part pmetric.Metrics) error {
+func (t *httpTransport) sendMetrics(ctx context.Context, owner string, version ring.Version, token, kind string, part pmetric.Metrics) error {
 	body, _ := (&pmetric.ProtoMarshaler{}).MarshalMetrics(part)
-	return t.post(ctx, owner, pathMetrics, version, body)
+	return t.post(ctx, owner, pathMetrics, version, token, kind, body)
 }
 
-func (t *httpTransport) sendLogs(ctx context.Context, owner string, version ring.Version, part plog.Logs) error {
+func (t *httpTransport) sendLogs(ctx context.Context, owner string, version ring.Version, token, kind string, part plog.Logs) error {
 	body, _ := (&plog.ProtoMarshaler{}).MarshalLogs(part)
-	return t.post(ctx, owner, pathLogs, version, body)
+	return t.post(ctx, owner, pathLogs, version, token, kind, body)
 }
 
-func (t *httpTransport) sendProfiles(ctx context.Context, owner string, version ring.Version, part pprofile.Profiles) error {
+func (t *httpTransport) sendProfiles(ctx context.Context, owner string, version ring.Version, token, kind string, part pprofile.Profiles) error {
 	// Encoding a batch the exporter may change rewrites its resource and
 	// scope attributes into its table, which would break the part if it
 	// is sent again. A copy keeps the part as it was.
 	unchanged := pprofile.NewProfiles()
 	part.CopyTo(unchanged)
 	body, _ := (&pprofile.ProtoMarshaler{}).MarshalProfiles(unchanged)
-	return t.post(ctx, owner, pathProfiles, version, body)
+	return t.post(ctx, owner, pathProfiles, version, token, kind, body)
 }
 
-func (t *httpTransport) post(ctx context.Context, owner, path string, version ring.Version, body []byte) error {
+func (t *httpTransport) post(ctx context.Context, owner, path string, version ring.Version, token, kind string, body []byte) error {
 	request, err := t.request(ctx, owner, path, body)
 	if err != nil {
 		return err
 	}
 	t.setVersion(request, version)
+	t.setToken(request, token)
+	if kind != "" {
+		request.Header.Set(t.callKindHeader, kind)
+	}
 	status, _, err := t.do(request)
 	if err != nil {
 		return err
@@ -158,9 +169,7 @@ func (t *httpTransport) fence(ctx context.Context, owner string, version ring.Ve
 		return false, "", err
 	}
 	t.setVersion(request, version)
-	if token != "" {
-		request.Header.Set(t.tokenHeader, token)
-	}
+	t.setToken(request, token)
 	status, header, err := t.do(request)
 	if err != nil {
 		return false, "", err
@@ -171,11 +180,12 @@ func (t *httpTransport) fence(ctx context.Context, owner string, version ring.Ve
 // probe sends an empty traces request without the version, uncompressed
 // as a fence call is. Any answer counts: the service's own answer to an
 // empty export does not matter, only the guard's headers on it.
-func (t *httpTransport) probe(ctx context.Context, owner string) (string, error) {
+func (t *httpTransport) probe(ctx context.Context, owner, token string) (string, error) {
 	request, err := t.emptyCall(ctx, owner, callProbe)
 	if err != nil {
 		return "", err
 	}
+	t.setToken(request, token)
 	_, header, err := t.do(request)
 	if err != nil {
 		return "", err
@@ -199,6 +209,13 @@ func (t *httpTransport) emptyCall(ctx context.Context, owner, kind string) (*htt
 // setVersion puts the ring's version in its header.
 func (t *httpTransport) setVersion(request *http.Request, version ring.Version) {
 	request.Header.Set(t.versionHeader, strconv.FormatUint(uint64(version), 10))
+}
+
+// setToken puts a start token in its header, unless it is "".
+func (t *httpTransport) setToken(request *http.Request, token string) {
+	if token != "" {
+		request.Header.Set(t.tokenHeader, token)
+	}
 }
 
 // request makes a request to owner's address.

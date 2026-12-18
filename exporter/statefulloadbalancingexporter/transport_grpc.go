@@ -143,9 +143,21 @@ func isHostAndPort(address string) bool {
 
 // export runs one export to owner's connection, with the ring's version
 // in its metadata and the per request timeout.
-func (t *grpcTransport) export(ctx context.Context, owner string, version ring.Version, send func(context.Context, *grpc.ClientConn) error) error {
+func (t *grpcTransport) export(ctx context.Context, owner string, version ring.Version, token, kind string, send func(context.Context, *grpc.ClientConn) error) error {
 	ctx = metadata.AppendToOutgoingContext(ctx, t.versionHeader, strconv.FormatUint(uint64(version), 10))
+	ctx = t.withToken(ctx, token)
+	if kind != "" {
+		ctx = metadata.AppendToOutgoingContext(ctx, t.callKindHeader, kind)
+	}
 	return t.call(ctx, owner, send)
+}
+
+// withToken puts a start token in the call's metadata, unless it is "".
+func (t *grpcTransport) withToken(ctx context.Context, token string) context.Context {
+	if token == "" {
+		return ctx
+	}
+	return metadata.AppendToOutgoingContext(ctx, t.tokenHeader, token)
 }
 
 // call runs one call to owner's connection with the per request timeout.
@@ -159,29 +171,29 @@ func (t *grpcTransport) call(ctx context.Context, owner string, send func(contex
 	return send(ctx, conn)
 }
 
-func (t *grpcTransport) sendTraces(ctx context.Context, owner string, version ring.Version, part ptrace.Traces) error {
-	return t.export(ctx, owner, version, func(ctx context.Context, conn *grpc.ClientConn) error {
+func (t *grpcTransport) sendTraces(ctx context.Context, owner string, version ring.Version, token, kind string, part ptrace.Traces) error {
+	return t.export(ctx, owner, version, token, kind, func(ctx context.Context, conn *grpc.ClientConn) error {
 		_, err := ptraceotlp.NewGRPCClient(conn).Export(ctx, ptraceotlp.NewExportRequestFromTraces(part))
 		return err
 	})
 }
 
-func (t *grpcTransport) sendMetrics(ctx context.Context, owner string, version ring.Version, part pmetric.Metrics) error {
-	return t.export(ctx, owner, version, func(ctx context.Context, conn *grpc.ClientConn) error {
+func (t *grpcTransport) sendMetrics(ctx context.Context, owner string, version ring.Version, token, kind string, part pmetric.Metrics) error {
+	return t.export(ctx, owner, version, token, kind, func(ctx context.Context, conn *grpc.ClientConn) error {
 		_, err := pmetricotlp.NewGRPCClient(conn).Export(ctx, pmetricotlp.NewExportRequestFromMetrics(part))
 		return err
 	})
 }
 
-func (t *grpcTransport) sendLogs(ctx context.Context, owner string, version ring.Version, part plog.Logs) error {
-	return t.export(ctx, owner, version, func(ctx context.Context, conn *grpc.ClientConn) error {
+func (t *grpcTransport) sendLogs(ctx context.Context, owner string, version ring.Version, token, kind string, part plog.Logs) error {
+	return t.export(ctx, owner, version, token, kind, func(ctx context.Context, conn *grpc.ClientConn) error {
 		_, err := plogotlp.NewGRPCClient(conn).Export(ctx, plogotlp.NewExportRequestFromLogs(part))
 		return err
 	})
 }
 
-func (t *grpcTransport) sendProfiles(ctx context.Context, owner string, version ring.Version, part pprofile.Profiles) error {
-	return t.export(ctx, owner, version, func(ctx context.Context, conn *grpc.ClientConn) error {
+func (t *grpcTransport) sendProfiles(ctx context.Context, owner string, version ring.Version, token, kind string, part pprofile.Profiles) error {
+	return t.export(ctx, owner, version, token, kind, func(ctx context.Context, conn *grpc.ClientConn) error {
 		_, err := pprofileotlp.NewGRPCClient(conn).Export(ctx, pprofileotlp.NewExportRequestFromProfiles(part))
 		return err
 	})
@@ -193,10 +205,7 @@ func (t *grpcTransport) sendProfiles(ctx context.Context, owner string, version 
 func (t *grpcTransport) fence(ctx context.Context, owner string, version ring.Version, token string) (bool, string, error) {
 	ctx = metadata.AppendToOutgoingContext(ctx, t.callKindHeader, callFence,
 		t.versionHeader, strconv.FormatUint(uint64(version), 10))
-	if token != "" {
-		ctx = metadata.AppendToOutgoingContext(ctx, t.tokenHeader, token)
-	}
-	header, err := t.emptyExport(ctx, owner)
+	header, err := t.emptyExport(t.withToken(ctx, token), owner)
 	startToken := firstValue(header, t.tokenHeader)
 	if err != nil && startToken == "" {
 		return false, "", err
@@ -204,12 +213,14 @@ func (t *grpcTransport) fence(ctx context.Context, owner string, version ring.Ve
 	return err == nil, startToken, nil
 }
 
-// probe sends an empty traces export without the version. The guard
-// passes it to the service and names its floor, and while closed its start
-// token, in the answer's metadata. An error whose answer names neither
-// means no guard answered.
-func (t *grpcTransport) probe(ctx context.Context, owner string) (string, error) {
-	header, err := t.emptyExport(metadata.AppendToOutgoingContext(ctx, t.callKindHeader, callProbe), owner)
+// probe sends an empty traces export without the version, with token
+// unless it is "". The guard passes it to the service and names its floor,
+// and its start token while closed or when the call carried one, in the
+// answer's metadata. An error whose answer names neither means no guard
+// answered.
+func (t *grpcTransport) probe(ctx context.Context, owner, token string) (string, error) {
+	ctx = t.withToken(metadata.AppendToOutgoingContext(ctx, t.callKindHeader, callProbe), token)
+	header, err := t.emptyExport(ctx, owner)
 	startToken := firstValue(header, t.tokenHeader)
 	if err != nil && startToken == "" && len(header.Get(t.versionHeader)) == 0 {
 		return "", err

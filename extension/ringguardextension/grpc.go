@@ -33,33 +33,35 @@ func newGRPCGuard(guard *receiver.Guard, versionHeader, tokenHeader string) grpc
 // or above the floor. A refusal is Unavailable, gRPC's 503.
 func (g grpcGuard) intercept(ctx context.Context, request any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 	incoming, _ := metadata.FromIncomingContext(ctx)
+	var named string
+	if tokens := incoming.Get(g.tokenHeader); len(tokens) > 0 {
+		named = tokens[0]
+	}
 	values := incoming.Get(g.versionHeader)
 	if len(values) == 0 {
-		g.setHeader(ctx, g.floorAndTokenMetadata())
+		g.setHeader(ctx, g.floorAndTokenMetadata(named))
 		return handler(ctx, request)
 	}
 	if len(values) > 1 {
-		g.setHeader(ctx, g.floorAndTokenMetadata())
+		g.setHeader(ctx, g.floorAndTokenMetadata(""))
 		return nil, status.Error(codes.InvalidArgument, "more than one "+g.versionHeader)
 	}
 	v, err := ring.ParseVersion(values[0])
 	if err != nil {
-		g.setHeader(ctx, g.floorAndTokenMetadata())
+		g.setHeader(ctx, g.floorAndTokenMetadata(""))
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	if isEmpty(request) {
-		var token string
-		if tokens := incoming.Get(g.tokenHeader); len(tokens) > 0 {
-			token = tokens[0]
-		}
-		return g.answer(ctx, g.guard.Fence(v, token))
+		// A fence call's answer names the token only while closed: the
+		// proposer reads a named token as "closed".
+		return g.answer(ctx, g.guard.Fence(v, named), "")
 	}
-	done, ok := g.guard.Admit(v)
+	done, ok := g.guard.AdmitNamingToken(v, named)
 	if !ok {
-		return g.answer(ctx, false)
+		return g.answer(ctx, false, named)
 	}
 	defer done()
-	g.setHeader(ctx, g.floorAndTokenMetadata())
+	g.setHeader(ctx, g.floorAndTokenMetadata(named))
 	return handler(ctx, request)
 }
 
@@ -68,13 +70,14 @@ func (g grpcGuard) intercept(ctx context.Context, request any, _ *grpc.UnaryServ
 // carries no 0, so a guard that has seen no version names none. While
 // closed it names the start token too, so the proposer can open the guard
 // from any answer, a probe call's included: an empty export without the
-// version, which passes to the service.
-func (g grpcGuard) floorAndTokenMetadata() metadata.MD {
+// version, which passes to the service. When the call named a token, as
+// a sender that keeps parts does, it names its own, open or closed.
+func (g grpcGuard) floorAndTokenMetadata(named string) metadata.MD {
 	reply := metadata.MD{}
 	if floor := g.guard.Floor(); floor > 0 {
 		reply.Set(g.versionHeader, strconv.FormatUint(uint64(floor), 10))
 	}
-	if token := g.guard.ClosedToken(); token != "" {
+	if token := g.guard.TokenToName(named); token != "" {
 		reply.Set(g.tokenHeader, token)
 	}
 	return reply
@@ -96,10 +99,10 @@ func isEmpty(request any) bool {
 	return ok && sized.SizeProto() == 0
 }
 
-// answer gives the guard's own reply, naming the floor, and while closed
-// the start token.
-func (g grpcGuard) answer(ctx context.Context, ok bool) (any, error) {
-	g.setHeader(ctx, g.floorAndTokenMetadata())
+// answer gives the guard's own reply, naming the floor, and the start
+// token as floorAndTokenMetadata does.
+func (g grpcGuard) answer(ctx context.Context, ok bool, named string) (any, error) {
+	g.setHeader(ctx, g.floorAndTokenMetadata(named))
 	if !ok {
 		return nil, status.Error(codes.Unavailable, "refused by the ring guard")
 	}

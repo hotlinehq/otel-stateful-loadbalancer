@@ -94,6 +94,7 @@ exporters:
     queue:
       storage: file_storage                # the queue lives on disk
       shard_size_mib: 128                  # the most one shard's queue holds
+      retention: 0s                        # keep delivered data this long, to replay it; 0 keeps none
     shards: 64                             # groups of keys; each has one owner
     version_header: x-ring-version         # as the receivers' ring_guard names it
     start_token_header: x-ring-start       # as the receivers' ring_guard names it
@@ -138,6 +139,8 @@ These settings of the block are refused, as the exporter sets them itself: `endp
 ### Shards and their queues
 
 Each routing key belongs to one of `shards` shards (crc32 of the key, modulo the count), and the ring gives each shard one owner, so a ring change moves whole shards. A batch is split by shard and saved, every part in its shard's queue on disk, before the client gets 200; a shard whose queue would go over `queue.shard_size_mib` refuses the batch with an error the client retries. Each shard's queue is sent oldest first to its owner, so a key's records arrive in order ([docs/decisions/exporter.md](docs/decisions/exporter.md), decision 32).
+
+With `queue.retention` above 0 (Hotline uses `10m`), a sender keeps each part on disk that long after its owner took it. When a shard's owner restarts, or a shard moves to a new owner, it sends the shard's kept parts again, oldest first, marked `x-ring-call: replay`, before anything new, so a receiver that keeps its state in memory can rebuild it. It learns a restart from a probe call it sends each owner every 2 seconds, and puts the owner's start token on each data call. Kept parts never block new data: at a shard's limit the oldest go first. A change of `shards` deletes them. See [the receiver contract](docs/receiver-contract.md) and decisions 36 to 41.
 
 The shard count is kept in the store with the ring. Changing `shards` is a ring change: the sender splits its queued data again by the new count before it sends by it. Keys move once when switching from upstream's `loadbalancing` exporter, which places keys, not shards. For the same reason, stop every sender of a build before shards before the first sender of this build starts: an older sender would read the new ring and place keys on its own.
 

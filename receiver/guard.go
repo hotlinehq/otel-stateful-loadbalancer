@@ -3,8 +3,11 @@
 // docs/decisions/store.md). It refuses versions below its floor, answers
 // fence calls from the proposer, and starts closed until a fence call with
 // its start token opens it. Every answer names its floor (decision 24), and
-// while closed its start token. It never reads the store, and uses only
-// Go's standard library.
+// while closed its start token. A data request or probe call that names a
+// start token gets the guard's own named back, open or closed, and a data
+// request naming another is refused, so a sender that keeps parts replays
+// them before any new one (exporter decisions 36 and 38). It never reads
+// the store, and uses only Go's standard library.
 package receiver
 
 import (
@@ -116,12 +119,30 @@ func (g *Guard) Floor() ring.Version {
 // below the floor. A request let through raises the floor to v, and holds
 // back fence calls until it calls done, after the service has answered it.
 func (g *Guard) Admit(v ring.Version) (done func(), ok bool) {
+	return g.AdmitNamingToken(v, "")
+}
+
+// AdmitNamingToken is Admit for a data request that names the start token
+// its sender last read, or "" for none. A token other than this guard's
+// own is refused: the sender has not replayed to this start yet. "" is
+// let through as by Admit.
+func (g *Guard) AdmitNamingToken(v ring.Version, token string) (done func(), ok bool) {
 	g.passing.RLock()
-	if g.admit(v) != http.StatusOK {
+	if g.admit(v, token) != http.StatusOK {
 		g.passing.RUnlock()
 		return nil, false
 	}
 	return g.passing.RUnlock, true
+}
+
+// TokenToName gives the start token an answer names: the guard's own when
+// the call named one, as a sender that keeps parts does, else as
+// ClosedToken.
+func (g *Guard) TokenToName(named string) string {
+	if named != "" {
+		return g.token
+	}
+	return g.ClosedToken()
 }
 
 // ClosedToken gives the start token while the guard is closed, so every
@@ -142,9 +163,10 @@ func (g *Guard) ClosedToken() string {
 // above the floor, and raises it.
 func (g *Guard) Wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		named := r.Header.Get(g.tokenHeader)
 		values := r.Header.Values(g.versionHeader)
 		if len(values) == 0 {
-			g.nameFloorAndToken(w.Header())
+			g.nameFloorAndToken(w.Header(), named)
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -163,16 +185,18 @@ func (g *Guard) Wrap(next http.Handler) http.Handler {
 			return
 		}
 		if empty {
-			g.answer(w, g.Fence(v, r.Header.Get(g.tokenHeader)))
+			// A fence call's answer names the token only while closed, as
+			// before: the proposer reads a named token as "closed".
+			g.answer(w, g.Fence(v, named), "")
 			return
 		}
-		done, ok := g.Admit(v)
+		done, ok := g.AdmitNamingToken(v, named)
 		if !ok {
-			g.answer(w, false)
+			g.answer(w, false, named)
 			return
 		}
 		defer done()
-		g.nameFloorAndToken(w.Header())
+		g.nameFloorAndToken(w.Header(), named)
 		next.ServeHTTP(w, r)
 	})
 }
@@ -182,19 +206,20 @@ func (g *Guard) Wrap(next http.Handler) http.Handler {
 // carries no 0, so a guard that has seen no version names none. While
 // closed it names the start token too, so the proposer can open the guard
 // from any answer, a probe call's included: an empty request without the
-// version header, which passes to the service.
-func (g *Guard) nameFloorAndToken(header http.Header) {
+// version header, which passes to the service. When the call named a
+// token, it names its own, open or closed.
+func (g *Guard) nameFloorAndToken(header http.Header, named string) {
 	if floor := g.Floor(); floor > 0 {
 		header.Set(g.versionHeader, strconv.FormatUint(uint64(floor), 10))
 	}
-	if token := g.ClosedToken(); token != "" {
+	if token := g.TokenToName(named); token != "" {
 		header.Set(g.tokenHeader, token)
 	}
 }
 
 // refuseBadRequest answers 400, naming the floor.
 func (g *Guard) refuseBadRequest(w http.ResponseWriter, why string) {
-	g.nameFloorAndToken(w.Header())
+	g.nameFloorAndToken(w.Header(), "")
 	http.Error(w, why, http.StatusBadRequest)
 }
 
@@ -237,12 +262,12 @@ func (g *Guard) fence(v ring.Version, token string) int {
 	return http.StatusOK
 }
 
-// admit refuses a data request while closed or below the floor, and
-// otherwise raises the floor to v.
-func (g *Guard) admit(v ring.Version) int {
+// admit refuses a data request while closed, below the floor, or naming
+// a start token other than its own, and otherwise raises the floor to v.
+func (g *Guard) admit(v ring.Version, token string) int {
 	g.lock.Lock()
 	defer g.lock.Unlock()
-	if g.closed || v < g.floor {
+	if g.closed || v < g.floor || (token != "" && token != g.token) {
 		return http.StatusServiceUnavailable
 	}
 	g.floor = max(g.floor, v)
@@ -250,9 +275,9 @@ func (g *Guard) admit(v ring.Version) int {
 }
 
 // answer writes the guard's own reply: 200, or 503 when refused, naming
-// its floor, and while closed its start token.
-func (g *Guard) answer(w http.ResponseWriter, ok bool) {
-	g.nameFloorAndToken(w.Header())
+// its floor, and its start token as nameFloorAndToken does.
+func (g *Guard) answer(w http.ResponseWriter, ok bool, named string) {
+	g.nameFloorAndToken(w.Header(), named)
 	if !ok {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return

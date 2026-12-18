@@ -134,6 +134,32 @@ var _ = Describe("The ring guard extension on a gRPC server", func() {
 		Expect(sut.ServiceGot()).To(BeZero())
 	})
 
+	// A sender that keeps parts names the start token it last read on each
+	// export (exporter decision 38), the same rules as over HTTP.
+	Context("for a sender that names the start token", func() {
+		BeforeEach(func() { sut.OpenAt(8) })
+
+		It("passes an export that names its own start token, and names the token back", func() {
+			token := sut.ProbeNamingToken("0")
+			Expect(token).NotTo(BeEmpty())
+			code, named := sut.SendNamingToken(8, token)
+			Expect(code).To(Equal(codes.OK))
+			Expect(named).To(Equal(token))
+		})
+
+		It("refuses an export that names another start token with Unavailable, naming its own, so the sender replays first", func() {
+			token := sut.ProbeNamingToken("0")
+			code, named := sut.SendNamingToken(8, "a-token-from-before-a-restart")
+			Expect(code).To(Equal(codes.Unavailable))
+			Expect(named).To(Equal(token))
+			Expect(sut.ServiceGot()).To(Equal(1))
+		})
+
+		It("names no start token on a probe call that names none, so the proposer still reads a named token as closed", func() {
+			Expect(sut.Probe()).To(BeEmpty())
+		})
+	})
+
 	It("reads header names given in capitals, as gRPC metadata names are always small letters", func() {
 		sut = forGRPCServerWithGuardNamed("X-Ring", "X-Start")
 		sut.OpenAt(8)
@@ -226,6 +252,20 @@ func firstValue(md metadata.MD, name string) string {
 func (s *grpcGuardSUT) Probe() string {
 	_, answer := s.export(ptraceotlp.NewExportRequest(), []string{"x-ring-call", "probe"})
 	return firstValue(answer, s.tokenHeader)
+}
+
+// ProbeNamingToken sends a sender's probe call, naming the start token it
+// knows or 0, and gives the start token the answer names.
+func (s *grpcGuardSUT) ProbeNamingToken(token string) string {
+	_, answer := s.export(ptraceotlp.NewExportRequest(), []string{"x-ring-call", "probe", s.tokenHeader, token})
+	return firstValue(answer, s.tokenHeader)
+}
+
+// SendNamingToken exports one span at v naming token, and gives the code
+// and the start token the answer names.
+func (s *grpcGuardSUT) SendNamingToken(v int, token string) (codes.Code, string) {
+	code, answer := s.export(oneSpan(), []string{s.versionHeader, strconv.Itoa(v), s.tokenHeader, token})
+	return code, firstValue(answer, s.tokenHeader)
 }
 
 // FenceWithToken sends a fence call at v carrying token.
