@@ -5,6 +5,7 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -294,6 +295,30 @@ var _ = Describe("The shard queues on disk", func() {
 			Expect(sut.Queued(0)).To(Equal([]string{"a2"}))
 		})
 
+		It("expires at once a kept item with no time on disk, as a build that kept nothing leaves it", func() {
+			sut.Add("a1", "a2")
+			sut.Keep(0)
+			sut.Keep(0)
+			sut.ForgetKey("signal/0/0/kept_at")
+			Expect(sut.Expire(0, time.Unix(500, 0))).To(Equal(1))
+			Expect(sut.Kept(0)).To(Equal([]string{"a2"}))
+		})
+
+		It("deletes many kept items in a few writes, on expiry and on removal", func() {
+			sut = forQueuesOf(1 << 20)
+			sut.KeepMany(300)
+			sut.CrashAfterWrites(2)
+			Expect(sut.Expire(0, time.Unix(5000, 0))).To(Equal(300))
+			sut.RepairDisk()
+			sut.KeepMany(300)
+			sut.Add("a-last")
+			sut.CrashAfterWrites(3)
+			sut.Remove(0)
+			sut.RepairDisk()
+			Expect(sut.Kept(0)).To(BeEmpty())
+			Expect(sut.Queued(0)).To(BeEmpty())
+		})
+
 		It("says a kept item's time on disk that it did not write cannot be read", func() {
 			sut.Add("a1")
 			sut.Keep(0)
@@ -484,16 +509,21 @@ var errCannotSplit = errors.New("cannot split")
 type queuesSUT struct {
 	disk   *memoryDisk
 	queues *shardqueue.Queues
+	// limit is the most bytes one shard's queue holds.
+	limit int64
 }
 
-func forQueues() *queuesSUT {
-	s := &queuesSUT{disk: &memoryDisk{values: map[string][]byte{}, writesLeft: -1}}
+// forQueues opens queues of 100 bytes a shard.
+func forQueues() *queuesSUT { return forQueuesOf(100) }
+
+func forQueuesOf(limit int64) *queuesSUT {
+	s := &queuesSUT{disk: &memoryDisk{values: map[string][]byte{}, writesLeft: -1}, limit: limit}
 	s.Restart()
 	return s
 }
 
 func (s *queuesSUT) TryRestart() error {
-	queues, err := shardqueue.Open(context.Background(), s.disk, "signal", 100)
+	queues, err := shardqueue.Open(context.Background(), s.disk, "signal", s.limit)
 	if err == nil {
 		s.queues = queues
 	}
@@ -598,6 +628,14 @@ func (s *queuesSUT) Keep(shard int) { s.KeepAt(shard, time.Unix(1000, 0)) }
 
 func (s *queuesSUT) KeepAt(shard int, at time.Time) {
 	Expect(s.queues.Keep(context.Background(), shard, at)).WithOffset(1).To(Succeed())
+}
+
+// KeepMany adds count items to shard 0's queue and keeps each.
+func (s *queuesSUT) KeepMany(count int) {
+	for i := range count {
+		s.Add("a" + strconv.Itoa(i))
+		s.Keep(0)
+	}
 }
 
 func (s *queuesSUT) TryKeep(shard int) error {

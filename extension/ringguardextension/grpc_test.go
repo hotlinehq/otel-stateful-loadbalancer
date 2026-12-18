@@ -160,6 +160,12 @@ var _ = Describe("The ring guard extension on a gRPC server", func() {
 		})
 	})
 
+	It("names no start token in its answer to the opening call, which carried one, as the proposer reads a named token as closed", func() {
+		token := sut.FenceWithoutToken(8)
+		Expect(token).NotTo(BeEmpty())
+		Expect(sut.FenceWithMetadata(sut.versionHeader, "8", sut.tokenHeader, token)).To(BeEmpty())
+	})
+
 	It("reads header names given in capitals, as gRPC metadata names are always small letters", func() {
 		sut = forGRPCServerWithGuardNamed("X-Ring", "X-Start")
 		sut.OpenAt(8)

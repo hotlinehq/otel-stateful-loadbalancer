@@ -126,7 +126,10 @@ func probeOwners(ctx context.Context, sender transport, owners []string, known m
 		go func() {
 			defer probes.Done()
 			named, err := sender.probe(ctx, owner, ask)
-			if err != nil {
+			// A ring guard names its token to every call that named one,
+			// so an answer that names none came from something else, such
+			// as a proxy in front of the owner, and says nothing of it.
+			if err != nil || named == "" {
 				return
 			}
 			lock.Lock()

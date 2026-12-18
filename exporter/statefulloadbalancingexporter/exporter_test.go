@@ -287,6 +287,31 @@ var _ = Describe("The exporter", func() {
 			Expect(sut.KeptParts()).To(BeZero())
 		})
 
+		It("starts a replay again from the oldest kept part when the owner restarts during it", func() {
+			owner := sut.OwnerOf("a")
+			sut.SendOneByOne("a", "a-1", "a-2", "a-3")
+			Eventually(sut.NewTo).WithArguments(owner).Should(Equal([]string{"a-1", "a-2", "a-3"}))
+			sut.RefuseRecord("a-2")
+			sut.RestartReceiver(owner)
+			Eventually(sut.ReplaysTo).WithArguments(owner).WithTimeout(ringChange).Should(Equal([]string{"a-1"}))
+			Eventually(sut.Refusals).Should(BeNumerically(">", 0))
+			sut.RestartReceiver(owner)
+			sut.AcceptEveryRecord()
+			Eventually(sut.ReplaysTo).WithArguments(owner).WithTimeout(ringChange).Should(Equal([]string{"a-1", "a-1", "a-2", "a-3"}))
+		})
+
+		It("keeps the start token it knows when a probe's answer names none, as a ring guard always names its own", func() {
+			owner := sut.OwnerOf("a")
+			sut.SendOneByOne("a", "a-1")
+			Eventually(sut.NewTo).WithArguments(owner).Should(Equal([]string{"a-1"}))
+			sut.AnswerWithoutGuard(owner)
+			Eventually(sut.UnguardedProbes).WithTimeout(ringChange).Should(BeNumerically(">", 0))
+			sut.AnswerThroughGuard(owner)
+			sut.SendOneByOne("a", "a-2")
+			Eventually(sut.NewTo).WithArguments(owner).Should(Equal([]string{"a-1", "a-2"}))
+			Expect(sut.ReplaysTo(owner)).To(BeEmpty())
+		})
+
 		It("holds up only the shards of an owner it cannot probe", func() {
 			sut.Stop(0)
 			sut.RestartWith(0, 1)
@@ -786,7 +811,13 @@ type exporterSUT struct {
 	// metricCopies counts the metrics the receivers got.
 	metricCopies int
 	refusals     int
-	encodings    map[string]bool
+	// refusedRecord, when set, is the label of a record every receiver
+	// refuses a call with.
+	refusedRecord string
+	// unguardedProbes counts the sender probes answered with no guard in
+	// front, as AnswerWithoutGuard sets.
+	unguardedProbes int
+	encodings       map[string]bool
 	// callKinds are the kinds of call the receivers were sent, as the call
 	// kind header names them.
 	callKinds map[string]bool
@@ -841,6 +872,9 @@ type fakeReceiver struct {
 	// stop shuts its servers down.
 	stop    func()
 	refuses bool
+	// unguarded answers every call 503 with no guard's headers, as a proxy
+	// in front of a receiver might.
+	unguarded bool
 	// redirectTo, when set, answers 302 to that address: Go's client
 	// would follow it, as a GET without the body.
 	redirectTo string
@@ -1844,6 +1878,17 @@ func (s *exporterSUT) Stop(i int) { s.receivers[i].stop() }
 func (s *exporterSUT) Refuse(i int) { s.setRefuses(i, true) }
 func (s *exporterSUT) Accept(i int) { s.setRefuses(i, false) }
 
+// RefuseRecord has every receiver refuse a call holding the record
+// labelled label, until AcceptEveryRecord.
+func (s *exporterSUT) RefuseRecord(label string) { s.setRefusedRecord(label) }
+func (s *exporterSUT) AcceptEveryRecord()        { s.setRefusedRecord("") }
+
+func (s *exporterSUT) setRefusedRecord(label string) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	s.refusedRecord = label
+}
+
 func (s *exporterSUT) setRefuses(i int, refuses bool) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
@@ -2048,6 +2093,10 @@ func (s *exporterSUT) startReceiver() *fakeReceiver {
 				return
 			}
 			s.noteCallKind(r.Header.Get(s.callKindHeader))
+			if s.answeredWithoutGuard(receiver, r) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			s.guardOf(receiver)().Wrap(service).ServeHTTP(w, r)
 		}))
 		receiver.address, receiver.stop = server.URL, server.Close
@@ -2093,6 +2142,36 @@ func (s *exporterSUT) serveGRPC(receiver *fakeReceiver, listener net.Listener) {
 	go func() { _ = server.Serve(listener) }()
 	receiver.stop = server.Stop
 	DeferCleanup(server.Stop)
+}
+
+// AnswerWithoutGuard has receiver i answer every call 503 with no guard's
+// headers, until AnswerThroughGuard.
+func (s *exporterSUT) AnswerWithoutGuard(i int) { s.setUnguarded(i, true) }
+func (s *exporterSUT) AnswerThroughGuard(i int) { s.setUnguarded(i, false) }
+
+func (s *exporterSUT) setUnguarded(i int, unguarded bool) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	s.receivers[i].unguarded = unguarded
+}
+
+// UnguardedProbes counts the sender probes, the probe calls that name a
+// start token, answered with no guard in front.
+func (s *exporterSUT) UnguardedProbes() int {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	return s.unguardedProbes
+}
+
+// answeredWithoutGuard says whether r goes unguarded, counting it when it
+// is a sender probe.
+func (s *exporterSUT) answeredWithoutGuard(r *fakeReceiver, call *http.Request) bool {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	if r.unguarded && call.Header.Get(s.callKindHeader) == "probe" && call.Header.Get(s.tokenHeader) != "" {
+		s.unguardedProbes++
+	}
+	return r.unguarded
 }
 
 // guardOf gives the guard in front of a receiver now.
@@ -2204,11 +2283,12 @@ func (s *exporterSUT) receive(receiver *fakeReceiver, call receivedCall, path st
 		s.redirects++
 		return redirected, receiver.redirectTo
 	}
-	if receiver.refuses {
+	labels := s.labels(path, body)
+	if receiver.refuses || (s.refusedRecord != "" && slices.Contains(labels, s.refusedRecord)) {
 		s.refusals++
 		return refused, ""
 	}
-	for _, label := range s.labels(path, body) {
+	for _, label := range labels {
 		s.delivered = append(s.delivered, delivery{label: label, receiver: receiver.address, version: version, token: call.token, replay: call.replay})
 	}
 	return accepted, ""
