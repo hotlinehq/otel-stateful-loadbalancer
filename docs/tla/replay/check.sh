@@ -42,7 +42,7 @@ fi
 
 case $config in
   break-*.cfg)
-    grep -Eq 'Invariant .* is violated|Temporal properties were violated' "$config.log" ||
+    grep -Eq 'Invariant .* is violated|Temporal properties were violated|Temporal property .* was violated' "$config.log" ||
       { echo "$config: did not find a broken rule"; exit 1; }
     echo "$config: finds a broken rule, as it must" ;;
   *)
