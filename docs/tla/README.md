@@ -4,6 +4,8 @@
 
 For a plain explanation with diagrams of what fencing protects and how each part recovers from a crash, read [fencing.md](fencing.md).
 
+Keeping parts after the 200 and replaying them to a new or restarted owner (exporter decision 36) is checked in its own smaller model, [replay/README.md](replay/README.md), so the checks here keep their size.
+
 ## The model
 
 `RingSwitch.tla` models [../spec.md](../spec.md) with 2 senders, 2 receivers, 2 calls on one routing key, and two ring changes (scale up from 1 to 2 receivers, then down again). One key moves to the new receiver and back.

@@ -11,8 +11,9 @@
 # this workflow must never get a pull_request trigger.
 #
 # model picks what to check: the spec (docs/tla/*.cfg, on our own machine),
-# or the file store's cleanup (docs/tla/filestore/*.cfg, small enough for
-# GitHub's own runner). Run it on a branch by picking the branch in the Run
+# or a smaller model, each small enough for GitHub's own runner: the file
+# store's cleanup (docs/tla/filestore/*.cfg) or keeping and replaying parts
+# (docs/tla/replay/*.cfg). Run it on a branch by picking the branch in the Run
 # workflow form: GitHub then uses this file as it is on that branch.
 name: tla
 on:
@@ -21,7 +22,7 @@ on:
       model:
         description: which model to check
         type: choice
-        options: [spec, filestore]
+        options: [spec, filestore, replay]
         default: spec
 permissions:
   contents: read
@@ -38,11 +39,11 @@ jobs:
       # replays recorded runs of the Go code; it is not a model check.
       - id: list
         env:
-          FOLDER: ${{ inputs.model == 'filestore' && 'docs/tla/filestore' || 'docs/tla' }}
+          FOLDER: ${{ inputs.model == 'spec' && 'docs/tla' || format('docs/tla/{0}', inputs.model) }}
         run: echo "list=$(cd "$FOLDER" && ls *.cfg | grep -v 'Trace\.cfg$' | jq -R -s -c 'split("\n") | map(select(. != ""))')" >> "$GITHUB_OUTPUT"
   check:
     needs: configs
-    if: inputs.model != 'filestore'
+    if: inputs.model == 'spec'
     name: ${{ matrix.config }}
     runs-on: [self-hosted, linux, arm64, hotline-load]
     # The longest check, cas-safety.cfg, took about 3.5 hours on GitHub's 4
@@ -83,12 +84,13 @@ jobs:
         if: always()
         run: rm -rf "$TLA_STATES_DIR"
 
-  # The file store's cleanup model (docs/tla/filestore/README.md), on
-  # GitHub's own runner: 4 cores, and a 6 hour limit per job.
-  filestore:
+  # The smaller models (docs/tla/filestore/README.md,
+  # docs/tla/replay/README.md), on GitHub's own runner: 4 cores, and a 6
+  # hour limit per job.
+  small:
     needs: configs
-    if: inputs.model == 'filestore'
-    name: filestore ${{ matrix.config }}
+    if: inputs.model != 'spec'
+    name: ${{ inputs.model }} ${{ matrix.config }}
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     strategy:
@@ -106,7 +108,7 @@ jobs:
           echo "TLA_STATES_DIR=$RUNNER_TEMP/tla-states" >> "$GITHUB_ENV"
           df -h "$RUNNER_TEMP"
       - name: ${{ matrix.config }} gives the answer it must
-        run: make docs/tla/tla2tools.jar && docs/tla/filestore/check.sh ${{ matrix.config }}
+        run: make docs/tla/tla2tools.jar && docs/tla/${{ inputs.model }}/check.sh ${{ matrix.config }}
         # Stopping this step before the job's limit leaves time to save the
         # log.
         timeout-minutes: 340
@@ -114,6 +116,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: filestore-${{ matrix.config }}.log
-          path: docs/tla/filestore/${{ matrix.config }}.log
+          name: ${{ inputs.model }}-${{ matrix.config }}.log
+          path: docs/tla/${{ inputs.model }}/${{ matrix.config }}.log
           if-no-files-found: ignore
