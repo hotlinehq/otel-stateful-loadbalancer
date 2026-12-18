@@ -27,7 +27,7 @@ import (
 // state in one object written with conditional writes, the proposer role
 // in a lease object next to it, and changes found by reading every so
 // often (store decision 29).
-var _ = Describe("The S3 store", func() {
+var _ = Describe("The S3 store", onFakeClock, func() {
 	storetest.ItKeepsTheStorePromises(func() storetest.Subject {
 		sut := forS3()
 		sut.StartAtRing(8, "r-0", "r-1", "r-2")
@@ -429,10 +429,10 @@ type s3SUT struct {
 	links map[*s3.Store]*link
 }
 
-// forS3 starts an S3 service of its own, with one empty bucket.
+// forS3 makes an S3 service of its own, with one empty bucket, that each
+// process reaches in memory over a link of its own.
 func forS3() *s3SUT {
-	server := s3test.Start(bucket, keyID, "")
-	DeferCleanup(server.Close)
+	server := s3test.New(bucket, keyID, "")
 	return &s3SUT{server: server, links: map[*s3.Store]*link{}}
 }
 
@@ -479,7 +479,7 @@ func (s *s3SUT) UnreachableProcess() *s3.Store {
 // ProcessWithoutKeys is a process that cannot get keys to sign with.
 func (s *s3SUT) ProcessWithoutKeys() *s3.Store {
 	noKeys := func(context.Context) (sigv4.Keys, error) { return sigv4.Keys{}, errNoKeys }
-	process, err := newStore(&http.Client{Transport: &link{}}, s.bucket(), statePath, noKeys, testLease(), testReadEvery)
+	process, err := newStore(&http.Client{Transport: &link{service: s.server}}, s.bucket(), statePath, noKeys, testLease(), testReadEvery)
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	return process
 }
@@ -534,6 +534,7 @@ func (s *s3SUT) ProcessWithoutETagsOnWrites() *s3.Store {
 }
 
 func (s *s3SUT) processOver(network *link, where s3.Bucket) *s3.Store {
+	network.service = s.server
 	process, err := newStore(&http.Client{Transport: network}, where, statePath, fixedKeys, testLease(), testReadEvery)
 	Expect(err).WithOffset(2).NotTo(HaveOccurred())
 	s.links[process] = network
@@ -686,7 +687,7 @@ func (s *s3SUT) WatchIn(process *s3.Store) <-chan store.State {
 // ProcessReadingHourly is a process whose watches read the state on their
 // own only once an hour.
 func (s *s3SUT) ProcessReadingHourly() *s3.Store {
-	process, err := newStore(&http.Client{Transport: &link{}}, s.bucket(), statePath, fixedKeys, testLease(), time.Hour)
+	process, err := newStore(&http.Client{Transport: &link{service: s.server}}, s.bucket(), statePath, fixedKeys, testLease(), time.Hour)
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	return process
 }
@@ -757,6 +758,8 @@ func (s *s3SUT) firstCall(where s3.Bucket) *http.Request {
 // that refuses writes with no condition, fail writes with If-Match, or
 // lose the ETag of each answer.
 type link struct {
+	// service answers every call that gets through, in memory.
+	service             http.RoundTripper
 	down, stalled       atomic.Bool
 	refuseUnconditional bool
 	failIfMatch         bool
@@ -774,7 +777,7 @@ func (l *link) RoundTrip(r *http.Request) (*http.Response, error) {
 	if l.failIfMatch && r.Method == http.MethodPut && r.Header.Get("If-Match") != "" {
 		return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader("SlowDown")), Request: r}, nil
 	}
-	answer, err := http.DefaultTransport.RoundTrip(r)
+	answer, err := l.service.RoundTrip(r)
 	if err != nil {
 		return nil, err
 	}

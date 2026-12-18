@@ -52,18 +52,51 @@ type Server struct {
 
 // Start starts a fake S3 service with one empty bucket, which accepts
 // calls signed with keyID and, when token is not empty, that session
-// token. Close stops it.
+// token, over the network. Close stops it.
 func Start(bucket, keyID, token string) *Server {
-	s := &Server{bucket: bucket, keyID: keyID, token: token, objects: NewObjects()}
+	s := New(bucket, keyID, token)
 	s.server = httptest.NewServer(http.HandlerFunc(s.serve))
 	return s
 }
 
+// New makes the same service with no network: it answers only through
+// RoundTrip, as a test on synctest's fake clock needs, since that clock
+// cannot see a goroutine that waits on the network.
+func New(bucket, keyID, token string) *Server {
+	return &Server{bucket: bucket, keyID: keyID, token: token, objects: NewObjects()}
+}
+
+// inMemoryURL is the address of a service made with New. No call to it
+// leaves the process.
+const inMemoryURL = "http://s3.test"
+
 // URL is the service's address, such as http://127.0.0.1:41234.
-func (s *Server) URL() string { return s.server.URL }
+func (s *Server) URL() string {
+	if s.server == nil {
+		return inMemoryURL
+	}
+	return s.server.URL
+}
+
+// RoundTrip answers call in memory, as the service would over the
+// network.
+func (s *Server) RoundTrip(call *http.Request) (*http.Response, error) {
+	if call.Body == nil {
+		call.Body = http.NoBody
+	}
+	answer := httptest.NewRecorder()
+	s.serve(answer, call)
+	result := answer.Result()
+	result.Request = call
+	return result, nil
+}
 
 // Close stops the service.
-func (s *Server) Close() { s.server.Close() }
+func (s *Server) Close() {
+	if s.server != nil {
+		s.server.Close()
+	}
+}
 
 // Object is the object at key and whether it exists.
 func (s *Server) Object(key string) ([]byte, bool) { return s.objects.Object(key) }
