@@ -249,7 +249,7 @@ _Avoid_: sent record, acknowledged record
 ## Unit tests
 
 **Fake clock**:
-The clock of Go's `testing/synctest`, which a test decorated with `onFakeClock` runs on. Time moves on only once every goroutine of the test is waiting, so the test waits no real time and can check a time exactly.
+The clock of Go's `testing/synctest`, which a test decorated with `onFakeClock()` runs on. Time moves on only once every goroutine of the test is waiting, so the test waits no real time and can check a time exactly.
 _Avoid_: mock clock, manual clock, test clock
 
 **Bubble**:
