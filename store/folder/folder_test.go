@@ -24,7 +24,23 @@ import (
 // The folder store, on a real folder the test makes: the ring as a chain of
 // numbered files, the proposer role as a second chain, and changes found by
 // reading every so often (store decision 30).
-var _ = Describe("The folder store", func() {
+// A call the folder does not answer waits in the system, where the fake
+// clock cannot see it waiting, so its time would never move on: these
+// specs run on the real clock.
+var _ = Describe("The folder store, on the real clock", func() {
+	var sut *folderSUT
+	BeforeEach(func() {
+		sut = forFolder()
+		sut.StartAtRing(3, "r-0")
+	})
+
+	It("gives up a call the folder does not answer, as on an NFS server that stopped, once it is told to stop", func() {
+		sut.HangTheNextRingFile()
+		Expect(sut.TryReadFor(100 * time.Millisecond)).To(MatchError(context.DeadlineExceeded))
+	})
+})
+
+var _ = Describe("The folder store", onFakeClock, func() {
 	storetest.ItKeepsTheStorePromises(func() storetest.Subject {
 		sut := forFolder()
 		sut.StartAtRing(8, "r-0", "r-1", "r-2")
@@ -88,11 +104,6 @@ var _ = Describe("The folder store", func() {
 		It("writes nothing once it is told to stop", func() {
 			Expect(sut.TrySwapUntilCancelled()).To(MatchError(context.Canceled))
 			Expect(sut.Read().Next).To(BeZero())
-		})
-
-		It("gives up a call the folder does not answer, as on an NFS server that stopped, once it is told to stop", func() {
-			sut.HangTheNextRingFile()
-			Expect(sut.TryReadFor(100 * time.Millisecond)).To(MatchError(context.DeadlineExceeded))
 		})
 
 		It("gives the error of a folder that is gone", func() {

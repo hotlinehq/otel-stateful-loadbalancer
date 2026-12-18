@@ -18,24 +18,67 @@ func TestStore(t *testing.T) {
 // suite is the suite's own test, which every bubble below runs under.
 var suite *testing.T
 
-// bubble is the test of the spec running on the fake clock, nil between
-// specs.
-var bubble *testing.T
-
-// onFakeClock runs each spec of a container in a bubble of Go's
-// testing/synctest: time there is fake, and moves on only once every
-// goroutine of the spec is waiting, so a spec waits no real time and times
-// things exactly (scaffold decision 8). Build the sut in BeforeEach without
-// starting anything, and stop what it starts with atEnd: a goroutine still
-// waiting when the spec ends fails it.
+// onFakeClock runs every spec of a container in a bubble of Go's
+// testing/synctest (scaffold decision 8). Time there is fake: it moves on
+// only once every goroutine of the spec waits, so a spec waits no real time
+// and can check a time exactly. Every node of one spec, its BeforeEach, It
+// and cleanups, runs in the same bubble, one after another, so a sut built
+// in BeforeEach works as before. A goroutine still waiting when the spec's
+// cleanups are done fails the run, as nothing could ever wake it.
+//
+// A spec that waits on the network or on a system call cannot use it: the
+// fake clock does not see such a goroutine waiting, so time never moves on.
 var onFakeClock = AroundNode(func(ctx context.Context, node func(context.Context)) {
-	synctest.Test(suite, func(t *testing.T) {
-		bubble = t
-		defer func() { bubble = nil }()
-		defer GinkgoRecover()
-		node(ctx)
-	})
+	if open == nil {
+		open = openBubble()
+		DeferCleanup(func() { open.last = true })
+	}
+	open.run(func() { node(ctx) })
+	if open.last {
+		open.close()
+		open = nil
+	}
 })
 
-// atEnd runs stop when the spec ends, still inside its bubble.
-func atEnd(stop func()) { bubble.Cleanup(stop) }
+// open is the bubble of the spec running now, nil between specs. Ginkgo
+// runs one spec at a time in a process.
+var open *bubble
+
+// bubble runs the nodes of one spec, one after another, in one synctest
+// bubble.
+type bubble struct {
+	nodes chan func()
+	ended chan struct{}
+	last  bool
+}
+
+func openBubble() *bubble {
+	b := &bubble{nodes: make(chan func()), ended: make(chan struct{})}
+	go func() {
+		defer close(b.ended)
+		synctest.Test(suite, func(*testing.T) {
+			for node := range b.nodes {
+				node()
+			}
+		})
+	}()
+	return b
+}
+
+// run runs node in the bubble and waits until it is done. A failed
+// expectation in node stops node and is told to Ginkgo as usual.
+func (b *bubble) run(node func()) {
+	done := make(chan struct{})
+	b.nodes <- func() {
+		defer close(done)
+		defer GinkgoRecover()
+		node()
+	}
+	<-done
+}
+
+// close ends the bubble once the spec's last cleanup ran.
+func (b *bubble) close() {
+	close(b.nodes)
+	<-b.ended
+}

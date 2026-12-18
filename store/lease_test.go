@@ -208,7 +208,7 @@ func (s *leaseSUT) BecomeProposer(process string) context.Context {
 // gives the function that resigns it.
 func (s *leaseSUT) BecomeProposerUntilResigned(process string) (context.Context, context.CancelFunc) {
 	ctx, resign := context.WithCancel(context.Background())
-	atEnd(resign)
+	DeferCleanup(resign)
 	held, err := s.become(ctx, process, leaseTimes())
 	Expect(err).WithOffset(2).NotTo(HaveOccurred())
 	return held, resign
@@ -218,7 +218,7 @@ func (s *leaseSUT) BecomeProposerUntilResigned(process string) (context.Context,
 // closes once process holds it.
 func (s *leaseSUT) StartBecomingProposer(process string) <-chan struct{} {
 	ctx, resign := context.WithCancel(context.Background())
-	atEnd(resign)
+	DeferCleanup(resign)
 	holds := make(chan struct{})
 	go func() {
 		defer GinkgoRecover()

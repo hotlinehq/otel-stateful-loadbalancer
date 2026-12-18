@@ -17,7 +17,7 @@ import (
 // to, and a receiver the last good lookup no longer lists is gone, as a
 // deleted pod is (Peter, 2026-12-10, Q1 and Q2). A DNS change counts at
 // the next lookup (Q4); a failed or empty lookup changes nothing.
-var _ = Describe("DNS service discovery", func() {
+var _ = Describe("DNS service discovery", onFakeClock, func() {
 	var sut *dnsSUT
 	BeforeEach(func() { sut = forName("receivers.example") })
 
