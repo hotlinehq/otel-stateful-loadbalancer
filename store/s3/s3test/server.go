@@ -81,6 +81,10 @@ func (s *Server) URL() string {
 // RoundTrip answers call in memory, as the service would over the
 // network. call has a body, as every call the S3 store makes does.
 func (s *Server) RoundTrip(call *http.Request) (*http.Response, error) {
+	// A call whose caller gave up is not made, as over the network.
+	if err := call.Context().Err(); err != nil {
+		return nil, err
+	}
 	answer := httptest.NewRecorder()
 	s.serve(answer, call)
 	result := answer.Result()

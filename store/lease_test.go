@@ -65,11 +65,11 @@ var _ = Describe("The proposer lease", onFakeClock(), func() {
 		Expect(sut.Holder()).To(Equal("second"))
 	})
 
-	It("ends the role of a holder whose renewal is slow before another process could take the lease", func() {
+	It("ends the role of a holder whose renewal is slow by the time another process could take the lease, having given it up for a retry period", func() {
 		process := sut.Process("first")
 		held := sut.BecomeProposer(process)
 		sut.SlowDown(process)
-		Expect(sut.TimeToLose(held)).To(BeNumerically("<=", testLeaseDuration))
+		Expect(sut.TimeToLose(held)).To(Equal(testLeaseDuration))
 	})
 
 	It("keeps the role while it renews, however long that is", func() {
@@ -321,7 +321,11 @@ func (r *leaseRecord) Get(context.Context) (holder []byte, tag string, err error
 	return r.holder, r.tag(), nil
 }
 
-func (r *leaseRecord) Put(_ context.Context, holder []byte, tag string) (string, error) {
+func (r *leaseRecord) Put(ctx context.Context, holder []byte, tag string) (string, error) {
+	// A write whose caller gave up does not happen, as over a network.
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	r.lock.Lock()
 	defer r.lock.Unlock()
 	if tag != r.tag() {
