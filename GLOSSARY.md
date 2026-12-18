@@ -245,3 +245,13 @@ _Avoid_: chaos test, end-to-end test (it is one, but the word says nothing of th
 **Accepted record**:
 A record a sender answered with success. It is on the sender's disk, and must arrive at a receiver even if the sender is killed, once it starts again.
 _Avoid_: sent record, acknowledged record
+
+## Unit tests
+
+**Fake clock**:
+The clock of Go's `testing/synctest`, which a test decorated with `onFakeClock` runs on. Time moves on only once every goroutine of the test is waiting, so the test waits no real time and can check a time exactly.
+_Avoid_: mock clock, manual clock, test clock
+
+**Bubble**:
+The group of goroutines one test runs on the fake clock: the test's own and every one it starts.
+_Avoid_: sandbox, scope
