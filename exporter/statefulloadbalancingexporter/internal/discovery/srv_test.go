@@ -16,7 +16,7 @@ import (
 // the targets an SRV name lists, each held by its name and port, so a
 // receiver that restarts at a new IP keeps its keys. Gone, failed and
 // empty lookups work as for addresses.
-var _ = Describe("DNS SRV service discovery", onFakeClock, func() {
+var _ = Describe("DNS SRV service discovery", onFakeClock(), func() {
 	var sut *srvSUT
 	BeforeEach(func() { sut = forServiceName("_otlp._tcp.receivers.example") })
 

@@ -27,7 +27,7 @@ import (
 // state in one object written with conditional writes, the proposer role
 // in a lease object next to it, and changes found by reading every so
 // often (store decision 29).
-var _ = Describe("The S3 store", onFakeClock, func() {
+var _ = Describe("The S3 store", onFakeClock(), func() {
 	storetest.ItKeepsTheStorePromises(func() storetest.Subject {
 		sut := forS3()
 		sut.StartAtRing(8, "r-0", "r-1", "r-2")

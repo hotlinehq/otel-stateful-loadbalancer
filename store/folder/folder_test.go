@@ -40,7 +40,7 @@ var _ = Describe("The folder store, on the real clock", func() {
 	})
 })
 
-var _ = Describe("The folder store", onFakeClock, func() {
+var _ = Describe("The folder store", onFakeClock(), func() {
 	storetest.ItKeepsTheStorePromises(func() storetest.Subject {
 		sut := forFolder()
 		sut.StartAtRing(8, "r-0", "r-1", "r-2")

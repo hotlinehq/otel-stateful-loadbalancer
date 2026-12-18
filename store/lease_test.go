@@ -19,7 +19,7 @@ import (
 // The proposer lease, the one rule every store holds the role with (store
 // decision 32), over one record kept in memory: each process reaches it
 // over a link of its own that a test can cut.
-var _ = Describe("The proposer lease", onFakeClock, func() {
+var _ = Describe("The proposer lease", onFakeClock(), func() {
 	var sut *leaseSUT
 	BeforeEach(func() { sut = forLease() })
 

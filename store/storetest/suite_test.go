@@ -6,17 +6,26 @@ import (
 	"testing/synctest"
 
 	. "github.com/onsi/ginkgo/v2"
+	"github.com/onsi/ginkgo/v2/types"
 	. "github.com/onsi/gomega"
 )
 
 func TestStoretest(t *testing.T) {
-	suite = t
 	RegisterFailHandler(Fail)
-	RunSpecs(t, "Storetest Suite")
+	RunSpecs(t, "Storetest Suite", withSuite(t))
 }
 
-// suite is the suite's own test, which every bubble below runs under.
-var suite *testing.T
+// suiteKey is where withSuite keeps the suite's own test in the context of
+// every node.
+type suiteKey struct{}
+
+// withSuite hands t, the suite's own test, to every node, as each bubble of
+// onFakeClock runs under it.
+func withSuite(t *testing.T) types.AroundNodeDecorator {
+	return AroundNode(func(ctx context.Context) context.Context {
+		return context.WithValue(ctx, suiteKey{}, t)
+	})
+}
 
 // onFakeClock runs every spec of a container in a bubble of Go's
 // testing/synctest (scaffold decision 8). Time there is fake: it moves on
@@ -26,23 +35,26 @@ var suite *testing.T
 // in BeforeEach works as before. A goroutine still waiting when the spec's
 // cleanups are done fails the run, as nothing could ever wake it.
 //
-// A spec that waits on the network or on a system call cannot use it: the
-// fake clock does not see such a goroutine waiting, so time never moves on.
-var onFakeClock = AroundNode(func(ctx context.Context, node func(context.Context)) {
-	if open == nil {
-		open = openBubble()
-		DeferCleanup(func() { open.last = true })
-	}
-	open.run(func() { node(ctx) })
-	if open.last {
-		open.close()
-		open = nil
-	}
-})
-
-// open is the bubble of the spec running now, nil between specs. Ginkgo
-// runs one spec at a time in a process.
-var open *bubble
+// A spec that waits on the network, a system call or a lock cannot use it:
+// the fake clock does not see such a goroutine waiting, so time never moves
+// on.
+func onFakeClock() types.AroundNodeDecorator {
+	// open is the bubble of the spec running now, nil between specs.
+	// Ginkgo runs one spec at a time in a process.
+	var open *bubble
+	return AroundNode(func(ctx context.Context, node func(context.Context)) {
+		if open == nil {
+			suite, _ := ctx.Value(suiteKey{}).(*testing.T)
+			open = openBubble(suite)
+			DeferCleanup(func() { open.last = true })
+		}
+		open.run(func() { node(ctx) })
+		if open.last {
+			open.close()
+			open = nil
+		}
+	})
+}
 
 // bubble runs the nodes of one spec, one after another, in one synctest
 // bubble.
@@ -52,7 +64,7 @@ type bubble struct {
 	last  bool
 }
 
-func openBubble() *bubble {
+func openBubble(suite *testing.T) *bubble {
 	b := &bubble{nodes: make(chan func()), ended: make(chan struct{})}
 	go func() {
 		defer close(b.ended)
