@@ -60,32 +60,33 @@
   <text x="273" y="290" font-size="13" fill="#475569" text-anchor="middle">OTLP</text>
 
   <!-- Senders -->
-  <rect x="290" y="180" width="520" height="560" rx="20" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="2"/>
+  <rect x="290" y="180" width="520" height="582" rx="20" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="2"/>
   <text x="314" y="220" font-size="22" font-weight="700" fill="#0F172A">Senders</text>
   <text x="414" y="220" font-size="16" fill="#64748B">OpenTelemetry Collector Contrib, many instances</text>
 
   <g filter="url(#shadow)">
     <rect x="310" y="265" width="480" height="70" rx="14" fill="#F1F5F9" stroke="#94A3B8" stroke-width="2"/>
     <rect x="310" y="355" width="480" height="70" rx="14" fill="#F1F5F9" stroke="#94A3B8" stroke-width="2"/>
-    <rect x="310" y="445" width="480" height="140" rx="14" fill="#ECFEFF" stroke="#0E7490" stroke-width="2"/>
-    <rect x="310" y="605" width="480" height="115" rx="14" fill="#F3EEFF" stroke="#7C3AED" stroke-width="2"/>
+    <rect x="310" y="445" width="480" height="162" rx="14" fill="#ECFEFF" stroke="#0E7490" stroke-width="2"/>
+    <rect x="310" y="627" width="480" height="115" rx="14" fill="#F3EEFF" stroke="#7C3AED" stroke-width="2"/>
   </g>
   <g font-size="17" font-weight="700">
     <text x="330" y="294" fill="#334155">OTLP receiver</text>
     <text x="330" y="384" fill="#334155">Shard queues on disk</text>
     <text x="330" y="474" fill="#155E75">Stateful load-balancing exporter</text>
-    <text x="330" y="634" fill="#5B21B6">Proposer</text>
+    <text x="330" y="656" fill="#5B21B6">Proposer</text>
   </g>
   <g font-size="14">
     <text x="330" y="318" fill="#475569">saves to disk, then 200; when the queue is full, 503</text>
-    <text x="330" y="408" fill="#475569">one per shard, kept until a receiver answers 200</text>
+    <text x="330" y="408" fill="#475569">one per shard; kept after the 200 for the retention</text>
     <text x="330" y="500" fill="#164E63">splits each batch by shard: hash of the routing key</text>
     <text x="330" y="522" fill="#164E63">ring 8 gives each shard one owner</text>
     <text x="330" y="544" fill="#164E63">one sender per shard, with the ring's version</text>
     <text x="330" y="566" fill="#164E63">anything but 200: keep and retry</text>
-    <text x="330" y="658" fill="#4C1D95">one sender at a time</text>
-    <text x="330" y="680" fill="#4C1D95">checks every receiver every 2 seconds,</text>
-    <text x="330" y="702" fill="#4C1D95">proposes and commits the new ring</text>
+    <text x="330" y="588" fill="#164E63">a new or restarted owner first gets the kept data again</text>
+    <text x="330" y="680" fill="#4C1D95">one sender at a time</text>
+    <text x="330" y="702" fill="#4C1D95">checks every receiver every 2 seconds,</text>
+    <text x="330" y="724" fill="#4C1D95">proposes and commits the new ring</text>
   </g>
   <!-- The hash ring -->
   <circle cx="715" cy="525" r="42" fill="none" stroke="#0E7490" stroke-width="3"/>
@@ -142,6 +143,7 @@
   
   <text x="855" y="266" font-size="12" font-weight="700" fill="#155E75" text-anchor="middle">OTLP +</text>
   <text x="855" y="282" font-size="11" fill="#155E75" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, monospace">ring-version</text>
+  <text x="855" y="298" font-size="11" fill="#155E75" text-anchor="middle" font-family="'SF Mono', Menlo, Consolas, monospace">ring-start</text>
 
   <!-- Store -->
   <rect x="900" y="625" width="520" height="230" rx="20" fill="#EEF4FF" stroke="#2563EB" stroke-width="2" filter="url(#shadow)"/>
@@ -183,18 +185,18 @@
     <text x="1514" y="788">which are gone for good</text>
   </g>
   <!-- Proposer asks service discovery -->
-  <path d="M560,722 L560,870 L1615,870 L1615,859" fill="none" stroke="#059669" stroke-width="2.5" marker-end="url(#arrowGreen)"/>
+  <path d="M560,744 L560,870 L1615,870 L1615,859" fill="none" stroke="#059669" stroke-width="2.5" marker-end="url(#arrowGreen)"/>
   <text x="1160" y="888" font-size="13" font-weight="700" fill="#047857" text-anchor="middle">wanted? gone?</text>
   <!-- Proposer writes the store -->
-  <path d="M790,690 L896,700" fill="none" stroke="#7C3AED" stroke-width="2.5" marker-end="url(#arrowPurple)"/>
-  <text x="800" y="728" font-size="13" font-weight="700" fill="#5B21B6">propose,</text>
-  <text x="800" y="746" font-size="13" font-weight="700" fill="#5B21B6">commit</text>
+  <path d="M790,712 L896,712" fill="none" stroke="#7C3AED" stroke-width="2.5" marker-end="url(#arrowPurple)"/>
+  <text x="800" y="740" font-size="13" font-weight="700" fill="#5B21B6">propose,</text>
+  <text x="800" y="758" font-size="13" font-weight="700" fill="#5B21B6">commit</text>
   <!-- Proposer fences receivers -->
-  <path d="M790,640 C880,640 930,620 960,584" fill="none" stroke="#7C3AED" stroke-width="2.5" marker-end="url(#arrowPurple)"/>
-  <text x="822" y="612" font-size="13" font-weight="700" fill="#5B21B6">fence calls</text>
+  <path d="M790,662 C880,662 930,630 960,584" fill="none" stroke="#7C3AED" stroke-width="2.5" marker-end="url(#arrowPurple)"/>
+  <text x="822" y="634" font-size="13" font-weight="700" fill="#5B21B6">fence calls</text>
 
   <!-- Rules -->
-  <rect x="1490" y="180" width="250" height="400" rx="20" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="2"/>
+  <rect x="1490" y="180" width="250" height="420" rx="20" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="2"/>
   <text x="1514" y="220" font-size="22" font-weight="700" fill="#0F172A">Rules</text>
   <g font-size="15" fill="#334155">
     <circle cx="1520" cy="256" r="5" fill="#22C55E"/><text x="1534" y="261">Never lose data</text>
@@ -203,12 +205,13 @@
     <circle cx="1520" cy="356" r="5" fill="#22C55E"/><text x="1534" y="361">Ring changes are</text>
     <text x="1534" y="381">automatic</text>
     <circle cx="1520" cy="416" r="5" fill="#22C55E"/><text x="1534" y="421">OTLP over HTTP or</text>
-    <text x="1534" y="441">gRPC, one extra header</text>
+    <text x="1534" y="441">gRPC, plus ring headers</text>
     <circle cx="1520" cy="476" r="5" fill="#22C55E"/><text x="1534" y="481">Same ring as the</text>
     <text x="1534" y="501">upstream exporter</text>
+    <circle cx="1520" cy="536" r="5" fill="#22C55E"/><text x="1534" y="541">State rebuilt by replays</text>
   </g>
-  <text x="1514" y="546" font-size="13" fill="#64748B">checked with a model</text>
-  <text x="1514" y="564" font-size="13" fill="#64748B">checker (TLA+)</text>
+  <text x="1514" y="570" font-size="13" fill="#64748B">checked with a model</text>
+  <text x="1514" y="588" font-size="13" fill="#64748B">checker (TLA+)</text>
 
   <!-- Changing the ring -->
   <text x="60" y="895" font-size="20" font-weight="700" fill="#0F172A">Changing the ring, 8 to 9</text>

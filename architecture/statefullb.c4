@@ -1,6 +1,6 @@
 // C4 model of the stateful load balancer (LikeC4), drawn from docs/spec.md, docs/work-plan.md
 // and docs/decisions/scaffold.md. Views: index = level 1 context, containers = level 2,
-// sender and service = level 3, request, ringChange and openReceiver = dynamic, deployKube = deployment.
+// sender and service = level 3, request, ringChange, openReceiver and replay = dynamic, deployKube = deployment.
 // Built so far: steps 1 to 5 (ring, store rules, guard, exporter, Kubernetes store and service
 // discovery, proposer). The distro and fault tests (step 6) are the plan.
 // Colours are tokens here; their exact light-theme values live in likec4.config.json.
@@ -56,10 +56,10 @@ model {
   // The stateful service is the user's own Collectors; only the guard in them comes from this project.
   service = system 'Stateful service' 'Keeps state per routing key, for example latency percentiles per route' {
     style { size large }
-    guard = component 'ring_guard extension' 'Refuses versions below its floor; answers fence calls; starts closed until opened' {
+    guard = component 'ring_guard extension' 'Refuses versions below its floor, and data calls that name another start token; answers fence calls; starts closed until opened' {
       technology 'Collector extension, an HTTP server middleware'
     }
-    app = component 'Service logic' 'The service\'s own handlers; saves, then answers 200' {
+    app = component 'Service logic' 'The service\'s own handlers; saves, then answers 200; may keep its state in memory and rebuild it from replays' {
       style { color customer }
     }
     guard -> app 'accepted requests'
@@ -75,10 +75,10 @@ model {
       otlp = component 'OTLP receiver' 'Upstream; answers 503 when a shard queue is full' {
         style { color muted }
       }
-      queue = component 'Shard queues' 'One disk queue per shard and signal, in the file storage extension; a part stays until its owner answers 200, and the age of the oldest record is reported' {
+      queue = component 'Shard queues' 'One disk queue per shard and signal, in the file storage extension; a part stays until its owner answers 200, then for queue.retention to be replayed; the age of the oldest record is reported' {
         technology 'Go, built'
       }
-      router = component 'stateful_loadbalancing exporter' 'One for every pipeline: splits traces, metrics, logs and profiles by the shard of their routing key, sends each shard\'s queue to the shard\'s owner in the ring, adds x-ring-version' {
+      router = component 'stateful_loadbalancing exporter' 'One for every pipeline: splits traces, metrics, logs and profiles by the shard of their routing key, sends each shard\'s queue to the shard\'s owner in the ring, adds x-ring-version; with a retention, learns each owner\'s start token from a probe call every 2 seconds, puts it in x-ring-start, and sends a new or restarted owner the shard\'s kept parts again before anything new' {
         technology 'Go, built (step 3)'
       }
       ring = component 'Ring' 'Hash ring, as upstream\'s: crc32, 200 points per receiver; it places whole shards' {
@@ -129,7 +129,7 @@ model {
   }
 
   clients -> lb.sender.otlp 'OTLP'
-  lb.sender.router -> service.guard 'OTLP (HTTP or gRPC) + x-ring-version'
+  lb.sender.router -> service.guard 'OTLP (HTTP or gRPC) + x-ring-version, + x-ring-start with a retention'
   lb.sender.store -> lb.adapter 'kubernetes store'
   lb.sender.discovery -> lb.adapter 'kubernetes pods'
   lb.sender.proposer -> service.guard 'fence calls'
@@ -217,6 +217,20 @@ views {
     lb.adapter -> kube 'reads'
     lb.sender.proposer -> service.guard 'fence call, version and token'
     lb.sender.proposer <- service.guard '200, open'
+  }
+
+  // A receiver restarts and gets its shards' kept parts again (decisions 36 to 40 in
+  // docs/decisions/exporter.md). Only with queue.retention above 0.
+  dynamic view replay {
+    title 'Dynamic · Replaying to a receiver that restarted'
+    variant sequence
+    lb.sender.router -> service.guard 'probe call, x-ring-start A'
+    lb.sender.router <- service.guard '200, start token B: a new start'
+    lb.sender.router -> lb.sender.queue 'back to the oldest kept part'
+    lb.sender.router -> service.guard 'kept parts, oldest first, x-ring-call: replay, x-ring-start B'
+    service.guard -> service.app 'rebuilds its state'
+    lb.sender.router <- service.guard '200 for each'
+    lb.sender.router -> service.guard 'new parts, x-ring-start B'
   }
 
   deployment view deployKube {

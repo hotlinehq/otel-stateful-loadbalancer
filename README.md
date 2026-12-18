@@ -6,11 +6,11 @@ OpenTelemetry Collector load balancing with one owner per routing key, safe acro
 
 Some receivers of telemetry keep state per key, such as latency percentiles per route and minute. They give right answers only when all data for one key reaches one instance, and never two at once. The Collector's `loadbalancing` exporter routes by key, but while the set of receivers changes, two receivers can get the same key. This project closes that gap. How and why: [docs/spec.md](docs/spec.md), checked with a model checker ([docs/tla/](docs/tla/README.md)).
 
-Status: the design is agreed; the code is being built step by step ([docs/work-plan.md](docs/work-plan.md)). Built: the receiver guard and its `ring_guard` extension, for HTTP and gRPC servers; the exporter for traces, metrics, logs and profiles over HTTP or gRPC, with `static`, `kubernetes`, `dns`, `dns_srv` or `file` service discovery and the `in_memory`, `kubernetes`, `s3` or `folder` store; and the proposer, which changes the ring when the receivers change. Next: the image's own fault tests (step 6).
+Status: the design is agreed; the code is being built step by step ([docs/work-plan.md](docs/work-plan.md)). Built: the receiver guard and its `ring_guard` extension, for HTTP and gRPC servers; the exporter for traces, metrics, logs and profiles over HTTP or gRPC, with `static`, `kubernetes`, `dns`, `dns_srv` or `file` service discovery and the `in_memory`, `kubernetes`, `s3` or `folder` store; the proposer, which changes the ring when the receivers change; and replay, which sends a new or restarted owner the data it got in the last `queue.retention`, so it can keep its state in memory. Next: the image's own fault tests (step 6).
 
 ## Contract with the receivers
 
-What the load balancer sends a receiver (two headers, three kinds of call) and the rules a receiver must keep: [docs/receiver-contract.md](docs/receiver-contract.md). The `ring_guard` extension, or `receiver.Guard` in a Go service, keeps them for you.
+What the load balancer sends a receiver (three headers, four kinds of call) and the rules a receiver must keep: [docs/receiver-contract.md](docs/receiver-contract.md). The `ring_guard` extension, or `receiver.Guard` in a Go service, keeps them for you.
 
 ## In your own Collector build
 
