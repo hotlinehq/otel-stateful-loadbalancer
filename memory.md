@@ -24,6 +24,7 @@ Decisions already made, so a new session does not dig through old threads and pu
 - Load test: `load/`, k6 with our own extension, fakes behind the real guard, runs on every push to main and builds on pull requests, profiles every line in one extra run: [docs/decisions/load-test.md](docs/decisions/load-test.md).
 - Signing in to the receivers: an `http` or `grpc` block with the Collector's own client settings (auth, headers, tls, compression), refusing `endpoint`, `http.timeout` and fixed headers named as the ring's (exporter decision 35). Requirements talk: `receiver-auth/requirements.md` in the project files.
 - Shards: a queue on disk per shard and signal, one owner per shard, `shards` (64) saved with the ring, refiled locally at a count change (exporter decision 32); the oldest record age gauge (decision 33). Requirements talk: `data-lag-telemetry/requirements.md` in the project files.
+- Keeping parts and replaying them (Peter, 2026-12-18): `queue.retention` (default 0, off), replay on a new owner or start token, the sender's probe, the token in `x-ring-start`, replays marked `x-ring-call: replay` (exporter decisions 36 to 40); model checked in [docs/tla/replay/](docs/tla/replay/README.md). Not built yet. Requirements talk: `stateful-lb-replay/requirements.md` in the project files.
 
 ## Status
 

@@ -23,7 +23,7 @@
 (* NAMES                                                                     *)
 (*                                                                           *)
 (*   Part: one queued piece of a batch. The model has one shard and one      *)
-(*   signal; each sender has MaxParts parts for it, numbered from 1.         *)
+(*   signal; each sender has MaxParts parts of it, numbered from 1.          *)
 (*   Start token: the value a receiver picks each time it starts. The model  *)
 (*   counts starts; the real receiver picks a random value.                  *)
 (*****************************************************************************)
@@ -46,9 +46,13 @@ EXTENDS Naturals, FiniteSets, TLC
 \*                                parts, as if its last replay had finished
 \*                  "noProbe"     a sender learns a receiver's start token
 \*                                only while it has a part waiting to go out
+\*   MaxParts   = how many parts of the shard each sender has, numbered
+\*                from 1. With 2, one can be delivered while the other
+\*                still waits, so every case of "kept" and "new" shows up.
+\*                With 1, a sender is quiet once its part is delivered.
 \*   sa, sb     = the names of the two senders, given as plain names
 \*                (sa = sa) so the checker may swap them (SenderSymmetry).
-CONSTANTS MaxCrashes, Expires, Break, sa, sb
+CONSTANTS MaxCrashes, Expires, Break, MaxParts, sa, sb
 
 (*****************************************************************************)
 (* THE TINY WORLD                                                            *)
@@ -57,9 +61,6 @@ CONSTANTS MaxCrashes, Expires, Break, sa, sb
 Senders == {sa, sb}
 Receivers == {"c1", "c3"}
 
-\* Each sender has two parts of the one shard: with one already delivered
-\* and one still waiting, every case of "kept" and "new" shows up.
-MaxParts == 2
 Parts == 1..MaxParts
 
 \* The ring goes through three versions, as in RingSwitch.tla: the shard
@@ -105,7 +106,6 @@ VARIABLES
 
   \* --- the network ---
   calls,       \* data calls sent and not yet handled by a receiver
-  answers,     \* 200 answers sent and not yet picked up by a sender
 
   \* --- bookkeeping, only for checking the rules ---
   counted,     \* parts some receiver took as new, so added to its totals
@@ -115,7 +115,7 @@ VARIABLES
 
 vars == <<current, next, up, closed, floor, start, memory, delivered,
           oldestKept, replayedTo, view, knownStart, aimedAt, cursor, calls,
-          answers, counted, early, crashes>>
+          counted, early, crashes>>
 
 \* Groups of variables, for the lines that say "nothing else changes".
 storeVars == <<current, next>>
@@ -150,7 +150,7 @@ Init ==
   /\ knownStart = [s \in Senders |-> [p \in Receivers |-> 1]]
   /\ aimedAt = [s \in Senders |-> <<Owner[1], 1>>]
   /\ cursor = [s \in Senders |-> 1]
-  /\ calls = {} /\ answers = {}
+  /\ calls = {}
   /\ counted = {} /\ early = FALSE /\ crashes = 0
 
 (*****************************************************************************)
@@ -164,7 +164,7 @@ Switch(s) ==
   /\ view[s] < current
   /\ view' = [view EXCEPT ![s] = current]
   /\ UNCHANGED <<storeVars, receiverVars, diskVars, knownStart, aimedAt,
-                 cursor, calls, answers, checkVars, crashes>>
+                 cursor, calls, checkVars, crashes>>
 
 \* Sender s learns receiver p's start token: from its probe call every 2
 \* seconds, or from the answer to any call that carried a token. A closed
@@ -176,7 +176,7 @@ Probe(s, p) ==
   /\ (Break = "noProbe" => delivered[s] < MaxParts)
   /\ knownStart' = [knownStart EXCEPT ![s][p] = start[p]]
   /\ UNCHANGED <<storeVars, receiverVars, diskVars, view, aimedAt, cursor,
-                 calls, answers, checkVars, crashes>>
+                 calls, checkVars, crashes>>
 
 \* Where sender s saved its last finished replay, after a step that leaves
 \* its cursor at c and its delivered count at d while aimed at w: once the
@@ -202,7 +202,7 @@ Aim(s) ==
                             ReplayedAfter(s, Wanted(s), c, delivered[s])]
   /\ aimedAt' = [aimedAt EXCEPT ![s] = Wanted(s)]
   /\ UNCHANGED <<storeVars, receiverVars, delivered, oldestKept, view,
-                 knownStart, calls, answers, checkVars, crashes>>
+                 knownStart, calls, checkVars, crashes>>
 
 \* Sender s sends (or sends again) the part at its cursor.
 \* WHEN: it is aimed at the owner its ring names, with the token it knows.
@@ -216,26 +216,8 @@ Send(s) ==
                replay |-> cursor[s] <= delivered[s]]
      IN /\ c \notin calls
         /\ calls' = calls \cup {c}
-  /\ UNCHANGED <<storeVars, receiverVars, diskVars, senderVars, answers,
+  /\ UNCHANGED <<storeVars, receiverVars, diskVars, senderVars,
                  checkVars, crashes>>
-
-\* A 200 reaches its sender.
-\* WHAT: the answer is used up. If it is for the part at the cursor, from the
-\*       receiver and start the sender is aimed at, the cursor moves on and
-\*       the part counts as delivered. Any other answer is dropped: it
-\*       belongs to a call the sender gave up on.
-GotAnswer(a) ==
-  /\ a \in answers
-  /\ answers' = answers \ {a}
-  /\ IF <<a.d, a.k>> = aimedAt[a.s] /\ a.n = cursor[a.s]
-     THEN LET d == Max(delivered[a.s], a.n) IN
-          /\ cursor' = [cursor EXCEPT ![a.s] = a.n + 1]
-          /\ delivered' = [delivered EXCEPT ![a.s] = d]
-          /\ replayedTo' = [replayedTo EXCEPT ![a.s] =
-                              ReplayedAfter(a.s, aimedAt[a.s], a.n + 1, d)]
-     ELSE UNCHANGED <<cursor, delivered, replayedTo>>
-  /\ UNCHANGED <<storeVars, receiverVars, oldestKept, view, knownStart,
-                 aimedAt, calls, checkVars, crashes>>
 
 \* Sender s deletes its oldest kept part: its retention ran out.
 \* WHEN: the part was delivered. A part not yet delivered is never deleted.
@@ -249,7 +231,7 @@ Expire(s) ==
                          IF aimedAt[s] = Nowhere THEN @
                          ELSE ReplayedAfter(s, aimedAt[s], c, delivered[s])]
   /\ UNCHANGED <<storeVars, receiverVars, delivered, view, knownStart,
-                 aimedAt, calls, answers, checkVars, crashes>>
+                 aimedAt, calls, checkVars, crashes>>
 
 \* Sender s crashes and starts again, in one step: a sender that is down
 \* does nothing, which every other order of steps already covers.
@@ -262,7 +244,7 @@ SenderRestart(s) ==
   /\ aimedAt' = [aimedAt EXCEPT ![s] = Nowhere]
   /\ knownStart' = [knownStart EXCEPT ![s] = [p \in Receivers |-> 0]]
   /\ UNCHANGED <<storeVars, receiverVars, diskVars, view, cursor, calls,
-                 answers, checkVars>>
+                  checkVars>>
 
 (* ----------------------------- receivers -------------------------------- *)
 
@@ -275,23 +257,40 @@ Refused(c) ==
 
 \* A data call c arrives at its receiver.
 \* WHAT: refused, the call is gone and the sender still has the part.
-\*       Taken, the floor rises, the stateful service holds the part, and a
-\*       200 goes on the wire. A part without the replay mark is counted.
+\*       Taken, the floor rises and the stateful service holds the part. A
+\*       part without the replay mark is counted.
+\* The 200 reaches the sender in this same step, or never (answered is
+\* FALSE: a lost answer). The sender uses it only while it is still aimed
+\* at this receiver and start and its cursor is on this part; then the
+\* cursor moves on and the part counts as delivered. Any other answer is
+\* dropped, as it belongs to a call the sender gave up on. So a late
+\* answer is the same as a lost one, or as one in time followed by the
+\* sender's own later steps. (Answers as their own step made the safety
+\* check grow past 25 million states.)
 \* The bookkeeping notes when a new part is taken while the receiver misses
 \* an earlier part its sender still keeps.
-Handle(c) ==
+Handle(c, answered) ==
   /\ c \in calls /\ up[c.d]
   /\ calls' = calls \ {c}
   /\ IF Refused(c)
-     THEN UNCHANGED <<floor, memory, answers, counted, early>>
+     THEN /\ ~answered
+          /\ UNCHANGED <<floor, memory, counted, early, cursor, delivered,
+                         replayedTo>>
      ELSE /\ floor' = [floor EXCEPT ![c.d] = Max(@, c.v)]
           /\ memory' = [memory EXCEPT ![c.d] = @ \cup {<<c.s, c.n>>}]
-          /\ answers' = answers \cup {[s |-> c.s, n |-> c.n, d |-> c.d, k |-> c.k]}
           /\ counted' = IF c.replay THEN counted ELSE counted \cup {<<c.s, c.n>>}
           /\ early' = (early \/ (~c.replay /\
                          \E n \in oldestKept[c.s]..(c.n - 1) :
                            <<c.s, n>> \notin memory[c.d]))
-  /\ UNCHANGED <<storeVars, up, closed, start, diskVars, senderVars, crashes>>
+          /\ IF answered /\ <<c.d, c.k>> = aimedAt[c.s] /\ c.n = cursor[c.s]
+             THEN LET d == Max(delivered[c.s], c.n) IN
+                  /\ cursor' = [cursor EXCEPT ![c.s] = c.n + 1]
+                  /\ delivered' = [delivered EXCEPT ![c.s] = d]
+                  /\ replayedTo' = [replayedTo EXCEPT ![c.s] =
+                                      ReplayedAfter(c.s, aimedAt[c.s], c.n + 1, d)]
+             ELSE UNCHANGED <<cursor, delivered, replayedTo>>
+  /\ UNCHANGED <<storeVars, up, closed, start, oldestKept, view, knownStart,
+                 aimedAt, crashes>>
 
 \* Receiver p crashes.
 Crash(p) ==
@@ -299,7 +298,7 @@ Crash(p) ==
   /\ up' = [up EXCEPT ![p] = FALSE]
   /\ crashes' = crashes + 1
   /\ UNCHANGED <<storeVars, closed, floor, start, memory, diskVars,
-                 senderVars, calls, answers, checkVars>>
+                 senderVars, calls, checkVars>>
 
 \* Receiver p starts again: closed, floor 0, a new start token, and an empty
 \* memory.
@@ -310,7 +309,7 @@ Restart(p) ==
   /\ floor' = [floor EXCEPT ![p] = 0]
   /\ start' = [start EXCEPT ![p] = @ + 1]
   /\ memory' = [memory EXCEPT ![p] = {}]
-  /\ UNCHANGED <<storeVars, diskVars, senderVars, calls, answers, checkVars,
+  /\ UNCHANGED <<storeVars, diskVars, senderVars, calls, checkVars,
                  crashes>>
 
 (* ------------------------------ proposer -------------------------------- *)
@@ -319,7 +318,7 @@ Restart(p) ==
 Propose ==
   /\ next = 0 /\ current < MaxVer
   /\ next' = current + 1
-  /\ UNCHANGED <<current, receiverVars, diskVars, senderVars, calls, answers,
+  /\ UNCHANGED <<current, receiverVars, diskVars, senderVars, calls,
                  checkVars, crashes>>
 
 \* A fence call reaches receiver p of the ring in use: it raises its floor
@@ -328,7 +327,7 @@ Fence(p) ==
   /\ next # 0 /\ p \in Members[current] /\ up[p] /\ floor[p] < next
   /\ floor' = [floor EXCEPT ![p] = next]
   /\ UNCHANGED <<storeVars, up, closed, start, memory, diskVars, senderVars,
-                 calls, answers, checkVars, crashes>>
+                 calls, checkVars, crashes>>
 
 \* The proposer commits: every receiver of the ring in use is fenced, or
 \* down.
@@ -336,7 +335,7 @@ Commit ==
   /\ next # 0
   /\ \A p \in Members[current] : ~up[p] \/ floor[p] >= next
   /\ current' = next /\ next' = 0
-  /\ UNCHANGED <<receiverVars, diskVars, senderVars, calls, answers,
+  /\ UNCHANGED <<receiverVars, diskVars, senderVars, calls,
                  checkVars, crashes>>
 
 \* The proposer opens a started receiver, with its start token, at the
@@ -346,7 +345,7 @@ Open(p) ==
   /\ closed' = [closed EXCEPT ![p] = FALSE]
   /\ floor' = [floor EXCEPT ![p] = Max(@, IF next # 0 THEN next ELSE current)]
   /\ UNCHANGED <<storeVars, up, start, memory, diskVars, senderVars, calls,
-                 answers, checkVars, crashes>>
+                  checkVars, crashes>>
 
 (* ------------------- every step the world can take ---------------------- *)
 
@@ -354,16 +353,10 @@ Next ==
   \/ \E s \in Senders : Switch(s) \/ Aim(s) \/ Send(s) \/ Expire(s)
                         \/ SenderRestart(s)
   \/ \E s \in Senders, p \in Receivers : Probe(s, p)
-  \/ \E a \in answers : GotAnswer(a)
-  \/ \E c \in calls : Handle(c)
+  \/ \E c \in calls, answered \in BOOLEAN : Handle(c, answered)
   \/ \E p \in Receivers : Crash(p) \/ Restart(p) \/ Fence(p) \/ Open(p)
   \/ Propose \/ Commit
 
-\* Every call and answer that could ever exist, for the fairness part.
-Starts == 0..(MaxCrashes + 1)
-AllCalls == [s : Senders, n : Parts, v : 1..MaxVer, d : Receivers,
-             k : Starts, replay : BOOLEAN]
-AllAnswers == [s : Senders, n : Parts, d : Receivers, k : Starts]
 
 \* Fairness: a step that stays possible is taken at some point. Only used
 \* for the "in the end" rules. Crashes and deleting kept parts are left out:
@@ -371,8 +364,16 @@ AllAnswers == [s : Senders, n : Parts, d : Receivers, k : Starts]
 Fairness ==
   /\ \A s \in Senders : WF_vars(Switch(s)) /\ WF_vars(Aim(s)) /\ WF_vars(Send(s))
   /\ \A s \in Senders, p \in Receivers : WF_vars(Probe(s, p))
-  /\ \A a \in AllAnswers : WF_vars(GotAnswer(a))
-  /\ \A c \in AllCalls : WF_vars(Handle(c))
+  \* A sender that sends its part again and again gets it taken, with the
+  \* answer, in the end, even if many answers get lost first. One rule per
+  \* sender, not per call: a rule per call made the formula too large for
+  \* the checker.
+  /\ \A s \in Senders :
+       SF_vars(\E c \in calls : /\ c.s = s /\ <<c.d, c.k>> = aimedAt[s]
+                                /\ c.n = cursor[s] /\ Handle(c, TRUE))
+  \* A call on the wire to a running receiver leaves the wire in the end,
+  \* so a refused one does not stop its sender from sending again.
+  /\ WF_vars(\E c \in calls : Handle(c, FALSE))
   /\ \A p \in Receivers : WF_vars(Restart(p)) /\ WF_vars(Fence(p)) /\ WF_vars(Open(p))
   /\ WF_vars(Propose) /\ WF_vars(Commit)
 

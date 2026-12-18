@@ -38,6 +38,22 @@ _Avoid_: partition, bucket, slot
 One shard's queue of one signal on a sender's disk. A part stays in it until the shard's owner took it; one blocked owner holds up only its own shards.
 _Avoid_: partition log
 
+**Part**:
+One piece of a batch in a shard queue: the batch's records of one shard and one signal.
+_Avoid_: item (the code's word for it), message, chunk
+
+**Retention**:
+How long a sender keeps a part on its disk after the owner took it: `queue.retention`, 0 by default, which keeps nothing.
+_Avoid_: TTL, history
+
+**Kept part**:
+A part the owner already took that is still on the sender's disk, for its retention.
+_Avoid_: acknowledged part, log entry
+
+**Replay**:
+A sender sending a shard's kept parts again, oldest first and each marked `x-ring-call: replay`, before any new part of that shard. It happens when the shard's owner, or that owner's start token, is not the one it last finished a replay to, so a receiver that keeps its state in memory can rebuild it.
+_Avoid_: resend (a part sent again because no 200 came), rehydrate, backfill
+
 **Refile**:
 Splitting every queued part again by a new shard count, before a ring with that count is used. It keeps each key's parts in the order they were queued; a refile that stopped is finished by its own count before the next one starts.
 _Avoid_: reshard, rebalance, migrate
