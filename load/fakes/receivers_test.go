@@ -110,11 +110,43 @@ var _ = Describe("Fake receivers behind the real ring guard", func() {
 		Expect(sut.Report().Delivered).To(BeZero())
 	})
 
+	It("count the records that came in calls marked as a replay", func() {
+		sut.OpenAll(1)
+		sut.SendLogs(0, 1, 0)
+		sut.ReplayLogs(0, 1, 0)
+		Expect(sut.Report().Replayed).To(Equal(int64(4)))
+		Expect(sut.Report().Twice).To(Equal(int64(4)))
+	})
+
+	It("forget what they got when restarted, and count what a key's owner lacks until a replay rebuilds it", func() {
+		sut.OpenAll(1)
+		sut.SendLogs(0, 1, 0)
+		Expect(sut.OwnersLack()).To(BeZero())
+		sut.Stop(0)
+		sut.Restart(0)
+		sut.Open(0, 1)
+		Expect(sut.OwnersLack()).To(Equal(int64(4)))
+		sut.ReplayLogs(0, 1, 0)
+		Expect(sut.OwnersLack()).To(BeZero())
+	})
+
+	It("count what the new owner of a key lacks, until a replay brings it the key's older records", func() {
+		sut.OpenAll(1)
+		sut.SendLogs(0, 1, 0)
+		sut.SendLogs(1, 2, 1)
+		Expect(sut.OwnersLack()).To(Equal(int64(4)))
+		sut.ReplayLogs(1, 2, 0)
+		Expect(sut.OwnersLack()).To(BeZero())
+	})
+
 	It("forget what they counted when reset, between repeats", func() {
 		sut.OpenAll(1)
 		sut.SendLogs(0, 1, 0)
+		sut.ReplayLogs(0, 1, 0)
 		sut.Reset()
 		Expect(sut.Report().Delivered).To(BeZero())
+		Expect(sut.Report().Replayed).To(BeZero())
+		Expect(sut.OwnersLack()).To(BeZero())
 		Expect(sut.Report().PerReceiver).To(Equal([]int64{0, 0}))
 	})
 })
@@ -155,6 +187,15 @@ func (s receiversSUT) Opened() int { return s.receivers.Opened() }
 func (s receiversSUT) SendLogs(i, version int, first int64) int {
 	return s.post(i, "/v1/logs", logBatch(first), map[string]string{receiver.DefaultVersionHeader: strconv.Itoa(version)}).status
 }
+
+// ReplayLogs sends what SendLogs sends, marked as a replay.
+func (s receiversSUT) ReplayLogs(i, version int, first int64) int {
+	return s.post(i, "/v1/logs", logBatch(first), map[string]string{
+		receiver.DefaultVersionHeader: strconv.Itoa(version), "x-ring-call": "replay",
+	}).status
+}
+
+func (s receiversSUT) OwnersLack() int64 { return s.receivers.OwnersLack() }
 
 func (s receiversSUT) SendCompressedLogs(i, version int) int {
 	var packed bytes.Buffer

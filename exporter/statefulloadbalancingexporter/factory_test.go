@@ -409,6 +409,21 @@ var _ = Describe("The exporter's settings", func() {
 		config.Queue.ShardSizeMiB = 0
 		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrShardSize))
 	})
+
+	It("keeps no part after delivery by default (decision 37)", func() {
+		Expect(sut.Default().Queue.Retention).To(BeZero())
+	})
+
+	It("reads how long to keep delivered parts from YAML, and refuses a time below zero", func() {
+		config := sut.FromYAML(map[string]any{
+			"routing_key": map[string]any{"default": []any{"route"}},
+			"queue":       map[string]any{"storage": "file_storage", "retention": "10m"},
+		})
+		Expect(config.Queue.Retention).To(Equal(10 * time.Minute))
+		config = sut.Valid()
+		config.Queue.Retention = -time.Second
+		Expect(config.Validate()).To(MatchError(statefulloadbalancingexporter.ErrRetention))
+	})
 })
 
 type configSUT struct {

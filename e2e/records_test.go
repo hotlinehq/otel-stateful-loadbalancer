@@ -15,6 +15,7 @@ import (
 
 func recordSteps(sc *godog.ScenarioContext, sut func() *recordsSUT) {
 	sc.Step(`^records flow through both senders$`, func() error { return sut().Flow() })
+	sc.Step(`^the records stop$`, func() { sut().Stop() })
 	sc.Step(`^sender "(\w+)" refuses records, as its queue is full$`, func(name string) error { return sut().WaitRefused(name) })
 	sc.Step(`^sender "(\w+)" accepts records again$`, func(name string) error { return sut().WaitAcceptedAgain(name) })
 	sc.Step(`^every accepted record arrives$`, func() error { return sut().EveryAcceptedArrives() })

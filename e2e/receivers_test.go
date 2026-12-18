@@ -22,6 +22,8 @@ func receiverSteps(sc *godog.ScenarioContext, sut func() *receiversSUT) {
 	sc.Step(`^every receiver is stopped$`, func() { sut().StopAll() })
 	sc.Step(`^every receiver is started again$`, func() error { return sut().StartAll() })
 	sc.Step(`^receiver (\d+) accepts records$`, func(i int) error { return sut().WaitAccepts(i) })
+	sc.Step(`^every receiver holds every record of the keys it owns$`, func() error { return sut().WaitOwnersHold() })
+	sc.Step(`^records were sent again as replays$`, func() error { return sut().Replayed() })
 }
 
 // receiversSUT is the fake receivers (load/fakes): the real receiver
@@ -113,6 +115,26 @@ func (s *receiversSUT) WaitAccepts(i int) error {
 	return waitFor(30*time.Second, fmt.Sprintf("receiver %d to accept records", i), func() bool {
 		return s.running.Report().PerReceiver[i-1] > 0
 	})
+}
+
+// WaitOwnersHold waits until each key's owner holds, since it last
+// started, every record of the key that arrived anywhere: replays have
+// rebuilt what a restart emptied or a move left behind (exporter decision
+// 36).
+func (s *receiversSUT) WaitOwnersHold() error {
+	err := waitFor(time.Minute, "every owner to hold the records of its keys", func() bool { return s.running.OwnersLack() == 0 })
+	if err != nil {
+		return fmt.Errorf("%w: %d records missing at their owner", err, s.running.OwnersLack())
+	}
+	return nil
+}
+
+// Replayed checks that some records came in calls marked as a replay.
+func (s *receiversSUT) Replayed() error {
+	if s.running.Report().Replayed == 0 {
+		return errNoReplay
+	}
+	return nil
 }
 
 // Report is what the receivers counted.

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -135,6 +136,12 @@ var _ = Describe("The shard queues on disk", func() {
 		sut.Add("a1")
 		sut.BreakReadsOf("signal/0/head")
 		Expect(sut.TryRestart()).To(MatchError(errBrokenDisk))
+		sut.RepairDisk()
+		sut.BreakReadsOf("signal/0/first")
+		Expect(sut.TryRestart()).To(MatchError(errBrokenDisk))
+		sut.RepairDisk()
+		sut.BreakReadsOf("signal/0/replayed_to")
+		Expect(sut.TryRestart()).To(MatchError(errBrokenDisk))
 	})
 
 	It("says an item on disk it did not write cannot be read", func() {
@@ -146,6 +153,201 @@ var _ = Describe("The shard queues on disk", func() {
 		Expect(sut.TryHead(0)).To(MatchError(shardqueue.ErrUnreadable))
 		sut.Remove(0)
 		Expect(sut.Queued(0)).To(BeEmpty())
+	})
+
+	// Keeping parts after the owner took them, so a sender can send them
+	// again to a new or restarted owner (exporter decision 36).
+	Context("keeping items after delivery", func() {
+		It("keeps a delivered item on disk, ahead of the ones still to send", func() {
+			sut.Add("a1", "a2")
+			sut.Keep(0)
+			Expect(sut.Kept(0)).To(Equal([]string{"a1"}))
+			Expect(sut.Queued(0)).To(Equal([]string{"a2"}))
+		})
+
+		It("gives every item by its position, kept and still to send, oldest first", func() {
+			sut.Add("a1", "a2", "a3")
+			sut.Keep(0)
+			sut.Keep(0)
+			oldestKept, head := sut.Positions(0)
+			Expect(head - oldestKept).To(Equal(int64(2)))
+			Expect(sut.RecordsAt(0, oldestKept)).To(Equal("a1"))
+			Expect(sut.RecordsAt(0, oldestKept+1)).To(Equal("a2"))
+			Expect(sut.RecordsAt(0, head)).To(Equal("a3"))
+		})
+
+		It("says a position outside the queue holds nothing", func() {
+			sut.Add("a1")
+			_, head := sut.Positions(0)
+			Expect(sut.HasAt(0, head+1)).To(BeFalse())
+			Expect(sut.HasAt(1, 0)).To(BeFalse())
+			Expect(sut.HasAt(40, 0)).To(BeFalse())
+		})
+
+		It("keeps the kept items and where they end across a restart", func() {
+			sut.Add("a1", "a2")
+			sut.Keep(0)
+			sut.Restart()
+			Expect(sut.Kept(0)).To(Equal([]string{"a1"}))
+			Expect(sut.Queued(0)).To(Equal([]string{"a2"}))
+		})
+
+		It("leaves an empty queue as it is when asked to keep", func() {
+			sut.Keep(2)
+			sut.Keep(40)
+			Expect(sut.Kept(2)).To(BeEmpty())
+		})
+
+		It("deletes the kept items delivered before a time, oldest first, and frees their room", func() {
+			sut.Add("a" + strings.Repeat("x", 45))
+			sut.KeepAt(0, time.Unix(100, 0))
+			sut.Add("a1")
+			sut.KeepAt(0, time.Unix(200, 0))
+			Expect(sut.Expire(0, time.Unix(150, 0))).To(Equal(1))
+			Expect(sut.Kept(0)).To(Equal([]string{"a1"}))
+			Expect(sut.TryAdd("a" + strings.Repeat("y", 50))).To(Succeed())
+			Expect(sut.Kept(0)).To(Equal([]string{"a1"}))
+			Expect(sut.Expire(0, time.Unix(150, 0))).To(BeZero())
+			Expect(sut.Expire(40, time.Unix(150, 0))).To(BeZero())
+		})
+
+		It("drops the oldest kept items to make room, so kept items never block new data", func() {
+			sut.Add("a" + strings.Repeat("x", 45))
+			sut.Keep(0)
+			sut.Add("a" + strings.Repeat("y", 45))
+			sut.Keep(0)
+			Expect(sut.TryAdd("a" + strings.Repeat("z", 45))).To(Succeed())
+			Expect(sut.Kept(0)).To(Equal([]string{"a" + strings.Repeat("y", 45)}))
+			sut.Restart()
+			Expect(sut.Kept(0)).To(Equal([]string{"a" + strings.Repeat("y", 45)}))
+		})
+
+		It("refuses a batch when the items still to send alone fill the queue, and drops nothing kept", func() {
+			sut.Add("a1")
+			sut.Keep(0)
+			sut.Add("a" + strings.Repeat("x", 90))
+			Expect(sut.TryAdd("a" + strings.Repeat("y", 20))).To(MatchError(shardqueue.ErrFull))
+			Expect(sut.Kept(0)).To(Equal([]string{"a1"}))
+		})
+
+		It("takes one item of any size when nothing is still to send, dropping what is kept", func() {
+			sut.Add("a1")
+			sut.Keep(0)
+			Expect(sut.TryAdd("a" + strings.Repeat("x", 500))).To(Succeed())
+			Expect(sut.Kept(0)).To(BeEmpty())
+		})
+
+		It("deletes the kept items when an item is removed, as when keeping is turned off, and frees their room", func() {
+			sut.Add("a" + strings.Repeat("x", 45))
+			sut.Keep(0)
+			sut.Add("a1", "a2")
+			sut.Remove(0)
+			Expect(sut.Kept(0)).To(BeEmpty())
+			Expect(sut.Queued(0)).To(Equal([]string{"a2"}))
+			sut.Restart()
+			Expect(sut.Kept(0)).To(BeEmpty())
+			Expect(sut.TryAdd("a" + strings.Repeat("y", 90))).To(Succeed())
+			Expect(sut.Queued(0)).To(Equal([]string{"a2", "a" + strings.Repeat("y", 90)}))
+		})
+
+		It("says when the disk refuses to delete a kept item on removal, and keeps it", func() {
+			sut.Add("a1", "a2")
+			sut.Keep(0)
+			sut.BreakReadsOf("signal/0/0")
+			Expect(sut.TryRemove(0)).To(MatchError(errBrokenDisk))
+			sut.RepairDisk()
+			Expect(sut.Kept(0)).To(Equal([]string{"a1"}))
+			Expect(sut.Queued(0)).To(Equal([]string{"a2"}))
+		})
+
+		It("remembers what each shard last finished a replay to, across a restart", func() {
+			Expect(sut.ReplayedTo(1)).To(BeEmpty())
+			sut.SetReplayedTo(1, "receiver-0 token-1")
+			sut.Restart()
+			Expect(sut.ReplayedTo(1)).To(Equal("receiver-0 token-1"))
+			Expect(sut.ReplayedTo(0)).To(BeEmpty())
+			Expect(sut.ReplayedTo(40)).To(BeEmpty())
+		})
+
+		It("opens queues written before items were kept, keeping nothing", func() {
+			sut.Add("a1", "a2")
+			sut.Remove(0)
+			sut.ForgetKey("signal/0/first")
+			sut.Restart()
+			Expect(sut.Kept(0)).To(BeEmpty())
+			Expect(sut.Queued(0)).To(Equal([]string{"a2"}))
+		})
+
+		It("says when the disk refuses to keep, expire, read or remember", func() {
+			sut.Add("a1", "a2")
+			sut.Keep(0)
+			sut.BreakWrites()
+			Expect(sut.TryKeep(0)).To(MatchError(errBrokenDisk))
+			Expect(sut.TryExpire(0)).To(MatchError(errBrokenDisk))
+			Expect(sut.TrySetReplayedTo(0)).To(MatchError(errBrokenDisk))
+			sut.RepairDisk()
+			sut.BreakReads()
+			Expect(sut.TryExpire(0)).To(MatchError(errBrokenDisk))
+			Expect(sut.TryAt(0)).To(MatchError(errBrokenDisk))
+			Expect(sut.TryAdd("a" + strings.Repeat("x", 95))).To(MatchError(errBrokenDisk))
+			sut.RepairDisk()
+			Expect(sut.Kept(0)).To(Equal([]string{"a1"}))
+			Expect(sut.Queued(0)).To(Equal([]string{"a2"}))
+		})
+
+		It("expires at once a kept item with no time on disk, as a build that kept nothing leaves it", func() {
+			sut.Add("a1", "a2")
+			sut.Keep(0)
+			sut.Keep(0)
+			sut.ForgetKey("signal/0/0/kept_at")
+			Expect(sut.Expire(0, time.Unix(500, 0))).To(Equal(1))
+			Expect(sut.Kept(0)).To(Equal([]string{"a2"}))
+		})
+
+		It("deletes many kept items in a few writes, on expiry and on removal", func() {
+			sut = forQueuesOf(1 << 20)
+			sut.KeepMany(300)
+			sut.CrashAfterWrites(2)
+			Expect(sut.Expire(0, time.Unix(5000, 0))).To(Equal(300))
+			sut.RepairDisk()
+			sut.KeepMany(300)
+			sut.Add("a-last")
+			sut.CrashAfterWrites(3)
+			sut.Remove(0)
+			sut.RepairDisk()
+			Expect(sut.Kept(0)).To(BeEmpty())
+			Expect(sut.Queued(0)).To(BeEmpty())
+		})
+
+		It("says a kept item's time on disk that it did not write cannot be read", func() {
+			sut.Add("a1")
+			sut.Keep(0)
+			sut.WriteByHand("signal/0/0/kept_at", "soon")
+			Expect(sut.TryExpire(0)).To(MatchError(shardqueue.ErrUnreadable))
+		})
+
+		It("is deleted by a refile, which counts the kept items it deletes (decision 41)", func() {
+			sut.Add("a1", "e1", "a2")
+			sut.Keep(0)
+			Expect(sut.RefileDeletingKept(8)).To(Equal(1))
+			Expect(sut.AllKept()).To(BeEmpty())
+			Expect(sut.Queued(0)).To(Equal([]string{"a2"}))
+			Expect(sut.Queued(4)).To(Equal([]string{"e1"}))
+		})
+
+		It("says when the disk refuses to delete a kept item, and keeps it", func() {
+			sut.Add("a1", "a2")
+			sut.Keep(0)
+			sut.BreakReadsOf("signal/0/0")
+			Expect(sut.TryExpire(0)).To(MatchError(errBrokenDisk))
+			Expect(sut.TryRefile(8)).To(MatchError(errBrokenDisk))
+			sut.RepairDisk()
+			sut.BreakWrites()
+			Expect(sut.TryRefile(8)).To(MatchError(errBrokenDisk))
+			sut.RepairDisk()
+			Expect(sut.Kept(0)).To(Equal([]string{"a1"}))
+			Expect(sut.Queued(0)).To(Equal([]string{"a2"}))
+		})
 	})
 
 	Context("refiled by a new shard count", func() {
@@ -307,16 +509,21 @@ var errCannotSplit = errors.New("cannot split")
 type queuesSUT struct {
 	disk   *memoryDisk
 	queues *shardqueue.Queues
+	// limit is the most bytes one shard's queue holds.
+	limit int64
 }
 
-func forQueues() *queuesSUT {
-	s := &queuesSUT{disk: &memoryDisk{values: map[string][]byte{}, writesLeft: -1}}
+// forQueues opens queues of 100 bytes a shard.
+func forQueues() *queuesSUT { return forQueuesOf(100) }
+
+func forQueuesOf(limit int64) *queuesSUT {
+	s := &queuesSUT{disk: &memoryDisk{values: map[string][]byte{}, writesLeft: -1}, limit: limit}
 	s.Restart()
 	return s
 }
 
 func (s *queuesSUT) TryRestart() error {
-	queues, err := shardqueue.Open(context.Background(), s.disk, "signal", 100)
+	queues, err := shardqueue.Open(context.Background(), s.disk, "signal", s.limit)
 	if err == nil {
 		s.queues = queues
 	}
@@ -399,18 +606,111 @@ func (s *queuesSUT) AllQueued() []string {
 }
 
 func (s *queuesSUT) TryRefile(shards int) error {
-	_, err := s.queues.Refile(context.Background(), shards, split)
+	_, _, err := s.queues.Refile(context.Background(), shards, split)
 	return err
 }
 
 // Refile refiles by shards and gives the number of items dropped.
 func (s *queuesSUT) Refile(shards int) int {
-	dropped, err := s.queues.Refile(context.Background(), shards, split)
+	dropped, _, err := s.queues.Refile(context.Background(), shards, split)
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
 	return dropped
 }
 
 func (s *queuesSUT) WriteByHand(key, value string) { s.disk.set(key, []byte(value)) }
+
+// ForgetKey deletes a key by hand, as on a disk an older build wrote.
+func (s *queuesSUT) ForgetKey(key string) { s.disk.forget(key) }
+
+// Keep marks the item at the head of a shard's queue as taken by its
+// owner, now.
+func (s *queuesSUT) Keep(shard int) { s.KeepAt(shard, time.Unix(1000, 0)) }
+
+func (s *queuesSUT) KeepAt(shard int, at time.Time) {
+	Expect(s.queues.Keep(context.Background(), shard, at)).WithOffset(1).To(Succeed())
+}
+
+// KeepMany adds count items to shard 0's queue and keeps each.
+func (s *queuesSUT) KeepMany(count int) {
+	for i := range count {
+		s.Add("a" + strconv.Itoa(i))
+		s.Keep(0)
+	}
+}
+
+func (s *queuesSUT) TryKeep(shard int) error {
+	return s.queues.Keep(context.Background(), shard, time.Unix(1000, 0))
+}
+
+// Kept lists a shard's kept records, oldest first.
+func (s *queuesSUT) Kept(shard int) []string {
+	oldestKept, head := s.queues.Positions(shard)
+	var records []string
+	for position := oldestKept; position < head; position++ {
+		records = append(records, strings.Split(s.RecordsAt(shard, position), "|")...)
+	}
+	return records
+}
+
+// AllKept lists every kept record in the first 16 shards.
+func (s *queuesSUT) AllKept() []string {
+	var records []string
+	for shard := range 16 {
+		records = append(records, s.Kept(shard)...)
+	}
+	return records
+}
+
+func (s *queuesSUT) Positions(shard int) (oldestKept, head int64) { return s.queues.Positions(shard) }
+
+func (s *queuesSUT) RecordsAt(shard int, position int64) string {
+	item, ok, err := s.queues.At(context.Background(), shard, position)
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	Expect(ok).WithOffset(1).To(BeTrue())
+	return string(item.Data)
+}
+
+func (s *queuesSUT) HasAt(shard int, position int64) bool {
+	_, ok, err := s.queues.At(context.Background(), shard, position)
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	return ok
+}
+
+func (s *queuesSUT) TryAt(shard int) error {
+	oldestKept, _ := s.queues.Positions(shard)
+	_, _, err := s.queues.At(context.Background(), shard, oldestKept)
+	return err
+}
+
+// Expire deletes a shard's items kept since before, and gives how many.
+func (s *queuesSUT) Expire(shard int, before time.Time) int {
+	expired, err := s.queues.Expire(context.Background(), shard, before)
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	return expired
+}
+
+func (s *queuesSUT) TryExpire(shard int) error {
+	_, err := s.queues.Expire(context.Background(), shard, time.Unix(5000, 0))
+	return err
+}
+
+func (s *queuesSUT) ReplayedTo(shard int) string { return s.queues.ReplayedTo(shard) }
+
+func (s *queuesSUT) SetReplayedTo(shard int, to string) {
+	Expect(s.queues.SetReplayedTo(context.Background(), shard, to)).WithOffset(1).To(Succeed())
+}
+
+func (s *queuesSUT) TrySetReplayedTo(shard int) error {
+	return s.queues.SetReplayedTo(context.Background(), shard, "receiver-0 token-1")
+}
+
+// RefileDeletingKept refiles by shards and gives how many kept items it
+// deleted.
+func (s *queuesSUT) RefileDeletingKept(shards int) int {
+	_, deletedKept, err := s.queues.Refile(context.Background(), shards, split)
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	return deletedKept
+}
 
 func (s *queuesSUT) BreakWrites()            { s.disk.setWritesLeft(0) }
 func (s *queuesSUT) CrashAfterWrites(n int)  { s.disk.setWritesLeft(n) }
@@ -481,6 +781,12 @@ func (m *memoryDisk) set(key string, value []byte) {
 	m.lock.Lock()
 	defer m.lock.Unlock()
 	m.values[key] = value
+}
+
+func (m *memoryDisk) forget(key string) {
+	m.lock.Lock()
+	defer m.lock.Unlock()
+	delete(m.values, key)
 }
 
 func (m *memoryDisk) snapshot() map[string][]byte {

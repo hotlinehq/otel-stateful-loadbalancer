@@ -84,6 +84,8 @@ var (
 	ErrShards = errors.New("shards: must be from 1 to 4096")
 	// ErrShardSize refuses a shard queue limit below 1 MiB.
 	ErrShardSize = errors.New("queue.shard_size_mib: must be at least 1")
+	// ErrRetention refuses a retention below zero.
+	ErrRetention = errors.New("queue.retention: must be 0, which keeps nothing, or more")
 )
 
 // Config is the exporter's settings (docs/decisions/exporter.md, decisions
@@ -381,6 +383,11 @@ type QueueConfig struct {
 	// ShardSizeMiB is the most each shard's queue may hold, in MiB, before
 	// a batch with a part for it is refused.
 	ShardSizeMiB int `mapstructure:"shard_size_mib"`
+	// Retention is how long a part stays on disk after its owner took it,
+	// so it can be sent again to an owner that is new to the shard or has
+	// restarted (decision 36). 0, the default, keeps nothing: no probe
+	// calls from senders, and no start token on data calls (decision 37).
+	Retention time.Duration `mapstructure:"retention"`
 }
 
 func defaultConfig() component.Config {
@@ -452,6 +459,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Queue.ShardSizeMiB < 1 {
 		errs = append(errs, ErrShardSize)
+	}
+	if c.Queue.Retention < 0 {
+		errs = append(errs, ErrRetention)
 	}
 	return errors.Join(errs...)
 }

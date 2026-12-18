@@ -3,7 +3,9 @@
 // ring, docs/receiver-contract.md) in front of a handler that only counts.
 // They count which records arrived, how often, and whether a key was
 // accepted by an older owner after a newer one, and can be told to refuse
-// or to stop for a while, as a receiver that is down.
+// or to stop for a while, as a receiver that is down. Each keeps what it
+// got since it last started, as a stateful service keeps its state in
+// memory, so a test can check that replays rebuilt it.
 package fakes
 
 import (
@@ -28,6 +30,10 @@ import (
 // balancer's parts are far smaller; a bigger one is a bug.
 const maxBody = 64 << 20
 
+// callKindHeader is the header the load balancer marks a replayed data
+// call in, with the value replay: its default (docs/receiver-contract.md).
+const callKindHeader = "x-ring-call"
+
 // Report is what the receivers counted since they started or were reset.
 type Report struct {
 	// Delivered is how many different records arrived.
@@ -40,6 +46,8 @@ type Report struct {
 	OlderOwner int64 `json:"older_owner"`
 	// PerReceiver is the records each receiver accepted, repeats counted.
 	PerReceiver []int64 `json:"per_receiver"`
+	// Replayed is how many records arrived in calls marked as a replay.
+	Replayed int64 `json:"replayed"`
 }
 
 // Receivers is a group of fake receivers, each on its own port.
@@ -58,6 +66,9 @@ type fake struct {
 	lock   sync.Mutex
 	server *http.Server
 	guard  *receiver.Guard
+	// held is, by key, the records it got since it last started: a
+	// restart forgets them.
+	held map[int64]*batch.RecordSet
 }
 
 // StartReceivers starts n receivers on free local ports, each closed until
@@ -93,7 +104,7 @@ func (r *Receivers) serve(f *fake, listener net.Listener) error {
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	f.lock.Lock()
-	f.server, f.guard = server, guard
+	f.server, f.guard, f.held = server, guard, map[int64]*batch.RecordSet{}
 	f.lock.Unlock()
 	// uncaught: a test tool; a panic here should stop the run loudly.
 	go func() { _ = server.Serve(listener) }()
@@ -184,7 +195,46 @@ func (r *Receivers) Reset() {
 	r.ledger.reset()
 	for _, f := range r.fakes {
 		f.accepted.Store(0)
+		f.lock.Lock()
+		f.held = map[int64]*batch.RecordSet{}
+		f.lock.Unlock()
 	}
+}
+
+// OwnersLack counts the records that arrived but that the owner of their
+// key, the receiver that took the key at the newest ring version, does not
+// hold since it last started. It is 0 once replays have rebuilt every
+// owner's state after a restart or a move.
+func (r *Receivers) OwnersLack() int64 {
+	var lacking int64
+	for key, owner := range r.ledger.owners() {
+		lacking += r.ledger.seenOf(key).Missing(owner.heldOf(key))
+	}
+	return lacking
+}
+
+// hold keeps records in what f got since it last started.
+func (f *fake) hold(records []record) {
+	f.lock.Lock()
+	defer f.lock.Unlock()
+	for _, r := range records {
+		heldOf(f.held, r.key).See(r.seq)
+	}
+}
+
+// heldOf gives the records of a key f got since it last started.
+func (f *fake) heldOf(key int64) *batch.RecordSet {
+	f.lock.Lock()
+	defer f.lock.Unlock()
+	return heldOf(f.held, key)
+}
+
+// heldOf gives a key's set in byKey, adding an empty one if it has none.
+func heldOf(byKey map[int64]*batch.RecordSet, key int64) *batch.RecordSet {
+	if _, ok := byKey[key]; !ok {
+		byKey[key] = batch.NewRecordSet()
+	}
+	return byKey[key]
 }
 
 // Close stops every receiver.
@@ -229,7 +279,8 @@ func (r *Receivers) counting(f *fake) http.Handler {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		r.ledger.accept(f, version, records)
+		r.ledger.accept(f, version, records, req.Header.Get(callKindHeader) == "replay")
+		f.hold(records)
 		f.accepted.Add(int64(len(records)))
 		w.Header().Set("Content-Type", "application/x-protobuf")
 		w.WriteHeader(http.StatusOK)
@@ -266,6 +317,9 @@ type ledger struct {
 	seen       *batch.RecordSet
 	twice      int64
 	olderOwner int64
+	replayed   int64
+	// seenByKey is, by key, the records that arrived.
+	seenByKey map[int64]*batch.RecordSet
 	// newest is, per key, the highest ring version a receiver accepted it
 	// at, and that receiver.
 	newest map[int64]keyOwner
@@ -276,15 +330,21 @@ type keyOwner struct {
 	owner   *fake
 }
 
-func newLedger() *ledger { return &ledger{seen: batch.NewRecordSet(), newest: map[int64]keyOwner{}} }
+func newLedger() *ledger {
+	return &ledger{seen: batch.NewRecordSet(), seenByKey: map[int64]*batch.RecordSet{}, newest: map[int64]keyOwner{}}
+}
 
-func (l *ledger) accept(f *fake, version ring.Version, records []record) {
+func (l *ledger) accept(f *fake, version ring.Version, records []record, replay bool) {
 	l.lock.Lock()
 	defer l.lock.Unlock()
+	if replay {
+		l.replayed += int64(len(records))
+	}
 	for _, r := range records {
 		if !l.seen.See(r.seq) {
 			l.twice++
 		}
+		heldOf(l.seenByKey, r.key).See(r.seq)
 		newest, known := l.newest[r.key]
 		switch {
 		case !known || version > newest.version:
@@ -297,6 +357,24 @@ func (l *ledger) accept(f *fake, version ring.Version, records []record) {
 	}
 }
 
+// owners gives each key's newest owner.
+func (l *ledger) owners() map[int64]*fake {
+	l.lock.Lock()
+	defer l.lock.Unlock()
+	owners := make(map[int64]*fake, len(l.newest))
+	for key, newest := range l.newest {
+		owners[key] = newest.owner
+	}
+	return owners
+}
+
+// seenOf gives the records of a key that arrived.
+func (l *ledger) seenOf(key int64) *batch.RecordSet {
+	l.lock.Lock()
+	defer l.lock.Unlock()
+	return l.seenByKey[key]
+}
+
 func (l *ledger) delivered() *batch.RecordSet {
 	l.lock.Lock()
 	defer l.lock.Unlock()
@@ -306,11 +384,12 @@ func (l *ledger) delivered() *batch.RecordSet {
 func (l *ledger) report() Report {
 	l.lock.Lock()
 	defer l.lock.Unlock()
-	return Report{Delivered: l.seen.Count(), Twice: l.twice, OlderOwner: l.olderOwner}
+	return Report{Delivered: l.seen.Count(), Twice: l.twice, OlderOwner: l.olderOwner, Replayed: l.replayed}
 }
 
 func (l *ledger) reset() {
 	l.lock.Lock()
 	defer l.lock.Unlock()
-	l.seen, l.twice, l.olderOwner, l.newest = batch.NewRecordSet(), 0, 0, map[int64]keyOwner{}
+	l.seen, l.twice, l.olderOwner, l.replayed = batch.NewRecordSet(), 0, 0, 0
+	l.seenByKey, l.newest = map[int64]*batch.RecordSet{}, map[int64]keyOwner{}
 }

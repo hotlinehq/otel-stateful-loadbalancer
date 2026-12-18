@@ -207,5 +207,7 @@ func (f fencing) Fence(ctx context.Context, receiver string, v ring.Version, tok
 }
 
 func (f fencing) Probe(ctx context.Context, receiver string) (string, error) {
-	return f.transport.probe(ctx, receiver)
+	// The proposer names no token, so a named token in the answer still
+	// means closed (decision 38).
+	return f.transport.probe(ctx, receiver, "")
 }

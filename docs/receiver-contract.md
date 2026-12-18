@@ -14,6 +14,8 @@ You don't have to write these rules yourself. The guard does it for you: in a Co
 - **Fence call**: an empty call from the proposer that raises a receiver's floor.
 - **Start token**: a random value the receiver makes itself each time it starts, and keeps only in memory. The proposer never makes one: it only reads the token from the receiver's answers and sends it back to open it. As the token did not exist before the start, no late call from before a restart can carry it.
 - **Closed**: a receiver that just started. It refuses every call that has a version, until a fence call with its start token opens it.
+- **Retention**: how long a load balancer pod keeps a call's data on its disk after the receiver answered 200 (`queue.retention`, 0 by default, which keeps nothing).
+- **Replay**: data calls sent again, marked as such, so a receiver that restarted or is new to a shard can rebuild its state in memory. Only with a retention.
 
 ## How calls travel
 
@@ -27,15 +29,15 @@ Plain OTLP, over HTTP or gRPC, as the exporter's `protocol` says. There is no pr
 | Header (default name) | On a call from the load balancer | On the receiver's answer |
 |---|---|---|
 | `x-ring-version` | Always. The version of the ring that picked this receiver as the owner. A whole number from 1 up, with no sign, spaces or leading zero. | The receiver's floor, on every answer: accepted, refused or bad, data call or fence call, and on calls without the header too. Left out only while the floor is 0, as a header carries no 0. The load balancer does not rely on it today; it is there so a later algorithm can. |
-| `x-ring-start` | Only on the fence call that opens a receiver: the start token the receiver named. | The receiver's start token, on every answer while it is closed, calls without `x-ring-version` included. |
-| `x-ring-call` | On the proposer's calls only: `probe` on a probe call, `fence` on a fence call and an opening call. Not on data calls. The guard does not read it today; a service or a log can use it to tell these calls apart. | Never. |
+| `x-ring-start` | On the fence call that opens a receiver: the start token the receiver named. With a retention, also on every data call and on the sender's own probe calls: the start token the sender knows for this receiver, or `0` before it knows one. | The receiver's start token, on every answer while it is closed, calls without `x-ring-version` included; and, open or closed, on every answer to a data call or a probe call that carried the header. A fence call's answer names it only while closed, as the proposer reads a named token there as "closed". |
+| `x-ring-call` | `probe` on a probe call, `fence` on a fence call and an opening call, `replay` on a data call sent again. Not on new data calls. The guard does not read it; the service may, to tell a replay from new data. | Never. |
 
 All three names can be changed (`version_header`, `start_token_header` and `call_kind_header`), and both sides must use the same names. A name starts with `x-`, has only letters, digits, `-`, `_` and `.`, doesn't end in `-bin`, and the names differ.
 
 ## The four kinds of call
 
-1. **Data call**: telemetry, with `x-ring-version`. The load balancer sends it only to the receiver that owns its key in that ring.
-2. **Probe call**: an empty body, without `x-ring-version`, sent like a fence call: over HTTP uncompressed (`Content-Encoding: identity`) to `/v1/traces`, over gRPC a traces export with nothing in it. The proposer sends one to each receiver every 2 seconds, to learn which are up and which are closed. The receiver passes it to the service, which takes an empty export as nothing, and names its floor and, while closed, its start token in the answer. It changes nothing.
+1. **Data call**: telemetry, with `x-ring-version`. The load balancer sends it only to the receiver that owns its key in that ring. A replay is a data call too, marked `x-ring-call: replay`.
+2. **Probe call**: an empty body, without `x-ring-version`, sent like a fence call: over HTTP uncompressed (`Content-Encoding: identity`) to `/v1/traces`, over gRPC a traces export with nothing in it. The proposer sends one to each receiver every 2 seconds, to learn which are up and which are closed. With a retention, every load balancer pod also sends one every 2 seconds to each receiver that owns a shard, carrying `x-ring-start`, to learn its start token. The receiver passes it to the service, which takes an empty export as nothing, and names its floor and, while closed or when the call carried `x-ring-start`, its start token in the answer. It changes nothing.
 3. **Fence call**: an empty body, with `x-ring-version`, and no start token, sent the same way. The proposer sends one, while a ring change is pending, to each receiver of the ring in use until it answers at the new version.
 4. **Opening call**: a fence call that also carries `x-ring-start` with the receiver's current start token.
 
@@ -47,8 +49,8 @@ Upgrade the receivers before the senders, or together. A guard from before probe
 
 | Answer | HTTP | gRPC | When | Headers in the answer |
 |---|---|---|---|---|
-| Accepted | 200 | OK | A data call at or above the floor, once the data is saved. A fence call, once the floor is raised. | The floor; on a fence call, the start token while closed. |
-| Refused, try again later | 503 | `Unavailable` | Closed; below the floor; an opening call with a wrong start token. | The floor; the start token while closed. |
+| Accepted | 200 | OK | A data call at or above the floor, once the data is saved. A fence call, once the floor is raised. | The floor; the start token on a data call that carried one; on a fence call, the start token while closed. |
+| Refused, try again later | 503 | `Unavailable` | Closed; below the floor; an opening call with a wrong start token; a data call that carries a start token other than the receiver's. | The floor; the start token while closed, or when the call carried one. |
 | Bad call | 400 | `InvalidArgument` | `x-ring-version` sent twice, or not a whole number from 1 up. | The floor. |
 
 The load balancer keeps every call it hasn't got a 200 for, and sends it again later, routed with the ring of that moment. A 503 loses nothing.
@@ -66,7 +68,14 @@ The load balancer keeps every call it hasn't got a 200 for, and sends it again l
 9. **One floor per receiver.** If a receiver listens on both HTTP and gRPC, one floor and one start token serve both.
 10. **Name the floor in every answer.** Put the floor in the version header of every answer, once it is above 0, so the load balancer can always see how far the receiver has gone.
 11. **Never read the ring store.** The receiver learns versions only from calls. It needs no store access and no Kubernetes rights.
-12. **Stay reachable while closed.** The proposer must reach a closed receiver to open it. Don't take it out of service discovery while it is closed (for example, don't mark the pod not ready).
+12. **Refuse a data call that names another start token.** It was meant for an earlier start of this receiver: a 503 naming the receiver's own token tells the sender, which then replays before it sends anything new. A data call without the header passes as before.
+13. **Stay reachable while closed.** The proposer must reach a closed receiver to open it. Don't take it out of service discovery while it is closed (for example, don't mark the pod not ready).
+
+## Replays, with a retention
+
+With `queue.retention` above 0, each load balancer pod keeps every data call's data on its disk for that long after the 200. Per shard (a fixed group of keys) it saves the receiver and start token it last finished a replay to. When the shard's owner, or that owner's start token, is not the saved one, it sends the shard's kept data again, oldest first, each call marked `x-ring-call: replay`, and sends nothing new of that shard before the replay ends. A receiver that restarted or got a new shard so gets back the last minutes of its keys, from every load balancer pod.
+
+What the service does with a replay is its own choice. The guard passes the mark on untouched. A service that keeps counts in memory can rebuild them from replays. It must drop repeats, as rule 8 says, and should not count a replay into totals it already exported. To read the mark in a Collector, set `include_metadata: true` on its OTLP receiver. Gaps the load balancer accepts: a load balancer pod that is removed takes its kept data with it; a receiver down longer than the retention gets back only the retention; a change of the shard count deletes the kept data (exporter decision 41).
 
 ## What the load balancer promises in return
 
@@ -85,6 +94,26 @@ POST /v1/traces            x-ring-version: 8                    (empty body)
 
 POST /v1/traces            x-ring-version: 8, x-ring-start: Q2VK...
 200                        x-ring-version: 8                    (open, floor 8)
+```
+
+With a retention, a load balancer pod learns the token with its own probe call, then sends data with it:
+
+```
+POST /v1/traces            x-ring-call: probe, x-ring-start: 0  (empty body, no version)
+200                        x-ring-version: 8, x-ring-start: Q2VK...
+
+POST /v1/logs              x-ring-version: 8, x-ring-start: Q2VK...   (data)
+200                        x-ring-version: 8, x-ring-start: Q2VK...
+```
+
+The receiver restarts with token `M9TB...`; the pod's next data call still names the old one and is refused, its next probe learns the new token, and it replays:
+
+```
+POST /v1/logs              x-ring-version: 8, x-ring-start: Q2VK...
+503                        x-ring-version: 8, x-ring-start: M9TB...   (another start)
+
+POST /v1/logs              x-ring-version: 8, x-ring-start: M9TB..., x-ring-call: replay
+200                        x-ring-version: 8, x-ring-start: M9TB...
 ```
 
 A load balancer pod still on ring 7 sends data to it:

@@ -214,6 +214,157 @@ var _ = Describe("The exporter", func() {
 		})
 	})
 
+	Context("with no retention (decision 37)", func() {
+		BeforeEach(func() { sut = forExporter("traces", "route") })
+
+		It("keeps no part after delivery, and sends no start token on data calls", func() {
+			sut.Send("a", "b")
+			Eventually(sut.Delivered).Should(ConsistOf("a", "b"))
+			Expect(sut.KeptParts()).To(BeZero())
+			Expect(sut.TokensSentTo(sut.OwnerOf("a"))).To(HaveEach(""))
+		})
+	})
+
+	Context("keeping delivered parts for a retention (decision 36)", func() {
+		BeforeEach(func() { sut = forTunedExporter("traces", keepFor(10*time.Minute), "route") })
+
+		It("keeps each part after delivery, and sends each data call with its owner's start token (decision 38)", func() {
+			sut.Send("a", "b")
+			Eventually(sut.Delivered).Should(ConsistOf("a", "b"))
+			Eventually(sut.KeptParts).Should(Equal(2))
+			owner := sut.OwnerOf("a")
+			Expect(sut.TokensSentTo(owner)).To(HaveEach(sut.TokenOf(owner)))
+		})
+
+		It("sends an owner that restarted its kept parts again, marked as replays, oldest first, before anything new (decision 39)", func() {
+			owner := sut.OwnerOf("a")
+			sut.SendOneByOne("a", "a-1", "a-2")
+			Eventually(sut.NewTo).WithArguments(owner).Should(Equal([]string{"a-1", "a-2"}))
+			sut.RestartReceiver(owner)
+			sut.SendOneByOne("a", "a-3")
+			Eventually(sut.DeliveredTo).WithArguments(owner).WithTimeout(ringChange).Should(Equal([]string{"a-1", "a-2", "a-1", "a-2", "a-3"}))
+			Expect(sut.ReplaysTo(owner)).To(Equal([]string{"a-1", "a-2"}))
+			Expect(sut.TokensSentTo(owner)[2:]).To(HaveEach(sut.TokenOf(owner)))
+		})
+
+		It("replays to an owner that restarted when nothing new comes, as it probes each owner", func() {
+			owner := sut.OwnerOf("a")
+			sut.SendOneByOne("a", "a-1")
+			Eventually(sut.NewTo).WithArguments(owner).Should(Equal([]string{"a-1"}))
+			sut.RestartReceiver(owner)
+			Eventually(sut.ReplaysTo).WithArguments(owner).WithTimeout(ringChange).Should(Equal([]string{"a-1"}))
+		})
+
+		It("tries a refused replay again until the owner takes it", func() {
+			owner := sut.OwnerOf("a")
+			sut.SendOneByOne("a", "a-1")
+			Eventually(sut.NewTo).WithArguments(owner).Should(Equal([]string{"a-1"}))
+			sut.Refuse(owner)
+			sut.RestartReceiver(owner)
+			Eventually(sut.Refusals).WithTimeout(ringChange).Should(BeNumerically(">", 0))
+			sut.Accept(owner)
+			Eventually(sut.ReplaysTo).WithArguments(owner).WithTimeout(ringChange).Should(Equal([]string{"a-1"}))
+		})
+
+		It("replays a shard that moved to its new owner, and nothing to owners that kept their shards, after its own restart", func() {
+			sut.Send(letters()...)
+			Eventually(sut.Delivered).Should(ConsistOf(letters()))
+			Eventually(sut.KeptParts).Should(Equal(len(letters())))
+			sut.RestartWith(0, 1, 2)
+			moved := sut.OwnedBy(2, letters()...)
+			Expect(moved).NotTo(BeEmpty())
+			Eventually(sut.ReplaysTo).WithArguments(2).WithTimeout(ringChange).Should(ConsistOf(moved))
+			Expect(sut.NewTo(2)).To(BeEmpty())
+			Expect(sut.ReplaysTo(0)).To(BeEmpty())
+			Expect(sut.ReplaysTo(1)).To(BeEmpty())
+		})
+
+		It("deletes the kept parts when the shard count changes, and says how many (decision 41)", func() {
+			sut.Send("a")
+			Eventually(sut.KeptParts).Should(Equal(1))
+			sut.RestartWithShards(8)
+			Eventually(sut.Logged).Should(ContainElement("deleted the kept parts, as a new shard count keeps none; the next replays hold only parts not yet delivered"))
+			Expect(sut.KeptParts()).To(BeZero())
+		})
+
+		It("starts a replay again from the oldest kept part when the owner restarts during it", func() {
+			owner := sut.OwnerOf("a")
+			sut.SendOneByOne("a", "a-1", "a-2", "a-3")
+			Eventually(sut.NewTo).WithArguments(owner).Should(Equal([]string{"a-1", "a-2", "a-3"}))
+			sut.RefuseRecord("a-2")
+			sut.RestartReceiver(owner)
+			Eventually(sut.ReplaysTo).WithArguments(owner).WithTimeout(ringChange).Should(Equal([]string{"a-1"}))
+			Eventually(sut.Refusals).Should(BeNumerically(">", 0))
+			sut.RestartReceiver(owner)
+			sut.AcceptEveryRecord()
+			Eventually(sut.ReplaysTo).WithArguments(owner).WithTimeout(ringChange).Should(Equal([]string{"a-1", "a-1", "a-2", "a-3"}))
+		})
+
+		It("keeps the start token it knows when a probe's answer names none, as a ring guard always names its own", func() {
+			owner := sut.OwnerOf("a")
+			sut.SendOneByOne("a", "a-1")
+			Eventually(sut.NewTo).WithArguments(owner).Should(Equal([]string{"a-1"}))
+			sut.AnswerWithoutGuard(owner)
+			Eventually(sut.UnguardedProbes).WithTimeout(ringChange).Should(BeNumerically(">", 0))
+			sut.AnswerThroughGuard(owner)
+			sut.SendOneByOne("a", "a-2")
+			Eventually(sut.NewTo).WithArguments(owner).Should(Equal([]string{"a-1", "a-2"}))
+			Expect(sut.ReplaysTo(owner)).To(BeEmpty())
+		})
+
+		It("holds up only the shards of an owner it cannot probe", func() {
+			sut.Stop(0)
+			sut.RestartWith(0, 1)
+			sut.Send(letters()...)
+			Eventually(sut.DeliveredTo).WithArguments(1).Should(ConsistOf(sut.OwnedBy(1, letters()...)))
+			Expect(sut.DeliveredTo(0)).To(BeEmpty())
+		})
+
+		It("skips a kept part it cannot read when it replays, and replays the rest", func() {
+			sut = forExporterWithQueued(queuedOnDisk{filedBy: 64, items: [][]byte{[]byte("not otlp"), tracesLabelled("q")}, kept: 2, retention: 10 * time.Minute})
+			Eventually(sut.Replayed).WithTimeout(ringChange).Should(Equal([]string{"q"}))
+			Expect(sut.Logged()).To(ContainElement("skipped a kept part that cannot be read"))
+		})
+
+		It("replays over grpc too, with the owner's start token", func() {
+			sut = forTunedExporterOver("grpc", "traces", keepFor(10*time.Minute), "route")
+			owner := sut.OwnerOf("a")
+			sut.SendOneByOne("a", "a-1")
+			Eventually(sut.NewTo).WithArguments(owner).Should(Equal([]string{"a-1"}))
+			sut.RestartReceiver(owner)
+			Eventually(sut.ReplaysTo).WithArguments(owner).WithTimeout(ringChange).Should(Equal([]string{"a-1"}))
+			tokens := sut.TokensSentTo(owner)
+			Expect(tokens).To(HaveLen(2))
+			Expect(tokens[1]).To(Equal(sut.TokenOf(owner)))
+			Expect(tokens[0]).NotTo(Equal(tokens[1]))
+		})
+	})
+
+	Context("keeping delivered parts for a short retention", func() {
+		BeforeEach(func() { sut = forTunedExporter("traces", keepFor(time.Millisecond), "route") })
+
+		It("deletes each kept part once the retention has passed, so a restarted owner gets nothing again", func() {
+			owner := sut.OwnerOf("a")
+			sut.SendOneByOne("a", "a-1")
+			Eventually(sut.NewTo).WithArguments(owner).Should(Equal([]string{"a-1"}))
+			Eventually(sut.KeptParts).WithTimeout(ringChange).Should(BeZero())
+			sut.RestartReceiver(owner)
+			sut.SendOneByOne("a", "a-2")
+			Eventually(sut.NewTo).WithArguments(owner).WithTimeout(ringChange).Should(Equal([]string{"a-1", "a-2"}))
+			Expect(sut.ReplaysTo(owner)).To(BeEmpty())
+		})
+
+		It("says when the disk refuses to delete kept parts, and deletes them once it takes writes again", func() {
+			sut.BreakQueueDeletes()
+			sut.Send("a")
+			Eventually(sut.Delivered).Should(ConsistOf("a"))
+			Eventually(sut.Logged).WithTimeout(ringChange).Should(ContainElement("cannot delete kept parts; they stay until the next try"))
+			Expect(sut.KeptParts()).To(Equal(1))
+			sut.RepairDisk()
+			Eventually(sut.KeptParts).WithTimeout(ringChange).Should(BeZero())
+		})
+	})
+
 	Context("over grpc", func() {
 		It("refuses to start when a receiver address is not host and port", func() {
 			Expect(startWith(overGRPC("http://receiver-0:4317"))).To(MatchError(statefulloadbalancingexporter.ErrReceiverAddress))
@@ -660,7 +811,13 @@ type exporterSUT struct {
 	// metricCopies counts the metrics the receivers got.
 	metricCopies int
 	refusals     int
-	encodings    map[string]bool
+	// refusedRecord, when set, is the label of a record every receiver
+	// refuses a call with.
+	refusedRecord string
+	// unguardedProbes counts the sender probes answered with no guard in
+	// front, as AnswerWithoutGuard sets.
+	unguardedProbes int
+	encodings       map[string]bool
 	// callKinds are the kinds of call the receivers were sent, as the call
 	// kind header names them.
 	callKinds map[string]bool
@@ -698,6 +855,10 @@ type delivery struct {
 	label    string
 	receiver string
 	version  ring.Version
+	// token is the start token the data call carried, and replay says it
+	// was marked as a replay.
+	token  string
+	replay bool
 }
 
 type fakeReceiver struct {
@@ -705,11 +866,15 @@ type fakeReceiver struct {
 	// its gRPC server's host and port.
 	address string
 	// guard is the real receiver guard in front of it: it answers fence
-	// calls, and refuses data while closed or below its floor.
+	// calls, and refuses data while closed or below its floor. A restart
+	// replaces it, under the SUT's lock.
 	guard *receiver.Guard
 	// stop shuts its servers down.
 	stop    func()
 	refuses bool
+	// unguarded answers every call 503 with no guard's headers, as a proxy
+	// in front of a receiver might.
+	unguarded bool
 	// redirectTo, when set, answers 302 to that address: Go's client
 	// would follow it, as a GET without the body.
 	redirectTo string
@@ -774,6 +939,10 @@ type queuedOnDisk struct {
 	firstInUnknownFormat bool
 	// refuseWrites makes the queues' disk refuse writes until RepairDisk.
 	refuseWrites bool
+	// kept is how many of the items, oldest first, were delivered and
+	// kept, and retention the exporter's retention.
+	kept      int
+	retention time.Duration
 }
 
 // forExporterWithQueued runs a traces exporter over http with receivers
@@ -788,12 +957,15 @@ func forExporterWithQueued(queued queuedOnDisk) *exporterSUT {
 	for _, data := range queued.items {
 		Expect(queues.Add(ctx, queued.filedBy, map[int]shardqueue.Item{0: {Data: data}})).WithOffset(1).To(Succeed())
 	}
+	for range queued.kept {
+		Expect(queues.Keep(ctx, 0, time.Now())).WithOffset(1).To(Succeed())
+	}
 	client := disk.(*memoryClient)
 	if queued.firstInUnknownFormat {
 		Expect(client.Set(ctx, "traces/0/0", []byte{0xff})).WithOffset(1).To(Succeed())
 	}
 	client.failBatches = queued.refuseWrites
-	s := forExportersOn(storage, 0, "http", []string{"traces"}, nil, []string{"route"})
+	s := forExportersOn(storage, 0, "http", []string{"traces"}, keepFor(queued.retention), []string{"route"})
 	s.expect("q", "route=q|")
 	return s
 }
@@ -1090,6 +1262,11 @@ func overGRPC(addresses ...string) func(*statefulloadbalancingexporter.Config) {
 
 // overProtocol gives the config the client block of protocol, http or
 // grpc, with the Collector's defaults, and takes the other out.
+// keepFor keeps each delivered part for a retention.
+func keepFor(retention time.Duration) func(*statefulloadbalancingexporter.Config) {
+	return func(c *statefulloadbalancingexporter.Config) { c.Queue.Retention = retention }
+}
+
 func overProtocol(c *statefulloadbalancingexporter.Config, protocol string) {
 	defaults := statefulloadbalancingexporter.NewFactory().CreateDefaultConfig().(*statefulloadbalancingexporter.Config)
 	c.HTTP, c.GRPC = defaults.HTTP, defaults.GRPC
@@ -1504,7 +1681,7 @@ func (s *exporterSUT) RingInUse() ring.Version {
 
 // Admits says whether receiver i lets data at version v through.
 func (s *exporterSUT) Admits(i int, v ring.Version) bool {
-	done, ok := s.receivers[i].guard.Admit(v)
+	done, ok := s.guardOf(s.receivers[i])().Admit(v)
 	if ok {
 		done()
 	}
@@ -1701,6 +1878,17 @@ func (s *exporterSUT) Stop(i int) { s.receivers[i].stop() }
 func (s *exporterSUT) Refuse(i int) { s.setRefuses(i, true) }
 func (s *exporterSUT) Accept(i int) { s.setRefuses(i, false) }
 
+// RefuseRecord has every receiver refuse a call holding the record
+// labelled label, until AcceptEveryRecord.
+func (s *exporterSUT) RefuseRecord(label string) { s.setRefusedRecord(label) }
+func (s *exporterSUT) AcceptEveryRecord()        { s.setRefusedRecord("") }
+
+func (s *exporterSUT) setRefusedRecord(label string) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	s.refusedRecord = label
+}
+
 func (s *exporterSUT) setRefuses(i int, refuses bool) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
@@ -1896,16 +2084,20 @@ func (s *exporterSUT) startReceiver() *fakeReceiver {
 	Expect(err).WithOffset(2).NotTo(HaveOccurred())
 	receiver := &fakeReceiver{guard: guard}
 	if s.protocol == "http" {
-		guarded := guard.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		service := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			s.receiveHTTP(receiver, w, r)
-		}))
+		})
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if !s.noteAsked(r.Header.Get(s.callKindHeader), r.Header.Values(s.asked.name)) {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
 			s.noteCallKind(r.Header.Get(s.callKindHeader))
-			guarded.ServeHTTP(w, r)
+			if s.answeredWithoutGuard(receiver, r) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			s.guardOf(receiver)().Wrap(service).ServeHTTP(w, r)
 		}))
 		receiver.address, receiver.stop = server.URL, server.Close
 		DeferCleanup(server.Close)
@@ -1940,9 +2132,8 @@ func (s *exporterSUT) startReceiverOnSocket() *fakeReceiver {
 
 // serveGRPC answers receiver's calls on listener until the test ends.
 func (s *exporterSUT) serveGRPC(receiver *fakeReceiver, listener net.Listener) {
-	guard := receiver.guard
 	server := grpc.NewServer(grpc.StatsHandler(encodingRecorder{s}),
-		grpc.ChainUnaryInterceptor(s.askInterceptor(), guardInterceptor(guard, s.versionHeader, s.tokenHeader)))
+		grpc.ChainUnaryInterceptor(s.askInterceptor(), guardInterceptor(s.guardOf(receiver), s.versionHeader, s.tokenHeader)))
 	fake := &grpcReceiver{s: s, receiver: receiver}
 	ptraceotlp.RegisterGRPCServer(server, fake)
 	pmetricotlp.RegisterGRPCServer(server, &grpcMetrics{grpcReceiver: fake})
@@ -1951,6 +2142,113 @@ func (s *exporterSUT) serveGRPC(receiver *fakeReceiver, listener net.Listener) {
 	go func() { _ = server.Serve(listener) }()
 	receiver.stop = server.Stop
 	DeferCleanup(server.Stop)
+}
+
+// AnswerWithoutGuard has receiver i answer every call 503 with no guard's
+// headers, until AnswerThroughGuard.
+func (s *exporterSUT) AnswerWithoutGuard(i int) { s.setUnguarded(i, true) }
+func (s *exporterSUT) AnswerThroughGuard(i int) { s.setUnguarded(i, false) }
+
+func (s *exporterSUT) setUnguarded(i int, unguarded bool) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	s.receivers[i].unguarded = unguarded
+}
+
+// UnguardedProbes counts the sender probes, the probe calls that name a
+// start token, answered with no guard in front.
+func (s *exporterSUT) UnguardedProbes() int {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	return s.unguardedProbes
+}
+
+// answeredWithoutGuard says whether r goes unguarded, counting it when it
+// is a sender probe.
+func (s *exporterSUT) answeredWithoutGuard(r *fakeReceiver, call *http.Request) bool {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	if r.unguarded && call.Header.Get(s.callKindHeader) == "probe" && call.Header.Get(s.tokenHeader) != "" {
+		s.unguardedProbes++
+	}
+	return r.unguarded
+}
+
+// guardOf gives the guard in front of a receiver now.
+func (s *exporterSUT) guardOf(r *fakeReceiver) func() *receiver.Guard {
+	return func() *receiver.Guard {
+		s.lock.Lock()
+		defer s.lock.Unlock()
+		return r.guard
+	}
+}
+
+// RestartReceiver restarts receiver i at its address, with an empty
+// memory: a new guard, closed, with a new start token, which the proposer
+// opens again.
+func (s *exporterSUT) RestartReceiver(i int) {
+	guard, err := receiver.NewGuard(s.versionHeader, s.tokenHeader)
+	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	s.receivers[i].guard = guard
+}
+
+// TokenOf is receiver i's start token now.
+func (s *exporterSUT) TokenOf(i int) string { return s.guardOf(s.receivers[i])().AnswerToken(true) }
+
+// NewTo lists the labels receiver i got in data calls not marked as a
+// replay, and ReplaysTo those it got in replays, each in the order it got
+// them.
+func (s *exporterSUT) NewTo(i int) []string     { return s.labelsTo(i, false) }
+func (s *exporterSUT) ReplaysTo(i int) []string { return s.labelsTo(i, true) }
+
+func (s *exporterSUT) labelsTo(i int, replay bool) []string {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	var labels []string
+	for _, d := range s.delivered {
+		if d.receiver == s.receivers[i].address && d.replay == replay {
+			labels = append(labels, d.label)
+		}
+	}
+	return labels
+}
+
+// TokensSentTo lists the start token each record receiver i got came
+// with, "" for none.
+func (s *exporterSUT) TokensSentTo(i int) []string {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	var tokens []string
+	for _, d := range s.delivered {
+		if d.receiver == s.receivers[i].address {
+			tokens = append(tokens, d.token)
+		}
+	}
+	return tokens
+}
+
+// KeptParts counts the parts the shard queues keep after delivery.
+func (s *exporterSUT) KeptParts() int { return s.storage.keptParts() }
+
+// BreakQueueDeletes makes the shard queues' disk refuse every batch that
+// deletes, until RepairDisk.
+func (s *exporterSUT) BreakQueueDeletes() { s.storage.failQueueDeletes() }
+
+// Replayed lists the labels every receiver got in replays.
+func (s *exporterSUT) Replayed() []string {
+	var labels []string
+	for i := range s.receivers {
+		labels = append(labels, s.ReplaysTo(i)...)
+	}
+	return labels
+}
+
+// receivedCall is what a fake receiver reads of a data call's headers.
+type receivedCall struct {
+	version, token string
+	replay         bool
 }
 
 // outcome is how a fake receiver answers.
@@ -1966,7 +2264,7 @@ const (
 // it waits while held, redirects or refuses when told to, and otherwise
 // records each record it got.
 // A redirect gives the address to redirect to.
-func (s *exporterSUT) receive(receiver *fakeReceiver, versionText, path string, readBody func() []byte) (outcome, string) {
+func (s *exporterSUT) receive(receiver *fakeReceiver, call receivedCall, path string, readBody func() []byte) (outcome, string) {
 	s.lock.Lock()
 	held := s.held
 	s.waiting++
@@ -1979,18 +2277,19 @@ func (s *exporterSUT) receive(receiver *fakeReceiver, versionText, path string, 
 	defer s.lock.Unlock()
 	s.waiting--
 	s.requests++
-	version, err := ring.ParseVersion(versionText)
+	version, err := ring.ParseVersion(call.version)
 	Expect(err).NotTo(HaveOccurred())
 	if receiver.redirectTo != "" {
 		s.redirects++
 		return redirected, receiver.redirectTo
 	}
-	if receiver.refuses {
+	labels := s.labels(path, body)
+	if receiver.refuses || (s.refusedRecord != "" && slices.Contains(labels, s.refusedRecord)) {
 		s.refusals++
 		return refused, ""
 	}
-	for _, label := range s.labels(path, body) {
-		s.delivered = append(s.delivered, delivery{label: label, receiver: receiver.address, version: version})
+	for _, label := range labels {
+		s.delivered = append(s.delivered, delivery{label: label, receiver: receiver.address, version: version, token: call.token, replay: call.replay})
 	}
 	return accepted, ""
 }
@@ -2004,7 +2303,11 @@ func (s *exporterSUT) receiveHTTP(receiver *fakeReceiver, w http.ResponseWriter,
 		w.WriteHeader(http.StatusOK)
 		return
 	}
-	answer, redirectTo := s.receive(receiver, r.Header.Get(s.versionHeader), r.URL.Path, func() []byte { return s.readBody(r) })
+	call := receivedCall{
+		version: r.Header.Get(s.versionHeader), token: r.Header.Get(s.tokenHeader),
+		replay: r.Header.Get(s.callKindHeader) == "replay",
+	}
+	answer, redirectTo := s.receive(receiver, call, r.URL.Path, func() []byte { return s.readBody(r) })
 	switch answer {
 	case redirected:
 		w.Header().Set("Location", redirectTo)
@@ -2039,7 +2342,11 @@ func (g *grpcReceiver) answer(ctx context.Context, path string, body []byte) err
 	}
 	versions := incoming.Get(strings.ToLower(g.s.versionHeader))
 	Expect(versions).To(HaveLen(1))
-	if answer, _ := g.s.receive(g.receiver, versions[0], path, func() []byte { return body }); answer == refused {
+	call := receivedCall{
+		version: versions[0], token: strings.Join(incoming.Get(strings.ToLower(g.s.tokenHeader)), ","),
+		replay: slices.Contains(incoming.Get(strings.ToLower(g.s.callKindHeader)), "replay"),
+	}
+	if answer, _ := g.s.receive(g.receiver, call, path, func() []byte { return body }); answer == refused {
 		return status.Error(codes.Unavailable, "refused")
 	}
 	return nil
@@ -2123,18 +2430,22 @@ func (s *exporterSUT) askInterceptor() grpc.UnaryServerInterceptor {
 	}
 }
 
-// guardInterceptor puts the real guard in front of a fake gRPC receiver,
-// as the ring_guard extension does: an export without the version passes,
-// naming the floor and a closed guard's start token, an empty export is a
-// fence call, any other passes only at or above the floor, and a closed
-// guard names its start token.
-func guardInterceptor(guard *receiver.Guard, versionHeader, tokenHeader string) grpc.UnaryServerInterceptor {
+// guardInterceptor puts the real guard guardOf gives in front of a fake
+// gRPC receiver, as the ring_guard extension does: an export without the
+// version passes, naming the floor and a closed guard's start token, an
+// empty export is a fence call, any other passes only at or above the floor
+// and with the guard's own start token if it names one, and a closed guard
+// names its start token. A call that names a start token gets the guard's
+// in the answer, open or closed, unless it is a fence call.
+func guardInterceptor(guardOf func() *receiver.Guard, versionHeader, tokenHeader string) grpc.UnaryServerInterceptor {
 	versionHeader, tokenHeader = strings.ToLower(versionHeader), strings.ToLower(tokenHeader)
 	return func(ctx context.Context, request any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		guard := guardOf()
 		incoming, _ := metadata.FromIncomingContext(ctx)
+		named := strings.Join(incoming.Get(tokenHeader), ",")
 		if len(incoming.Get(versionHeader)) == 0 {
 			reply := metadata.Pairs(versionHeader, strconv.FormatUint(uint64(guard.Floor()), 10))
-			if token := guard.ClosedToken(); token != "" {
+			if token := guard.AnswerToken(named != ""); token != "" {
 				reply.Set(tokenHeader, token)
 			}
 			Expect(grpc.SetHeader(ctx, reply)).To(Succeed())
@@ -2144,8 +2455,8 @@ func guardInterceptor(guard *receiver.Guard, versionHeader, tokenHeader string) 
 		if err != nil {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
 		}
-		answer := func(ok bool) error {
-			if token := guard.ClosedToken(); token != "" {
+		answer := func(ok bool, named string) error {
+			if token := guard.AnswerToken(named != ""); token != "" {
 				Expect(grpc.SetHeader(ctx, metadata.Pairs(tokenHeader, token))).To(Succeed())
 			}
 			if !ok {
@@ -2154,16 +2465,16 @@ func guardInterceptor(guard *receiver.Guard, versionHeader, tokenHeader string) 
 			return nil
 		}
 		if request.(interface{ SizeProto() int }).SizeProto() == 0 {
-			if err := answer(guard.Fence(v, strings.Join(incoming.Get(tokenHeader), ","))); err != nil {
+			if err := answer(guard.Fence(v, named), ""); err != nil {
 				return nil, err
 			}
 			// The service writes the empty reply in its own encoding; it
 			// sees the call is a fence call and records nothing.
 			return handler(context.WithValue(ctx, fenceCall{}, true), request)
 		}
-		done, ok := guard.Admit(v)
+		done, ok := guard.AdmitNamingToken(v, named)
 		if !ok {
-			return nil, answer(false)
+			return nil, answer(false, named)
 		}
 		defer done()
 		return handler(ctx, request)
@@ -2413,7 +2724,7 @@ func (m *memoryStorage) repair() {
 	for _, client := range m.clients {
 		client.lock.Lock()
 		client.failWrites = false
-		client.failBatches = false
+		client.failBatches, client.failDeletes = false, false
 		client.lock.Unlock()
 	}
 }
@@ -2430,6 +2741,40 @@ func (m *memoryStorage) rewriteRing(change func(state map[string]any)) {
 			value, err := json.Marshal(state)
 			Expect(err).WithOffset(2).NotTo(HaveOccurred())
 			client.values["state"] = value
+		}
+	}
+}
+
+// keptParts counts the kept parts in the shard queues' client, by their
+// time of delivery.
+func (m *memoryStorage) keptParts() int {
+	m.lock.Lock()
+	defer m.lock.Unlock()
+	kept := 0
+	for name, client := range m.clients {
+		if strings.HasSuffix(name, "/queue") {
+			client.lock.Lock()
+			for key := range client.values {
+				if strings.HasSuffix(key, "/kept_at") {
+					kept++
+				}
+			}
+			client.lock.Unlock()
+		}
+	}
+	return kept
+}
+
+// failQueueDeletes makes the shard queues' client refuse every batch that
+// deletes.
+func (m *memoryStorage) failQueueDeletes() {
+	m.lock.Lock()
+	defer m.lock.Unlock()
+	for name, client := range m.clients {
+		if strings.HasSuffix(name, "/queue") {
+			client.lock.Lock()
+			client.failDeletes = true
+			client.lock.Unlock()
 		}
 	}
 }
@@ -2468,8 +2813,8 @@ type memoryClient struct {
 	closes     int
 	failWrites bool
 	// failBatches makes every batch fail, as the shard queues write in
-	// batches.
-	failBatches bool
+	// batches; failDeletes every batch that deletes.
+	failBatches, failDeletes bool
 }
 
 func (m *memoryStorage) closedMoreThanOnce() []string {
@@ -2512,7 +2857,7 @@ func (m *memoryClient) Delete(_ context.Context, key string) error {
 func (m *memoryClient) Batch(_ context.Context, operations ...*storage.Operation) error {
 	m.lock.Lock()
 	defer m.lock.Unlock()
-	if m.failBatches {
+	if m.failBatches || m.failDeletes && slices.ContainsFunc(operations, func(o *storage.Operation) bool { return o.Type == storage.Delete }) {
 		return errBrokenStorage
 	}
 	for _, operation := range operations {

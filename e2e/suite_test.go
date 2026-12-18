@@ -110,6 +110,7 @@ var (
 	errStoreKind    = errors.New("E2E_STORE must be folder, kubernetes or s3")
 	errNoSender     = errors.New("no such sender")
 	errStillRunning = errors.New("a sender did not end within 10 seconds of SIGKILL")
+	errNoReplay     = errors.New("no record came in a call marked as a replay")
 )
 
 // waitFor checks done every 100 milliseconds until it holds, or fails
