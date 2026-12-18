@@ -77,7 +77,7 @@ func (g grpcGuard) floorAndTokenMetadata(named string) metadata.MD {
 	if floor := g.guard.Floor(); floor > 0 {
 		reply.Set(g.versionHeader, strconv.FormatUint(uint64(floor), 10))
 	}
-	if token := g.guard.TokenToName(named); token != "" {
+	if token := g.guard.AnswerToken(named != ""); token != "" {
 		reply.Set(g.tokenHeader, token)
 	}
 	return reply

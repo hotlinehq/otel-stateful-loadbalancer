@@ -135,11 +135,11 @@ func (g *Guard) AdmitNamingToken(v ring.Version, token string) (done func(), ok 
 	return g.passing.RUnlock, true
 }
 
-// TokenToName gives the start token an answer names: the guard's own when
-// the call named one, as a sender that keeps parts does, else as
-// ClosedToken.
-func (g *Guard) TokenToName(named string) string {
-	if named != "" {
+// AnswerToken gives the start token an answer names: the guard's own when
+// the call named one, as a sender that keeps parts does, open or closed;
+// else as ClosedToken, the token only while closed.
+func (g *Guard) AnswerToken(callNamedOne bool) string {
+	if callNamedOne {
 		return g.token
 	}
 	return g.ClosedToken()
@@ -212,7 +212,7 @@ func (g *Guard) nameFloorAndToken(header http.Header, named string) {
 	if floor := g.Floor(); floor > 0 {
 		header.Set(g.versionHeader, strconv.FormatUint(uint64(floor), 10))
 	}
-	if token := g.TokenToName(named); token != "" {
+	if token := g.AnswerToken(named != ""); token != "" {
 		header.Set(g.tokenHeader, token)
 	}
 }

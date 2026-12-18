@@ -168,17 +168,17 @@ var _ = Describe("The shard queues on disk", func() {
 			sut.Add("a1", "a2", "a3")
 			sut.Keep(0)
 			sut.Keep(0)
-			oldestKept, next := sut.Positions(0)
-			Expect(next - oldestKept).To(Equal(int64(2)))
+			oldestKept, head := sut.Positions(0)
+			Expect(head - oldestKept).To(Equal(int64(2)))
 			Expect(sut.RecordsAt(0, oldestKept)).To(Equal("a1"))
 			Expect(sut.RecordsAt(0, oldestKept+1)).To(Equal("a2"))
-			Expect(sut.RecordsAt(0, next)).To(Equal("a3"))
+			Expect(sut.RecordsAt(0, head)).To(Equal("a3"))
 		})
 
 		It("says a position outside the queue holds nothing", func() {
 			sut.Add("a1")
-			_, next := sut.Positions(0)
-			Expect(sut.HasAt(0, next+1)).To(BeFalse())
+			_, head := sut.Positions(0)
+			Expect(sut.HasAt(0, head+1)).To(BeFalse())
 			Expect(sut.HasAt(1, 0)).To(BeFalse())
 			Expect(sut.HasAt(40, 0)).To(BeFalse())
 		})
@@ -208,15 +208,6 @@ var _ = Describe("The shard queues on disk", func() {
 			Expect(sut.Kept(0)).To(Equal([]string{"a1"}))
 			Expect(sut.Expire(0, time.Unix(150, 0))).To(BeZero())
 			Expect(sut.Expire(40, time.Unix(150, 0))).To(BeZero())
-		})
-
-		It("says when the oldest kept item was delivered, and when nothing is kept", func() {
-			sut.Add("a1", "a2")
-			Expect(sut.HasKept(0)).To(BeFalse())
-			sut.KeepAt(0, time.Unix(100, 0))
-			sut.KeepAt(0, time.Unix(200, 0))
-			Expect(sut.OldestKeptAt(0)).To(Equal(time.Unix(100, 0)))
-			Expect(sut.HasKept(40)).To(BeFalse())
 		})
 
 		It("drops the oldest kept items to make room, so kept items never block new data", func() {
@@ -297,7 +288,6 @@ var _ = Describe("The shard queues on disk", func() {
 			sut.BreakReads()
 			Expect(sut.TryExpire(0)).To(MatchError(errBrokenDisk))
 			Expect(sut.TryAt(0)).To(MatchError(errBrokenDisk))
-			Expect(sut.TryOldestKeptAt(0)).To(MatchError(errBrokenDisk))
 			Expect(sut.TryAdd("a" + strings.Repeat("x", 95))).To(MatchError(errBrokenDisk))
 			sut.RepairDisk()
 			Expect(sut.Kept(0)).To(Equal([]string{"a1"}))
@@ -308,14 +298,13 @@ var _ = Describe("The shard queues on disk", func() {
 			sut.Add("a1")
 			sut.Keep(0)
 			sut.WriteByHand("signal/0/0/kept_at", "soon")
-			Expect(sut.TryOldestKeptAt(0)).To(MatchError(shardqueue.ErrUnreadable))
 			Expect(sut.TryExpire(0)).To(MatchError(shardqueue.ErrUnreadable))
 		})
 
-		It("is forgotten by a refile, which counts the kept items it deletes (Q6)", func() {
+		It("is deleted by a refile, which counts the kept items it deletes (decision 41)", func() {
 			sut.Add("a1", "e1", "a2")
 			sut.Keep(0)
-			Expect(sut.RefileForgetting(8)).To(Equal(1))
+			Expect(sut.RefileDeletingKept(8)).To(Equal(1))
 			Expect(sut.AllKept()).To(BeEmpty())
 			Expect(sut.Queued(0)).To(Equal([]string{"a2"}))
 			Expect(sut.Queued(4)).To(Equal([]string{"e1"}))
@@ -617,9 +606,9 @@ func (s *queuesSUT) TryKeep(shard int) error {
 
 // Kept lists a shard's kept records, oldest first.
 func (s *queuesSUT) Kept(shard int) []string {
-	oldestKept, next := s.queues.Positions(shard)
+	oldestKept, head := s.queues.Positions(shard)
 	var records []string
-	for position := oldestKept; position < next; position++ {
+	for position := oldestKept; position < head; position++ {
 		records = append(records, strings.Split(s.RecordsAt(shard, position), "|")...)
 	}
 	return records
@@ -634,7 +623,7 @@ func (s *queuesSUT) AllKept() []string {
 	return records
 }
 
-func (s *queuesSUT) Positions(shard int) (oldestKept, next int64) { return s.queues.Positions(shard) }
+func (s *queuesSUT) Positions(shard int) (oldestKept, head int64) { return s.queues.Positions(shard) }
 
 func (s *queuesSUT) RecordsAt(shard int, position int64) string {
 	item, ok, err := s.queues.At(context.Background(), shard, position)
@@ -667,24 +656,6 @@ func (s *queuesSUT) TryExpire(shard int) error {
 	return err
 }
 
-func (s *queuesSUT) HasKept(shard int) bool {
-	_, ok, err := s.queues.OldestKeptAt(context.Background(), shard)
-	Expect(err).WithOffset(1).NotTo(HaveOccurred())
-	return ok
-}
-
-func (s *queuesSUT) OldestKeptAt(shard int) time.Time {
-	at, ok, err := s.queues.OldestKeptAt(context.Background(), shard)
-	Expect(err).WithOffset(1).NotTo(HaveOccurred())
-	Expect(ok).WithOffset(1).To(BeTrue())
-	return at
-}
-
-func (s *queuesSUT) TryOldestKeptAt(shard int) error {
-	_, _, err := s.queues.OldestKeptAt(context.Background(), shard)
-	return err
-}
-
 func (s *queuesSUT) ReplayedTo(shard int) string { return s.queues.ReplayedTo(shard) }
 
 func (s *queuesSUT) SetReplayedTo(shard int, to string) {
@@ -695,12 +666,12 @@ func (s *queuesSUT) TrySetReplayedTo(shard int) error {
 	return s.queues.SetReplayedTo(context.Background(), shard, "receiver-0 token-1")
 }
 
-// RefileForgetting refiles by shards and gives how many kept items it
+// RefileDeletingKept refiles by shards and gives how many kept items it
 // deleted.
-func (s *queuesSUT) RefileForgetting(shards int) int {
-	_, forgotten, err := s.queues.Refile(context.Background(), shards, split)
+func (s *queuesSUT) RefileDeletingKept(shards int) int {
+	_, deletedKept, err := s.queues.Refile(context.Background(), shards, split)
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
-	return forgotten
+	return deletedKept
 }
 
 func (s *queuesSUT) BreakWrites()            { s.disk.setWritesLeft(0) }

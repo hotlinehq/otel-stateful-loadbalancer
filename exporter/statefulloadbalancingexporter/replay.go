@@ -20,17 +20,17 @@ import (
 // answer (decision 38).
 const unknownToken = "0"
 
-// keeps says whether delivered parts are kept for a retention, which turns
-// on the probe calls, the start token on data calls and the replays
+// keepsParts says whether delivered parts are kept for a retention, which
+// turns on the probe calls, the start token on data calls and the replays
 // (decision 37).
-func (e *ringExporter) keeps() bool { return e.config.Queue.Retention > 0 }
+func (e *ringExporter) keepsParts() bool { return e.config.Queue.Retention > 0 }
 
-// replay is where a shard's replay under way stands: the owner and start
-// token it goes to, as replayTarget writes them, and the position of the
-// kept part to send next.
-type replay struct {
-	to   string
-	next int64
+// replayCursor is where a shard's replay under way stands: the owner and
+// start token it goes to, as replayTarget writes them, and the position of
+// the kept part to send next.
+type replayCursor struct {
+	target string
+	next   int64
 }
 
 // replayTarget writes an owner and its start token as one value, saved per
@@ -43,18 +43,20 @@ func replayTarget(owner, token string) string { return owner + "\n" + token }
 // saves the owner and token as replayed to, and new parts go out again
 // (decision 36). A replay to another owner or token starts again from the
 // oldest kept part. Parts deleted meanwhile, by the retention or for room,
-// are skipped. done says the replay went one step on.
-func (e *ringExporter) replayNext(ctx context.Context, l lane, shard int, replaying *replay, to, owner string, version ring.Version, token string) (done bool, err error) {
-	oldestKept, next := l.queues().Positions(shard)
-	if replaying.to != to {
-		*replaying = replay{to: to, next: oldestKept}
+// are skipped. target is replayTarget(owner, token), which the caller
+// already compared with the saved one. stepped says the replay went one
+// step on.
+func (e *ringExporter) replayNext(ctx context.Context, l lane, shard int, cursor *replayCursor, target, owner string, version ring.Version, token string) (stepped bool, err error) {
+	oldestKept, head := l.queues().Positions(shard)
+	if cursor.target != target {
+		*cursor = replayCursor{target: target, next: oldestKept}
 	}
-	replaying.next = max(replaying.next, oldestKept)
-	if replaying.next >= next {
-		err := l.queues().SetReplayedTo(ctx, shard, to)
+	cursor.next = max(cursor.next, oldestKept)
+	if cursor.next >= head {
+		err := l.queues().SetReplayedTo(ctx, shard, target)
 		return err == nil, err
 	}
-	item, ok, err := l.queues().At(ctx, shard, replaying.next)
+	item, ok, err := l.queues().At(ctx, shard, cursor.next)
 	if ok && err == nil {
 		err = l.deliver(ctx, item.Data, owner, version, token, callReplay)
 	}
@@ -65,7 +67,7 @@ func (e *ringExporter) replayNext(ctx context.Context, l lane, shard int, replay
 	if err != nil {
 		return false, err
 	}
-	replaying.next++
+	cursor.next++
 	return true, nil
 }
 
@@ -80,14 +82,14 @@ func (e *ringExporter) learnTokens(run context.Context, sender transport) {
 	defer ticker.Stop()
 	for {
 		e.ringLock.RLock()
-		owners, shards, known, changed := e.owners, e.shards, e.tokens, e.changed
+		owners, shards, known, ringChanged := e.owners, e.shards, e.tokens, e.ringChanged
 		e.ringLock.RUnlock()
 		e.setTokens(probeOwners(run, sender, shardOwners(owners, shards), known))
 		select {
 		case <-run.Done():
 			return
 		case <-ticker.C:
-		case <-changed:
+		case <-ringChanged:
 		}
 	}
 }
@@ -109,13 +111,15 @@ func shardOwners(owners ring.Ring, shards int) []string {
 func probeOwners(ctx context.Context, sender transport, owners []string, known map[string]string) map[string]string {
 	var lock sync.Mutex
 	var probes sync.WaitGroup
+	// An owner that does not answer keeps the token known for it.
 	learned := map[string]string{}
 	for _, owner := range owners {
-		ask := unknownToken
 		if token, ok := known[owner]; ok {
 			learned[owner] = token
-			ask = cmp.Or(token, unknownToken)
 		}
+	}
+	for _, owner := range owners {
+		ask := cmp.Or(known[owner], unknownToken)
 		probes.Add(1)
 		// uncaught: it only sends a probe call, as the proposer does with
 		// no catcher.

@@ -22,13 +22,13 @@ import (
 // transport sends one part to its owner with the ring's version, over one
 // protocol (docs/decisions/exporter.md, decision 10). Only an answer of
 // success counts as delivered. A data call carries the owner's start token
-// when token is not "" (decision 38), and is marked with kind, such as
-// callReplay, when kind is not "" (decision 39).
+// when token is not "" (decision 38), and is marked with callKind, such as
+// callReplay, when callKind is not "" (decision 39).
 type transport interface {
-	sendTraces(ctx context.Context, owner string, version ring.Version, token, kind string, part ptrace.Traces) error
-	sendMetrics(ctx context.Context, owner string, version ring.Version, token, kind string, part pmetric.Metrics) error
-	sendLogs(ctx context.Context, owner string, version ring.Version, token, kind string, part plog.Logs) error
-	sendProfiles(ctx context.Context, owner string, version ring.Version, token, kind string, part pprofile.Profiles) error
+	sendTraces(ctx context.Context, owner string, version ring.Version, token, callKind string, part ptrace.Traces) error
+	sendMetrics(ctx context.Context, owner string, version ring.Version, token, callKind string, part pmetric.Metrics) error
+	sendLogs(ctx context.Context, owner string, version ring.Version, token, callKind string, part plog.Logs) error
+	sendProfiles(ctx context.Context, owner string, version ring.Version, token, callKind string, part pprofile.Profiles) error
 	// fence sends owner an empty request at version, carrying its start
 	// token or "": a fence call (docs/spec.md). fenced is a 200, and
 	// startToken the token a closed receiver names in its answer. An error
@@ -117,40 +117,40 @@ func newHTTPTransport(ctx context.Context, host component.Host, telemetry compon
 
 // Marshalling data the Collector already holds cannot fail.
 
-func (t *httpTransport) sendTraces(ctx context.Context, owner string, version ring.Version, token, kind string, part ptrace.Traces) error {
+func (t *httpTransport) sendTraces(ctx context.Context, owner string, version ring.Version, token, callKind string, part ptrace.Traces) error {
 	body, _ := (&ptrace.ProtoMarshaler{}).MarshalTraces(part)
-	return t.post(ctx, owner, pathTraces, version, token, kind, body)
+	return t.post(ctx, owner, pathTraces, version, token, callKind, body)
 }
 
-func (t *httpTransport) sendMetrics(ctx context.Context, owner string, version ring.Version, token, kind string, part pmetric.Metrics) error {
+func (t *httpTransport) sendMetrics(ctx context.Context, owner string, version ring.Version, token, callKind string, part pmetric.Metrics) error {
 	body, _ := (&pmetric.ProtoMarshaler{}).MarshalMetrics(part)
-	return t.post(ctx, owner, pathMetrics, version, token, kind, body)
+	return t.post(ctx, owner, pathMetrics, version, token, callKind, body)
 }
 
-func (t *httpTransport) sendLogs(ctx context.Context, owner string, version ring.Version, token, kind string, part plog.Logs) error {
+func (t *httpTransport) sendLogs(ctx context.Context, owner string, version ring.Version, token, callKind string, part plog.Logs) error {
 	body, _ := (&plog.ProtoMarshaler{}).MarshalLogs(part)
-	return t.post(ctx, owner, pathLogs, version, token, kind, body)
+	return t.post(ctx, owner, pathLogs, version, token, callKind, body)
 }
 
-func (t *httpTransport) sendProfiles(ctx context.Context, owner string, version ring.Version, token, kind string, part pprofile.Profiles) error {
+func (t *httpTransport) sendProfiles(ctx context.Context, owner string, version ring.Version, token, callKind string, part pprofile.Profiles) error {
 	// Encoding a batch the exporter may change rewrites its resource and
 	// scope attributes into its table, which would break the part if it
 	// is sent again. A copy keeps the part as it was.
 	unchanged := pprofile.NewProfiles()
 	part.CopyTo(unchanged)
 	body, _ := (&pprofile.ProtoMarshaler{}).MarshalProfiles(unchanged)
-	return t.post(ctx, owner, pathProfiles, version, token, kind, body)
+	return t.post(ctx, owner, pathProfiles, version, token, callKind, body)
 }
 
-func (t *httpTransport) post(ctx context.Context, owner, path string, version ring.Version, token, kind string, body []byte) error {
+func (t *httpTransport) post(ctx context.Context, owner, path string, version ring.Version, token, callKind string, body []byte) error {
 	request, err := t.request(ctx, owner, path, body)
 	if err != nil {
 		return err
 	}
 	t.setVersion(request, version)
 	t.setToken(request, token)
-	if kind != "" {
-		request.Header.Set(t.callKindHeader, kind)
+	if callKind != "" {
+		request.Header.Set(t.callKindHeader, callKind)
 	}
 	status, _, err := t.do(request)
 	if err != nil {
@@ -196,13 +196,13 @@ func (t *httpTransport) probe(ctx context.Context, owner, token string) (string,
 // emptyCall makes an empty traces request of the proposer's, marked with
 // its kind. It goes uncompressed: a packed empty body is not empty, and a
 // guard that reads the body as it came would take the call for data.
-func (t *httpTransport) emptyCall(ctx context.Context, owner, kind string) (*http.Request, error) {
+func (t *httpTransport) emptyCall(ctx context.Context, owner, callKind string) (*http.Request, error) {
 	request, err := t.request(ctx, owner, pathTraces, nil)
 	if err != nil {
 		return nil, err
 	}
 	request.Header.Set("Content-Encoding", "identity")
-	request.Header.Set(t.callKindHeader, kind)
+	request.Header.Set(t.callKindHeader, callKind)
 	return request, nil
 }
 

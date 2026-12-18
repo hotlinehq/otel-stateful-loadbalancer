@@ -143,11 +143,11 @@ func isHostAndPort(address string) bool {
 
 // export runs one export to owner's connection, with the ring's version
 // in its metadata and the per request timeout.
-func (t *grpcTransport) export(ctx context.Context, owner string, version ring.Version, token, kind string, send func(context.Context, *grpc.ClientConn) error) error {
+func (t *grpcTransport) export(ctx context.Context, owner string, version ring.Version, token, callKind string, send func(context.Context, *grpc.ClientConn) error) error {
 	ctx = metadata.AppendToOutgoingContext(ctx, t.versionHeader, strconv.FormatUint(uint64(version), 10))
 	ctx = t.withToken(ctx, token)
-	if kind != "" {
-		ctx = metadata.AppendToOutgoingContext(ctx, t.callKindHeader, kind)
+	if callKind != "" {
+		ctx = metadata.AppendToOutgoingContext(ctx, t.callKindHeader, callKind)
 	}
 	return t.call(ctx, owner, send)
 }
@@ -171,29 +171,29 @@ func (t *grpcTransport) call(ctx context.Context, owner string, send func(contex
 	return send(ctx, conn)
 }
 
-func (t *grpcTransport) sendTraces(ctx context.Context, owner string, version ring.Version, token, kind string, part ptrace.Traces) error {
-	return t.export(ctx, owner, version, token, kind, func(ctx context.Context, conn *grpc.ClientConn) error {
+func (t *grpcTransport) sendTraces(ctx context.Context, owner string, version ring.Version, token, callKind string, part ptrace.Traces) error {
+	return t.export(ctx, owner, version, token, callKind, func(ctx context.Context, conn *grpc.ClientConn) error {
 		_, err := ptraceotlp.NewGRPCClient(conn).Export(ctx, ptraceotlp.NewExportRequestFromTraces(part))
 		return err
 	})
 }
 
-func (t *grpcTransport) sendMetrics(ctx context.Context, owner string, version ring.Version, token, kind string, part pmetric.Metrics) error {
-	return t.export(ctx, owner, version, token, kind, func(ctx context.Context, conn *grpc.ClientConn) error {
+func (t *grpcTransport) sendMetrics(ctx context.Context, owner string, version ring.Version, token, callKind string, part pmetric.Metrics) error {
+	return t.export(ctx, owner, version, token, callKind, func(ctx context.Context, conn *grpc.ClientConn) error {
 		_, err := pmetricotlp.NewGRPCClient(conn).Export(ctx, pmetricotlp.NewExportRequestFromMetrics(part))
 		return err
 	})
 }
 
-func (t *grpcTransport) sendLogs(ctx context.Context, owner string, version ring.Version, token, kind string, part plog.Logs) error {
-	return t.export(ctx, owner, version, token, kind, func(ctx context.Context, conn *grpc.ClientConn) error {
+func (t *grpcTransport) sendLogs(ctx context.Context, owner string, version ring.Version, token, callKind string, part plog.Logs) error {
+	return t.export(ctx, owner, version, token, callKind, func(ctx context.Context, conn *grpc.ClientConn) error {
 		_, err := plogotlp.NewGRPCClient(conn).Export(ctx, plogotlp.NewExportRequestFromLogs(part))
 		return err
 	})
 }
 
-func (t *grpcTransport) sendProfiles(ctx context.Context, owner string, version ring.Version, token, kind string, part pprofile.Profiles) error {
-	return t.export(ctx, owner, version, token, kind, func(ctx context.Context, conn *grpc.ClientConn) error {
+func (t *grpcTransport) sendProfiles(ctx context.Context, owner string, version ring.Version, token, callKind string, part pprofile.Profiles) error {
+	return t.export(ctx, owner, version, token, callKind, func(ctx context.Context, conn *grpc.ClientConn) error {
 		_, err := pprofileotlp.NewGRPCClient(conn).Export(ctx, pprofileotlp.NewExportRequestFromProfiles(part))
 		return err
 	})

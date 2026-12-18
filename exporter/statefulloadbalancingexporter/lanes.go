@@ -27,7 +27,7 @@ type lane interface {
 	// deliver sends a queued part to its owner with the version of the
 	// ring that picked the owner, and the owner's start token and the kind
 	// of call, each unless "".
-	deliver(ctx context.Context, data []byte, owner string, version ring.Version, token, kind string) error
+	deliver(ctx context.Context, data []byte, owner string, version ring.Version, token, callKind string) error
 }
 
 // signalLane is the lane of one signal whose data is of type T.
@@ -40,7 +40,7 @@ type signalLane[T any] struct {
 	oldest    func(part T) time.Time
 	marshal   func(part T) ([]byte, error)
 	unmarshal func(data []byte) (T, error)
-	send      func(ctx context.Context, owner string, version ring.Version, token, kind string, part T) error
+	send      func(ctx context.Context, owner string, version ring.Version, token, callKind string, part T) error
 }
 
 func (l *signalLane[T]) open(ctx context.Context, disk shardqueue.Storage, limit int64) error {
@@ -85,13 +85,13 @@ func (l *signalLane[T]) split(data []byte, shards int) (map[int]shardqueue.Item,
 	return l.file(batch, shards)
 }
 
-func (l *signalLane[T]) deliver(ctx context.Context, data []byte, owner string, version ring.Version, token, kind string) error {
+func (l *signalLane[T]) deliver(ctx context.Context, data []byte, owner string, version ring.Version, token, callKind string) error {
 	part, err := l.unmarshal(data)
 	if err != nil {
 		// Sending it again would fail again: the sender drops it.
 		return fmt.Errorf("%w: %w", shardqueue.ErrUnreadable, err)
 	}
-	return l.send(ctx, owner, version, token, kind, part)
+	return l.send(ctx, owner, version, token, callKind, part)
 }
 
 // earliest keeps the earliest timestamp it is given, skipping zero: a

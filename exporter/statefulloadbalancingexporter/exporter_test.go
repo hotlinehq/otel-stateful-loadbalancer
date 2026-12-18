@@ -2116,7 +2116,7 @@ func (s *exporterSUT) RestartReceiver(i int) {
 }
 
 // TokenOf is receiver i's start token now.
-func (s *exporterSUT) TokenOf(i int) string { return s.guardOf(s.receivers[i])().TokenToName("ask") }
+func (s *exporterSUT) TokenOf(i int) string { return s.guardOf(s.receivers[i])().AnswerToken(true) }
 
 // NewTo lists the labels receiver i got in data calls not marked as a
 // replay, and ReplaysTo those it got in replays, each in the order it got
@@ -2365,7 +2365,7 @@ func guardInterceptor(guardOf func() *receiver.Guard, versionHeader, tokenHeader
 		named := strings.Join(incoming.Get(tokenHeader), ",")
 		if len(incoming.Get(versionHeader)) == 0 {
 			reply := metadata.Pairs(versionHeader, strconv.FormatUint(uint64(guard.Floor()), 10))
-			if token := guard.TokenToName(named); token != "" {
+			if token := guard.AnswerToken(named != ""); token != "" {
 				reply.Set(tokenHeader, token)
 			}
 			Expect(grpc.SetHeader(ctx, reply)).To(Succeed())
@@ -2376,7 +2376,7 @@ func guardInterceptor(guardOf func() *receiver.Guard, versionHeader, tokenHeader
 			return nil, status.Error(codes.InvalidArgument, err.Error())
 		}
 		answer := func(ok bool, named string) error {
-			if token := guard.TokenToName(named); token != "" {
+			if token := guard.AnswerToken(named != ""); token != "" {
 				Expect(grpc.SetHeader(ctx, metadata.Pairs(tokenHeader, token))).To(Succeed())
 			}
 			if !ok {
