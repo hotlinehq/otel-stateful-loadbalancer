@@ -78,6 +78,7 @@ func (s *fakeSUT) StatusOf(method, path string, signed bool) int {
 func (s *fakeSUT) StatusInMemoryOf(method, path string) int {
 	answer, err := s.inMemory.RoundTrip(signedCall(context.Background(), method, s.inMemory.URL()+path))
 	Expect(err).WithOffset(1).NotTo(HaveOccurred())
+	Expect(answer.Body.Close()).WithOffset(1).To(Succeed())
 	return answer.StatusCode
 }
 
@@ -86,7 +87,10 @@ func (s *fakeSUT) StatusInMemoryOf(method, path string) int {
 func (s *fakeSUT) TryInMemoryAfterGivingUp(method, path string) error {
 	ctx, giveUp := context.WithCancel(context.Background())
 	giveUp()
-	_, err := s.inMemory.RoundTrip(signedCall(ctx, method, s.inMemory.URL()+path))
+	answer, err := s.inMemory.RoundTrip(signedCall(ctx, method, s.inMemory.URL()+path))
+	if err == nil {
+		Expect(answer.Body.Close()).WithOffset(1).To(Succeed())
+	}
 	return err
 }
 
