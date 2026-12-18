@@ -15,7 +15,7 @@ import (
 // addresses, read again each interval. An address taken out of the file
 // is gone. The file must end with YAML's end marker, so a file read while
 // half written keeps the last good list rather than drop receivers.
-var _ = Describe("File service discovery", func() {
+var _ = Describe("File service discovery", onFakeClock(), func() {
 	var sut *fileSUT
 	BeforeEach(func() { sut = forFile() })
 

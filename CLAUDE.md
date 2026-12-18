@@ -29,7 +29,7 @@ An OpenTelemetry Collector load balancer that keeps one owner per routing key, s
 
 - Ginkgo and Gomega. Each package has a `suite_test.go`.
 - **Every test uses a SUT struct**: one `<area>SUT` per `Describe` or `Context`, built with `for...` methods, acting and answering in domain words. See the [`sut-tests` skill](.claude/skills/sut-tests/SKILL.md). Fuzz tests and plain tables are the exception.
-- Tests never sleep: wait with `Eventually`, or drive a clock the test owns. A flaky test is a bug: log it in [docs/flakes.md](docs/flakes.md) and fix it.
+- Tests never sleep: run them on synctest's fake clock (`onFakeClock()`, scaffold decision 8), and wait with `Eventually`. A flaky test is a bug: log it in [docs/flakes.md](docs/flakes.md) and fix it.
 - Never change production code only so a test can reach it.
 
 ## Before every push

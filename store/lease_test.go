@@ -19,7 +19,7 @@ import (
 // The proposer lease, the one rule every store holds the role with (store
 // decision 32), over one record kept in memory: each process reaches it
 // over a link of its own that a test can cut.
-var _ = Describe("The proposer lease", func() {
+var _ = Describe("The proposer lease", onFakeClock(), func() {
 	var sut *leaseSUT
 	BeforeEach(func() { sut = forLease() })
 
@@ -57,12 +57,19 @@ var _ = Describe("The proposer lease", func() {
 		Expect(sut.Holder()).To(BeEmpty())
 	})
 
-	It("passes the role on once a holder that died stops renewing the lease, as timed on the taker's own clock", func() {
+	It("passes the role on a lease duration after a holder that died stopped renewing the lease, as timed on the taker's own clock", func() {
 		first := sut.Process("first")
 		sut.BecomeProposer(first)
 		sut.Cut(first)
-		sut.BecomeProposer(sut.Process("second"))
+		Expect(sut.TimeToBecomeProposer(sut.Process("second"))).To(Equal(testLeaseDuration))
 		Expect(sut.Holder()).To(Equal("second"))
+	})
+
+	It("ends the role of a holder whose renewal is slow by the time another process could take the lease, having given it up for a retry period", func() {
+		process := sut.Process("first")
+		held := sut.BecomeProposer(process)
+		sut.SlowDown(process)
+		Expect(sut.TimeToLose(held)).To(Equal(testLeaseDuration))
 	})
 
 	It("keeps the role while it renews, however long that is", func() {
@@ -135,9 +142,9 @@ var _ = Describe("The proposer lease", func() {
 	})
 })
 
-// testRetryPeriod and testLeaseDuration are short, so a test of a lost
-// lease waits a few renewals of 20 milliseconds and a lease of 300, not of
-// 2 and 15 seconds.
+// testRetryPeriod and testLeaseDuration are the times every test holds the
+// role with. The clock is fake, so they wait no real time; they stay short
+// so the waits of Eventually, a second by default, still cover a lease.
 const (
 	testRetryPeriod   = 20 * time.Millisecond
 	testLeaseDuration = 300 * time.Millisecond
@@ -252,6 +259,25 @@ func (s *leaseSUT) TryBecomingProposerWith(process string, times store.LeaseTime
 	return err
 }
 
+// TimeToBecomeProposer waits until process holds the role, and gives how
+// long that took.
+func (s *leaseSUT) TimeToBecomeProposer(process string) time.Duration {
+	start := time.Now()
+	s.BecomeProposer(process)
+	return time.Since(start)
+}
+
+// TimeToLose waits until the role held ends, and gives how long that took.
+func (s *leaseSUT) TimeToLose(held context.Context) time.Duration {
+	start := time.Now()
+	<-held.Done()
+	return time.Since(start)
+}
+
+// SlowDown makes every write of process hang until its caller gives up, as
+// a store that stopped answering does.
+func (s *leaseSUT) SlowDown(process string) { s.links[process].slow.Store(true) }
+
 // Cut stops process reaching the lease, as a process that dies or loses
 // its network: it lets go of nothing.
 func (s *leaseSUT) Cut(process string) { s.links[process].down.Store(true) }
@@ -295,7 +321,11 @@ func (r *leaseRecord) Get(context.Context) (holder []byte, tag string, err error
 	return r.holder, r.tag(), nil
 }
 
-func (r *leaseRecord) Put(_ context.Context, holder []byte, tag string) (string, error) {
+func (r *leaseRecord) Put(ctx context.Context, holder []byte, tag string) (string, error) {
+	// A write whose caller gave up does not happen, as over a network.
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	r.lock.Lock()
 	defer r.lock.Unlock()
 	if tag != r.tag() {
@@ -323,6 +353,7 @@ type leaseLink struct {
 	failWrites atomic.Bool
 	lose       atomic.Int32
 	reads      atomic.Int32
+	slow       atomic.Bool
 
 	lock    sync.Mutex
 	reports []error
@@ -364,6 +395,9 @@ func (l *leaseLink) Put(ctx context.Context, holder []byte, tag string) (string,
 		return "", errWriteFailed
 	case l.lose.Add(-1) >= 0:
 		return "", errLost
+	case l.slow.Load():
+		<-ctx.Done()
+		return "", ctx.Err()
 	}
 	return l.record.Put(ctx, holder, tag)
 }

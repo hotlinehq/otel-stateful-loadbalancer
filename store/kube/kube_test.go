@@ -173,7 +173,7 @@ var _ = Describe("The Kubernetes store", Ordered, func() {
 // The Kubernetes store's promises over its two objects kept in memory
 // (kubetest.Object), with no API server. The lease rule itself is tested
 // once, in the store package.
-var _ = Describe("The Kubernetes store, over objects in memory", func() {
+var _ = Describe("The Kubernetes store, over objects in memory", onFakeClock(), func() {
 	storetest.ItKeepsTheStorePromises(func() storetest.Subject {
 		sut := forObjectsInMemory()
 		sut.StartAtRing(8, "r-0", "r-1", "r-2")

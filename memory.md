@@ -11,12 +11,13 @@ Decisions already made, so a new session does not dig through old threads and pu
 - Architecture: the README picture and the C4 model, [architecture/README.md](architecture/README.md). Update both when a part is added, removed or renamed.
 - How to work and test: [CLAUDE.md](CLAUDE.md).
 - Every test, new or changed, uses the SUT pattern: one `<area>SUT` struct per `Describe` or `Context`, with `for...` methods to build it and domain words to act and answer, never a shared value or a loose helper in the test body (Peter, 2026-12-14, after a Hotline pull request missed it). How: the [`sut-tests` skill](.claude/skills/sut-tests/SKILL.md).
+- Tests run on synctest's fake clock: decorate the `Describe` with `onFakeClock()`, unless the test waits on the network, a system call or a lock (scaffold decision 8, Peter, 2026-12-18).
 - Ask Peter every question with the decomplect skill, in its Interview shape (as CLAUDE.md describes): one numbered question per message, context, the pick and a tradeoff table. Never a multiple choice card (Peter, 2026-12-09).
 
 ## Decisions by topic
 
 - Scaffold: modules, guardrails taken from Hotline, the outside build check, the image (Peter, 2026-12-09): [docs/decisions/scaffold.md](docs/decisions/scaffold.md).
-- Store: where the change rules live, compare-and-swap by versions, fences, the ring's parity with upstream; the proposer probes every receiver every 2 seconds and fences only during a change (decision 28); S3 replaced Redis (decision 29); the `folder` store, a chain of numbered files with a boundary, model-checked and trace-checked (decision 30); S3 and Kubernetes behind small interfaces with fakes, our own Kubernetes lease (decision 31): [docs/decisions/store.md](docs/decisions/store.md).
+- Store: where the change rules live, compare-and-swap by versions, fences, the ring's parity with upstream; the proposer probes every receiver every 2 seconds and fences only during a change (decision 28); S3 replaced Redis (decision 29); the `folder` store, a chain of numbered files with a boundary, model-checked and trace-checked (decision 30); S3 and Kubernetes behind small interfaces with fakes, our own Kubernetes lease (decision 31); a watch never misses its own process's write (decision 33): [docs/decisions/store.md](docs/decisions/store.md).
 - Protocol: an `http` or `grpc` block, exactly one, holding the Collector's client settings (exporter decision 35, replacing decision 10's `protocol` key).
 - Exporter: one component for every signal, its settings (`protocol`, `receivers`, `store`, `routing_key` map with `default` and per-signal lists, disk queue; profiles routed per profile) and how it builds keys: [docs/decisions/exporter.md](docs/decisions/exporter.md).
 - End-to-end tests: godog feature files in their own `e2e/` module; every other test is Ginkgo (scaffold decision 10, Peter, 2026-12-13).
