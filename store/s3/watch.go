@@ -15,6 +15,9 @@ import (
 // pause of a ring change. A write of this same process is read at once.
 // The channel closes when ctx ends.
 func (s *Store) Watch(ctx context.Context) (<-chan store.State, error) {
+	// wrote is taken before each read, so a write of this process made
+	// while the watch reads, or before it waits, still wakes it.
+	wrote := s.nextWrite()
 	state, etag, err := s.read(ctx)
 	if err != nil {
 		return nil, err
@@ -32,10 +35,11 @@ func (s *Store) Watch(ctx context.Context) (<-chan store.State, error) {
 			case <-ctx.Done():
 				return
 			case <-every.C:
-			case <-s.nextWrite():
+			case <-wrote:
 			}
 			// A failed read, or a state it cannot read, is tried again at
 			// the next tick.
+			wrote = s.nextWrite()
 			read, err := s.objects.Get(ctx, s.statePath, etag)
 			if err != nil || read.ETag == etag {
 				continue
